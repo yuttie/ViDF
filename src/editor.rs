@@ -929,7 +929,7 @@ impl Editor {
                 AnnotKind::Note { at, text, size } => note_shapes(&mut out, a.page, *at, text, *size, a.color),
             }
         }
-        if let Some((needle, _)) = self.last_search.as_ref().filter(|_| self.matches_shown) {
+        if self.matches_shown && let Some((needle, _)) = &self.last_search {
             // Over highlights, under notes, which hide the text below them.
             for page in (0..self.view.pages.len()).filter(|&p| self.view.shows(p)) {
                 for (a, b) in self.text.matches(page, needle) {
