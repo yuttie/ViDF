@@ -23,7 +23,7 @@ pub const SECTIONS: &[Section] = &[
             ("w b e", "next word, word start, word end"),
             ("0 $", "start, end of the line"),
             ("{ }", "previous, next block of text"),
-            ("gg G", "first page, end; with a count, page N"),
+            ("gg G", "start, end of the PDF; with a count, page N"),
             ("J K", "next, previous page"),
             ("H M L", "top, middle, bottom of the screen"),
             ("]a [a", "next, previous annotation"),
@@ -42,7 +42,7 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Searching",
-        keys: &[("/ ?", "search forward, backward"), ("n N", "next, previous match")],
+        keys: &[("/ ?", "search forward, backward"), ("n N", "repeat the search, the other way")],
     },
     Section {
         title: "Annotating",
@@ -59,8 +59,8 @@ pub const SECTIONS: &[Section] = &[
         title: "In a selection",
         keys: &[
             ("a", "highlight it; also s, Enter"),
-            ("y", "copy its text"),
-            ("x d", "delete the annotations in it"),
+            ("y", "copy its text to the clipboard"),
+            ("x d", "delete the annotations it touches"),
             ("o", "go to its other end"),
             ("Esc", "cancel"),
         ],
