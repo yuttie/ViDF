@@ -16,6 +16,7 @@ use eframe::egui::{
 use crate::editor::{Editor, Effect, Key, Shape};
 use crate::help::{self, Row};
 use crate::geom::{Rect, Vec2};
+use crate::multiply::{self, Highlights};
 use crate::view::Glide;
 use crate::worker::{self, Request, Response, Waker, Worker};
 
@@ -99,6 +100,9 @@ fn open(
                 return Err(Box::new(OnCpu));
             }
             started.set(true);
+            if let Some(rs) = &cc.wgpu_render_state {
+                multiply::install(rs);
+            }
             // Keys belong to the editor: egui would quit on Ctrl+Q and
             // scale its whole UI on Ctrl+=, Ctrl+- and Ctrl+0.
             cc.egui_ctx.options_mut(|o| {
@@ -407,11 +411,23 @@ impl Viewer {
         let to_page = |page: usize, p: Vec2| to_screen(view.to_world(page, p));
         let mut shapes = self.ed.shapes(center);
         let z = |s: &Shape| match s {
-            Shape::Quad { z, .. } | Shape::Outline { z, .. } | Shape::Rect { z, .. } | Shape::Text { z, .. } => *z,
+            Shape::Highlight { z, .. }
+            | Shape::Quad { z, .. }
+            | Shape::Outline { z, .. }
+            | Shape::Rect { z, .. }
+            | Shape::Text { z, .. } => *z,
         };
         shapes.sort_by(|a, b| z(a).total_cmp(&z(b)));
+        // Highlights next to each other in drawing order are drawn at once.
+        let mut highlights = Highlights::default();
         for shape in shapes {
+            if !matches!(shape, Shape::Highlight { .. }) && !highlights.is_empty() {
+                painter.add(std::mem::take(&mut highlights).shape(painter.clip_rect()));
+            }
             match shape {
+                Shape::Highlight { page, quad, color, .. } => {
+                    highlights.push([quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(page, p)), color);
+                }
                 Shape::Quad { page, quad, color: c, .. } => {
                     let points = [quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(page, p)).to_vec();
                     painter.add(EShape::convex_polygon(points, color(c), Stroke::NONE));
@@ -429,6 +445,9 @@ impl Viewer {
                     painter.text(to_page(page, at), Align2::LEFT_TOP, text, font, color([r, g, b, 1.0]));
                 }
             }
+        }
+        if !highlights.is_empty() {
+            painter.add(highlights.shape(painter.clip_rect()));
         }
     }
 
@@ -604,6 +623,59 @@ mod tests {
         assert!(!fall_back(Gpu::Vulkan, false, &eframe::Error::AppCreation("no".into())));
         assert!(fall_back(Gpu::Vulkan, false, &eframe::Error::AppCreation(Box::new(OnCpu))));
         assert!(!fall_back(Gpu::Default, false, &eframe::Error::AppCreation(Box::new(OnCpu))));
+    }
+
+    #[test]
+    fn highlights_are_drawn_at_once_between_the_page_and_notes() {
+        use crate::annot::{Annot, AnnotKind, NOTE_SIZE};
+        let (tx, _) = std::sync::mpsc::channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let mut v = Viewer {
+            ed: Editor::default(),
+            worker: Worker { tx, rx: Mutex::new(rx) },
+            opened: true,
+            quitting: false,
+            pages: vec![PageTexture::default()],
+            glide: Glide::default(),
+            failure: Arc::default(),
+            #[cfg(feature = "e2e")]
+            script: None,
+        };
+        let quad = |y| {
+            let p = |x, y| Vec2::new(x, y);
+            crate::text::Quad { ul: p(50.0, y), ur: p(90.0, y), ll: p(50.0, y + 10.0), lr: p(90.0, y + 10.0) }
+        };
+        let highlight = |y| Annot { page: 0, color: [1.0, 0.9, 0.2], kind: AnnotKind::Highlight { quads: vec![quad(y)] } };
+        let note = AnnotKind::Note { at: Vec2::new(60.0, 105.0), text: "hi".into(), size: NOTE_SIZE };
+        // A note listed between highlights still goes over both.
+        let annots = vec![highlight(100.0), Annot { page: 0, color: [0.0; 3], kind: note }, highlight(110.0)];
+        let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+        v.ed.open(vec![page], annots, Vec2::new(800.0, 600.0));
+        let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let ctx = egui::Context::default();
+        // What is drawn, in order: h for a set of highlights, r for a rect
+        // and t for text.
+        let drawn = |v: &Viewer| -> String {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                v.draw_pages(&ui.painter_at(area), area, 1.0, v.ed.view.center);
+            });
+            out.textures_delta.clear();
+            let kind = |s: &EShape| match s {
+                EShape::Callback(c) => {
+                    assert_eq!(c.rect, area);
+                    'h'
+                }
+                EShape::Rect(_) => 'r',
+                EShape::Text(_) => 't',
+                _ => '?',
+            };
+            out.shapes.iter().map(|s| kind(&s.shape)).collect()
+        };
+        // The page, both highlights in one callback, then the note.
+        assert_eq!(drawn(&v), "rhrrt");
+        // Highlights drawn last are drawn too.
+        v.ed.annots.remove(1);
+        assert_eq!(drawn(&v), "rh");
     }
 
     #[test]

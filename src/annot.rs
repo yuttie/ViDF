@@ -56,7 +56,7 @@ pub fn note_rect(at: Vec2, text: &str, size: f32) -> Rect {
 pub struct Swatch {
     pub name: &'static str,
     pub key: char,
-    /// Used for highlights, drawn translucently over text.
+    /// Used for highlights, multiplied with the page, so text stays dark.
     pub highlight: [f32; 3],
     /// Used for note text, dark enough to read on paper.
     pub ink: [f32; 3],
