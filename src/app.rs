@@ -17,7 +17,7 @@ use crate::editor::{CURSOR, Editor, Effect, Key, Shape};
 use crate::help::{self, Row};
 use crate::geom::{Rect, Vec2};
 use crate::multiply::{self, Highlights};
-use crate::view::{CursorGlide, Drawn, Glide};
+use crate::view::{CursorTrail, Drawn, Glide};
 use crate::worker::{self, Request, Response, Waker, Worker};
 
 // Compiles only if the egui-winit that ViDF depends on for the clipboard
@@ -58,7 +58,7 @@ struct Viewer {
     quitting: bool,
     pages: Vec<PageTexture>,
     glide: Glide,
-    cursor: CursorGlide,
+    cursor: CursorTrail,
     /// Set when the document cannot be opened; reported after the window closes.
     failure: Arc<Mutex<Option<String>>>,
     #[cfg(feature = "e2e")]
@@ -125,7 +125,7 @@ fn open(
                 quitting: false,
                 pages: Vec::new(),
                 glide: Glide::default(),
-                cursor: CursorGlide::default(),
+                cursor: CursorTrail::default(),
                 failure: fail,
                 #[cfg(feature = "e2e")]
                 script: e2e::Script::from_env(),
@@ -214,6 +214,37 @@ fn page_image_rect(rect: egui::Rect, size: [usize; 2], scale: f32, current: f32,
     }
     let min = (rect.min.to_vec2() * ppp).round() / ppp;
     egui::Rect::from_min_size(min.to_pos2(), egui::vec2(size[0] as f32, size[1] as f32) / ppp)
+}
+
+/// The band a quad sweeps from `tail` to `head`, `color` at the head
+/// fading out towards the tail.
+fn trail_mesh(head: [Pos2; 4], tail: [Pos2; 4], color: Color32) -> egui::Mesh {
+    let mut points: Vec<(Pos2, Color32)> =
+        head.iter().map(|&p| (p, color)).chain(tail.iter().map(|&p| (p, Color32::TRANSPARENT))).collect();
+    points.sort_by(|a, b| a.0.x.total_cmp(&b.0.x).then(a.0.y.total_cmp(&b.0.y)));
+    // The convex hull, by Andrew's monotone chain.
+    let cross = |o: Pos2, a: Pos2, b: Pos2| (a - o).x * (b - o).y - (a - o).y * (b - o).x;
+    let mut hull: Vec<(Pos2, Color32)> = Vec::new();
+    for half in [points.clone(), points.into_iter().rev().collect()] {
+        let start = hull.len();
+        for p in half {
+            while hull.len() >= start + 2 && cross(hull[hull.len() - 2].0, hull[hull.len() - 1].0, p.0) <= 0.0 {
+                hull.pop();
+            }
+            hull.push(p);
+        }
+        hull.pop();
+    }
+    // A fan from the middle, so that the colour changes along the band.
+    let mut mesh = egui::Mesh::default();
+    let middle = hull.iter().fold(egui::Vec2::ZERO, |m, p| m + p.0.to_vec2()) / hull.len() as f32;
+    mesh.colored_vertex(middle.to_pos2(), color.gamma_multiply(0.5));
+    let n = hull.len() as u32;
+    for (i, (p, c)) in hull.into_iter().enumerate() {
+        mesh.colored_vertex(p, c);
+        mesh.add_triangle(0, i as u32 + 1, (i as u32 + 1) % n + 1);
+    }
+    mesh
 }
 
 /// Draws the overview of keys over `area`, in no more columns than fit,
@@ -394,10 +425,10 @@ impl Viewer {
     }
 
     /// Draws the pages as seen as `drawn`, blurred from there back to
-    /// `trail`, and over everything the cursor at the corners drawn,
-    /// blurred back to those of its trail as well. What else is over the
-    /// pages is drawn sharp as `drawn`, as multiplying highlights again
-    /// would darken them.
+    /// `trail`, and over everything the cursor at its corners, blurred
+    /// with the pages, over the trail it leaves back to the corners of its
+    /// end. What else is over the pages is drawn sharp as `drawn`, as
+    /// multiplying highlights again would darken them.
     fn draw_pages(
         &self,
         painter: &egui::Painter,
@@ -405,7 +436,7 @@ impl Viewer {
         ppp: f32,
         drawn: Drawn,
         trail: Drawn,
-        cursor: Option<([Vec2; 4], [Vec2; 4])>,
+        cursor: Option<([Vec2; 4], Option<[Vec2; 4]>)>,
     ) {
         let view = &self.ed.view;
         let screen = |d: Drawn| {
@@ -481,16 +512,16 @@ impl Viewer {
         if !highlights.is_empty() {
             painter.add(highlights.shape(painter.clip_rect()));
         }
-        if let Some((corners, back)) = cursor {
-            let moved = (0..4).map(|i| (back[i] - corners[i]).length()).fold(0.0, f32::max);
-            let samples = count(span + moved * drawn.scale);
+        if let Some((corners, end)) = cursor {
+            if let Some(end) = end {
+                let to_screen = screen(drawn);
+                painter.add(trail_mesh(corners.map(to_screen), end.map(to_screen), color(CURSOR)));
+            }
             // Each time so faint that where all cover it shows as it would once.
             let [r, g, b, a] = CURSOR;
             let faint = color([r, g, b, 1.0 - (1.0 - a).powf(1.0 / samples as f32)]);
             for k in 0..samples {
-                let t = k as f32 / samples as f32;
-                let to_screen = screen(drawn.lerp(trail, t));
-                let points = (0..4).map(|i| to_screen(corners[i] + (back[i] - corners[i]) * t)).collect();
+                let points = corners.map(screen(sample(k))).to_vec();
                 painter.add(EShape::convex_polygon(points, faint, Stroke::NONE));
             }
         }
@@ -547,12 +578,13 @@ impl eframe::App for Viewer {
             }
             let dt = ui.input(|i| i.stable_dt);
             let drawn = self.glide.step(&self.ed.view, dt);
-            let cursor = self.cursor.step(&self.ed.view, self.cursor_corners(), dt);
-            if self.glide.moving(&self.ed.view) || self.cursor.moving(cursor) {
+            let corners = self.cursor_corners();
+            let end = self.cursor.step(&self.ed.view, corners, dt);
+            let cursor = corners.map(|c| (c, end));
+            if self.glide.moving(&self.ed.view) || self.cursor.moving(corners) {
                 ui.ctx().request_repaint();
             }
             let ppp = ui.ctx().pixels_per_point();
-            let cursor = cursor.map(|c| (c, self.cursor.trail(c)));
             self.draw_pages(&ui.painter_at(area), area, ppp, drawn, self.glide.trail(drawn), cursor);
             if self.ed.help_shown() {
                 draw_help(&mut self.ed, &ui.painter_at(area), area);
@@ -692,7 +724,7 @@ mod tests {
             quitting: false,
             pages: vec![PageTexture::default()],
             glide: Glide::default(),
-            cursor: CursorGlide::default(),
+            cursor: CursorTrail::default(),
             failure: Arc::default(),
             #[cfg(feature = "e2e")]
             script: None,
@@ -733,6 +765,34 @@ mod tests {
         // Highlights drawn last are drawn too.
         v.ed.annots.remove(1);
         assert_eq!(drawn(&v), "rh");
+    }
+
+    #[test]
+    fn cursor_trail_fades_out_towards_where_it_was() {
+        let quad = |x: f32, y: f32| {
+            [(0.0, 0.0), (8.0, 0.0), (8.0, 10.0), (0.0, 10.0)].map(|(dx, dy)| Pos2::new(x + dx, y + dy))
+        };
+        let red = Color32::RED;
+        let alphas = |m: &egui::Mesh| m.vertices[1..].iter().map(|v| v.color.a()).collect::<Vec<_>>();
+        // Straight down: a band as wide as the cursor, its two far corners
+        // clear and its near ones the cursor's colour.
+        let down = trail_mesh(quad(10.0, 100.0), quad(10.0, 20.0), red);
+        let mut a = alphas(&down);
+        a.sort();
+        assert_eq!(a, [0, 0, 255, 255]);
+        assert_eq!(down.indices.len(), 4 * 3);
+        // Aslant: also the corners of the cursor and of where it was that
+        // stick out.
+        let aslant = trail_mesh(quad(100.0, 100.0), quad(10.0, 20.0), red);
+        assert_eq!(alphas(&aslant).len(), 6);
+        let area = |m: &egui::Mesh| {
+            let triangle = |t: &[u32]| {
+                let [p, q, r] = [0, 1, 2].map(|i| m.vertices[t[i] as usize].pos);
+                ((q - p).x * (r - p).y - (q - p).y * (r - p).x).abs() / 2.0
+            };
+            m.indices.chunks(3).map(triangle).sum::<f32>()
+        };
+        assert!((area(&down) - 8.0 * 90.0).abs() < 1e-3);
     }
 
     #[test]
