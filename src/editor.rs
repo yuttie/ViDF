@@ -1384,6 +1384,9 @@ mod tests {
         keys(&mut e, "\x1bgg/alpha");
         assert_eq!(shown(&e), Some((1, 0)));
         e.key(Key::Ctrl('g'));
+        // The view follows it, back from page 1.
+        let at = e.glyph_world(Pos { page: 0, idx: 0 }).unwrap().center();
+        assert!(e.view.viewport().contains(at));
         keys(&mut e, " ");
         assert_eq!(shown(&e), Some((0, 0)));
         // So with ?, from a match at the end of the document: typing on
