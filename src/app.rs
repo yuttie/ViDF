@@ -400,23 +400,58 @@ impl eframe::App for Viewer {
 mod tests {
     use super::*;
 
+    /// The texts the overview draws over `area` at `ppp` pixels per point,
+    /// and where, scrolled to `scroll`, which it keeps in range.
+    fn help_texts(ctx: &egui::Context, area: egui::Rect, ppp: f32, scroll: &mut usize) -> Vec<(egui::Rect, String)> {
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+        let mut ed = Editor::default();
+        ed.help_scroll = *scroll;
+        let mut out = ctx.run_ui(input, |ui| draw_help(&mut ed, &ui.painter_at(area), area));
+        out.textures_delta.clear();
+        *scroll = ed.help_scroll;
+        let texts = out.shapes.into_iter().filter_map(|s| match s.shape {
+            EShape::Text(t) => Some((t.galley.rect.translate(t.pos.to_vec2()), t.galley.text().to_owned())),
+            _ => None,
+        });
+        texts.collect()
+    }
+
     #[test]
-    fn help_stays_in_range() {
+    fn help_shows_every_key_inside_the_window() {
+        let entries: Vec<&str> = help::SECTIONS.iter().flat_map(|s| s.keys).map(|k| k.1).collect();
         let ctx = egui::Context::default();
-        let mut scrolls = Vec::new();
-        for size in [egui::vec2(1600.0, 1000.0), egui::vec2(500.0, 300.0)] {
-            let mut ed = Editor::default();
-            ed.help_scroll = usize::MAX;
-            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                let area = egui::Rect::from_min_size(Pos2::ZERO, size);
-                draw_help(&mut ed, &ui.painter_at(area), area);
-            });
-            out.textures_delta.clear();
-            scrolls.push(ed.help_scroll);
+        for (w, h) in [(1600.0, 1000.0), (1280.0, 800.0), (700.0, 500.0), (560.0, 300.0)] {
+            for ppp in [1.0, 1.5] {
+                let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h));
+                let at = format!("{w}x{h} at {ppp}");
+                let mut end = usize::MAX;
+                help_texts(&ctx, area, ppp, &mut end);
+                let mut seen = Vec::new();
+                let mut bottom = Vec::new();
+                for scroll in 0..=end {
+                    let mut kept = scroll;
+                    let texts = help_texts(&ctx, area, ppp, &mut kept);
+                    assert_eq!(kept, scroll, "{at}");
+                    for (i, (r, t)) in texts.iter().enumerate() {
+                        assert!(area.shrink(HELP_MARGIN - 0.5).contains_rect(*r), "{at}: {t:?} at {r:?}");
+                        if let Some((_, u)) = texts[..i].iter().find(|(q, _)| q.intersects(*r)) {
+                            panic!("{at}: {t:?} overlaps {u:?}");
+                        }
+                    }
+                    bottom.push(texts.iter().map(|(r, _)| r.top()).fold(0.0, f32::max));
+                    seen.extend(texts.into_iter().map(|(_, t)| t));
+                }
+                assert!(entries.iter().all(|e| seen.iter().any(|t| t == e)), "{at}: an entry never shows");
+                // At the end the last row is in the lowest place, as the row
+                // before it was one row back, rather than above empty places.
+                if let [.., before, last] = bottom[..] {
+                    assert_eq!(before, last, "{at}");
+                }
+                // A large window shows everything at once.
+                assert_eq!(end == 0, w >= 1280.0, "{at}: {end}");
+            }
         }
-        // Everything fits in a large window; a small one scrolls, but not past the end.
-        assert_eq!(scrolls[0], 0);
-        assert!((1..100).contains(&scrolls[1]), "{scrolls:?}");
     }
 
     #[test]
