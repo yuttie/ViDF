@@ -174,9 +174,11 @@ impl View {
 /// than jumping there, so that scrolling is smooth.
 #[derive(Default)]
 pub struct Glide {
-    /// The centre drawn, and the zoom and size of the view it was drawn
-    /// for; none before the first frame.
-    shown: Option<(Vec2, f32, Vec2)>,
+    /// How far the centre drawn is from the view's, and the centre, zoom
+    /// and size of the view it was drawn for; none before the first frame.
+    /// The offset is kept apart from the centre, which far down a long
+    /// document is too coarse to hold it to a quarter of a pixel.
+    shown: Option<(Vec2, Vec2, f32, Vec2)>,
 }
 
 impl Glide {
@@ -185,21 +187,20 @@ impl Glide {
     /// would mean another place, and a glide starts at most a screen away,
     /// so that it passes no page not yet rendered.
     pub fn step(&mut self, view: &View, dt: f32) -> Vec2 {
-        let to = view.center;
-        let center = match self.shown {
-            Some((from, zoom, size)) if zoom == view.zoom && size == view.size => {
-                let off = (from - to).clamp(-view.size, view.size) * (-dt / GLIDE_TIME).exp();
-                if off.abs().max_element() < GLIDE_LANDS { to } else { to + off }
+        let off = match self.shown {
+            Some((off, center, zoom, size)) if zoom == view.zoom && size == view.size => {
+                let off = (off + (center - view.center)).clamp(-view.size, view.size) * (-dt / GLIDE_TIME).exp();
+                if off.abs().max_element() < GLIDE_LANDS { Vec2::ZERO } else { off }
             }
-            _ => to,
+            _ => Vec2::ZERO,
         };
-        self.shown = Some((center, view.zoom, view.size));
-        center
+        self.shown = Some((off, view.center, view.zoom, view.size));
+        view.center + off
     }
 
     /// Whether the centre drawn is not yet the view's.
     pub fn moving(&self, view: &View) -> bool {
-        self.shown.is_some_and(|(c, ..)| c != view.center)
+        self.shown.is_some_and(|(off, center, ..)| off != Vec2::ZERO || center != view.center)
     }
 }
 
@@ -278,6 +279,24 @@ mod tests {
         v.scroll(Vec2::new(0.0, -1e6));
         let c = g.step(&v, 0.0);
         assert!((c.y - (v.center.y + v.size.y)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn glide_lands_far_down_a_long_document() {
+        // Past 2^22 logical pixels down, world positions are half a pixel
+        // apart, too coarse to come within a quarter of one.
+        let page = PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+        let mut v = View::new(vec![page; 1000], Vec2::new(624.0, 400.0));
+        v.set_zoom(8.0);
+        v.scroll(Vec2::new(0.0, -1e9));
+        assert!(v.center.y < -4194304.0);
+        let mut g = Glide::default();
+        g.step(&v, 0.0);
+        v.scroll(Vec2::new(0.0, 100.0));
+        for _ in 0..60 {
+            g.step(&v, 0.016);
+        }
+        assert!(!g.moving(&v));
     }
 
     #[test]
