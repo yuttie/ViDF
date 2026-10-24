@@ -51,17 +51,45 @@ struct Viewer {
 }
 
 pub fn run(path: PathBuf) -> Result<(), String> {
-    let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
     let failure = Arc::new(Mutex::new(None));
+    let started = std::cell::Cell::new(false);
+    let gpu = if eframe::wgpu::Backends::from_env().is_some() { Gpu::Default } else { Gpu::Vulkan };
+    match open(&path, &failure, &started, gpu) {
+        Err(e) if fall_back(gpu, started.get(), &e) => open(&path, &failure, &started, Gpu::Default),
+        r => r,
+    }
+    .map_err(|e| e.to_string())?;
+    match failure.lock().unwrap().take() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Opens the window on `path` and runs until it closes; `started` is set
+/// once the viewer exists.
+fn open(
+    path: &std::path::Path,
+    failure: &Arc<Mutex<Option<String>>>,
+    started: &std::cell::Cell<bool>,
+    gpu: Gpu,
+) -> Result<(), eframe::Error> {
+    let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title(format!("{name} - ViDF")).with_app_id("vidf"),
+        wgpu_options: wgpu_options(gpu),
         ..Default::default()
     };
     let fail = failure.clone();
+    let path = path.to_owned();
     eframe::run_native(
         "ViDF",
         options,
         Box::new(move |cc| {
+            let adapter = cc.wgpu_render_state.as_ref().map(|r| r.adapter.get_info().device_type);
+            if gpu == Gpu::Vulkan && adapter == Some(eframe::wgpu::DeviceType::Cpu) {
+                return Err(Box::new(OnCpu));
+            }
+            started.set(true);
             // Keys belong to the editor: egui would quit on Ctrl+Q and
             // scale its whole UI on Ctrl+=, Ctrl+- and Ctrl+0.
             cc.egui_ctx.options_mut(|o| {
@@ -84,11 +112,51 @@ pub fn run(path: PathBuf) -> Result<(), String> {
             }))
         }),
     )
-    .map_err(|e| e.to_string())?;
-    match failure.lock().unwrap().take() {
-        Some(e) => Err(e),
-        None => Ok(()),
+}
+
+/// The graphics backends to start.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Gpu {
+    /// Vulkan alone. egui would also start OpenGL, which on AMD with Mesa
+    /// costs 18 MB and 10 threads although Vulkan is used.
+    Vulkan,
+    /// What `WGPU_BACKEND` names, or else Vulkan and OpenGL, as egui does.
+    Default,
+}
+
+/// Refuses Vulkan on the CPU, as lavapipe without a Vulkan driver for the
+/// GPU, where egui would prefer OpenGL on the GPU.
+#[derive(Debug)]
+struct OnCpu;
+
+impl std::fmt::Display for OnCpu {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Vulkan runs only on the CPU")
     }
+}
+
+impl std::error::Error for OnCpu {}
+
+/// Whether to open the window again with [`Gpu::Default`] after `e`: when
+/// Vulkan alone cannot start, as without a Vulkan driver, or runs only on
+/// the CPU. Not for other errors, as eframe reuses its event loop for the
+/// second window but failing to make one would just fail again, nor once
+/// the viewer has started, not to open the document twice.
+fn fall_back(gpu: Gpu, started: bool, e: &eframe::Error) -> bool {
+    let failed = match e {
+        eframe::Error::Wgpu(_) => true,
+        eframe::Error::AppCreation(e) => e.is::<OnCpu>(),
+        _ => false,
+    };
+    gpu == Gpu::Vulkan && !started && failed
+}
+
+fn wgpu_options(gpu: Gpu) -> eframe::WgpuConfiguration {
+    let mut options = eframe::WgpuConfiguration::default();
+    if let (Gpu::Vulkan, eframe::egui_wgpu::WgpuSetup::CreateNew(setup)) = (gpu, &mut options.wgpu_setup) {
+        setup.instance_descriptor.backends = eframe::wgpu::Backends::VULKAN;
+    }
+    options
 }
 
 fn yank(text: String) -> Result<(), String> {
@@ -504,6 +572,28 @@ mod tests {
         let half = hint(700.0, 500.0, end / 2).0;
         let percent = half.strip_prefix(help::HINT_SCROLL).and_then(|p| p.trim().strip_suffix('%'));
         assert!(percent.and_then(|p| p.parse().ok()).is_some_and(|p: usize| (40..=60).contains(&p)), "{half:?}");
+    }
+
+    #[test]
+    fn starts_vulkan_alone() {
+        // If egui set up wgpu otherwise, OpenGL would come back unnoticed.
+        let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = wgpu_options(Gpu::Vulkan).wgpu_setup else {
+            panic!("egui does not create the wgpu instance");
+        };
+        assert_eq!(setup.instance_descriptor.backends, eframe::wgpu::Backends::VULKAN);
+    }
+
+    #[test]
+    fn falls_back_from_vulkan_only_before_starting() {
+        let wgpu = || eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::NoSurfaceFormatsAvailable);
+        assert!(fall_back(Gpu::Vulkan, false, &wgpu()));
+        // WGPU_BACKEND chose, or this already was the second try.
+        assert!(!fall_back(Gpu::Default, false, &wgpu()));
+        // Opening the window again would open the document again.
+        assert!(!fall_back(Gpu::Vulkan, true, &wgpu()));
+        assert!(!fall_back(Gpu::Vulkan, false, &eframe::Error::AppCreation("no".into())));
+        assert!(fall_back(Gpu::Vulkan, false, &eframe::Error::AppCreation(Box::new(OnCpu))));
+        assert!(!fall_back(Gpu::Default, false, &eframe::Error::AppCreation(Box::new(OnCpu))));
     }
 
     #[test]
