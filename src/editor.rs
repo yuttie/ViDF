@@ -42,7 +42,7 @@ pub enum Effect {
 
 pub enum Shape {
     Quad { page: usize, quad: Quad, color: [f32; 4], z: f32 },
-    /// The edges of a quad, as a line as thin at any zoom.
+    /// The edges of a quad, drawn the same width at any zoom.
     Outline { page: usize, quad: Quad, color: [f32; 4], z: f32 },
     Rect { page: usize, rect: Rect, color: [f32; 4], z: f32 },
     Text { page: usize, at: Vec2, text: String, size: f32, color: [f32; 3], z: f32 },
@@ -82,8 +82,8 @@ pub struct Editor {
     pub color: usize,
     pub message: String,
     last_search: Option<(String, bool)>,
-    /// Whether the matches of the last search are shown; `:noh` hides
-    /// them until the next search.
+    /// Whether the matches of the last search are shown; `:noh` and ^L
+    /// hide them until the next search.
     hlsearch: bool,
     quit_after_save: bool,
     /// First row of the overview of keys on screen.
