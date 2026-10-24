@@ -47,6 +47,8 @@ pub enum Shape {
     /// The edges of a quad, drawn the same width at any zoom.
     Outline { page: usize, quad: Quad, color: [f32; 4], z: f32 },
     Rect { page: usize, rect: Rect, color: [f32; 4], z: f32 },
+    /// A quad blurred with the pages as they glide.
+    Cursor { page: usize, quad: Quad, color: [f32; 4], z: f32 },
     Text { page: usize, at: Vec2, text: String, size: f32, color: [f32; 3], z: f32 },
 }
 
@@ -1053,7 +1055,7 @@ impl Editor {
         }
         if self.mode != Mode::Insert {
             if let Some(g) = self.text.glyph(self.cursor) {
-                out.push(Shape::Quad { page: self.cursor.page, quad: g.quad, color: CURSOR, z: 5.0 });
+                out.push(Shape::Cursor { page: self.cursor.page, quad: g.quad, color: CURSOR, z: 5.0 });
             }
         }
         out

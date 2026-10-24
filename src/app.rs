@@ -391,9 +391,10 @@ impl Viewer {
         }
     }
 
-    /// Draws the pages as seen from world position `center`, blurred
-    /// along `trail` from there. What is over the pages is drawn sharp at
-    /// `center`, as multiplying highlights again would darken them.
+    /// Draws the pages and the cursor as seen from world position
+    /// `center`, blurred along `trail` from there. What else is over the
+    /// pages is drawn sharp at `center`, as multiplying highlights again
+    /// would darken them.
     fn draw_pages(&self, painter: &egui::Painter, area: egui::Rect, ppp: f32, center: Vec2, trail: Vec2) {
         let view = &self.ed.view;
         let screen = |center: Vec2| move |w: Vec2| area.center() + egui::vec2(w.x - center.x, center.y - w.y);
@@ -428,6 +429,7 @@ impl Viewer {
             | Shape::Quad { z, .. }
             | Shape::Outline { z, .. }
             | Shape::Rect { z, .. }
+            | Shape::Cursor { z, .. }
             | Shape::Text { z, .. } => *z,
         };
         shapes.sort_by(|a, b| z(a).total_cmp(&z(b)));
@@ -452,6 +454,16 @@ impl Viewer {
                 Shape::Rect { page, rect, color: c, .. } => {
                     let r = egui::Rect::from_two_pos(to_page(page, rect.min), to_page(page, rect.max));
                     painter.rect_filled(r, 0.0, color(c));
+                }
+                Shape::Cursor { page, quad, color: [r, g, b, a], .. } => {
+                    // Drawn where the pages were, each time so faint that
+                    // where all cover it shows as it would once.
+                    let faint = color([r, g, b, 1.0 - (1.0 - a).powf(1.0 / samples as f32)]);
+                    for k in 0..samples {
+                        let to_screen = screen(center + trail * (k as f32 / samples as f32));
+                        let points = [quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_screen(view.to_world(page, p)));
+                        painter.add(EShape::convex_polygon(points.to_vec(), faint, Stroke::NONE));
+                    }
                 }
                 Shape::Text { page, at, text, size, color: [r, g, b], .. } => {
                     let font = FontId::monospace(size * view.zoom);
