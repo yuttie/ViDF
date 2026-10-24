@@ -468,8 +468,9 @@ impl Editor {
         }
         if !self.pending.is_empty() {
             let p = std::mem::take(&mut self.pending);
+            let count = self.count.take();
             if let ("g", Key::Char('g')) = (p.as_str(), k) {
-                let page = self.count.take().map_or(0, |c| c.saturating_sub(1));
+                let page = count.map_or(0, |c| c.saturating_sub(1));
                 self.cursor = self.goto_page(page);
                 self.follow_cursor();
             } else if let ("\"", Key::Char(c)) = (p.as_str(), k) {
@@ -490,7 +491,11 @@ impl Editor {
                 self.mode = if self.mode == (Mode::Visual { line }) { Mode::Normal } else { Mode::Visual { line } };
             }
             Key::Char('o') => std::mem::swap(&mut self.anchor, &mut self.cursor),
-            Key::Char(c @ ('g' | '"')) => self.pending.push(c),
+            Key::Char(c @ ('g' | '"')) => {
+                // The count is for the key that completes it, as in `3gg`.
+                self.pending.push(c);
+                return;
+            }
             Key::Char('a') | Key::Char('s') | Key::Enter => {
                 self.highlight_selection();
                 self.mode = Mode::Normal;
@@ -979,6 +984,18 @@ mod tests {
         assert_eq!(e.cursor, Pos { page: 1, idx: 0 });
         keys(&mut e, "gg");
         assert_eq!(e.cursor, Pos { page: 0, idx: 0 });
+    }
+
+    #[test]
+    fn selections_go_to_the_page_counted() {
+        let mut e = editor_pages(&[true, true, true]);
+        keys(&mut e, "v3gg");
+        assert_eq!((e.cursor, e.mode), (Pos { page: 2, idx: 0 }, Mode::Visual { line: false }));
+        keys(&mut e, "2G");
+        assert_eq!(e.cursor, Pos { page: 1, idx: 0 });
+        // A count before a color is used up by it.
+        keys(&mut e, "3\"gw");
+        assert_eq!(e.cursor, Pos { page: 1, idx: 6 });
     }
 
     #[test]
