@@ -1337,6 +1337,10 @@ mod tests {
         // Enter goes to the match shown.
         keys(&mut e, "/alph\n");
         assert_eq!(e.cursor, Pos { page: 1, idx: 0 });
+        // A search left fills the match at the cursor again, not the one
+        // typed.
+        keys(&mut e, "?gamma\x1b");
+        assert_eq!(current_match(&e), [1]);
     }
 
     #[test]
