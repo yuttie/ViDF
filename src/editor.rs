@@ -894,7 +894,8 @@ impl Editor {
                 Ok(z) => self.zoom(z / 100.0 / self.view.zoom),
                 Err(_) => self.message = format!("zoom: {:.0}%", self.view.zoom * 100.0),
             },
-            "noh" | "nohlsearch" => self.hide_matches(),
+            // Any abbreviation down to :noh, as in Vim.
+            n if n.len() >= 3 && "nohlsearch".starts_with(n) => self.hide_matches(),
             "h" | "help" => {
                 self.mode = Mode::Help;
                 self.help_scroll = 0;
@@ -1163,6 +1164,18 @@ mod tests {
         // n wraps around to the match on page 0.
         keys(&mut e, "n");
         assert_eq!(outlined(&e), [0; 2]);
+    }
+
+    #[test]
+    fn noh_takes_abbreviations() {
+        let mut e = editor();
+        for cmd in ["noh", "nohl", "nohls", "nohlsearch"] {
+            keys(&mut e, &format!("/a\n:{cmd}\n"));
+            assert!(outlined(&e).is_empty(), "{cmd}");
+        }
+        // In Vim, :no is :noremap.
+        keys(&mut e, "/a\n:no\n");
+        assert!(e.message.starts_with("not a command"), "{:?}", e.message);
     }
 
     #[test]
