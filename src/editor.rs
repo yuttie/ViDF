@@ -1214,18 +1214,23 @@ mod tests {
     #[test]
     fn help_scrolls_and_closes() {
         let mut e = editor();
+        keys(&mut e, "vea");
         let cursor = e.cursor;
         keys(&mut e, ":help\n");
         assert_eq!(e.mode, Mode::Help);
         assert!(e.status().0.starts_with("-- HELP --"));
-        keys(&mut e, "jjjk");
-        assert_eq!((e.help_scroll, e.cursor), (2, cursor));
+        // Keys scroll the overview and leave the document alone.
+        keys(&mut e, "jjjkxuiv");
+        assert_eq!((e.mode, e.help_scroll, e.cursor, e.annots.len()), (Mode::Help, 2, cursor, 1));
         keys(&mut e, "gg");
         assert_eq!(e.help_scroll, 0);
+        keys(&mut e, "G");
+        assert_eq!(e.help_scroll, usize::MAX);
         keys(&mut e, "q");
         assert_eq!(e.mode, Mode::Normal);
-        keys(&mut e, ":h\nG");
-        assert_eq!((e.mode, e.help_scroll), (Mode::Help, usize::MAX));
+        // It opens at the top again.
+        keys(&mut e, ":h\n");
+        assert_eq!((e.mode, e.help_scroll), (Mode::Help, 0));
         keys(&mut e, "\x1b");
         assert_eq!(e.mode, Mode::Normal);
     }
@@ -1233,10 +1238,12 @@ mod tests {
     #[test]
     fn help_lists_real_commands() {
         let mut e = editor();
-        // Also those named in the descriptions, such as :q! and :x.
-        let words = crate::help::SECTIONS.iter().flat_map(|s| s.keys).flat_map(|k| [k.0, k.1]);
-        let commands = words.flat_map(|w| w.split(' '));
-        for cmd in commands.filter(|c| c.starts_with(':')) {
+        // Commands are named among the keys and in what they do, as in "also :x".
+        let words = crate::help::SECTIONS.iter().flat_map(|s| s.keys).flat_map(|k| k.0.split(' ').chain(k.1.split(' ')));
+        let commands: Vec<_> =
+            words.map(|w| w.trim_matches([',', ';', '.', '(', ')'])).filter(|w| w.starts_with(':')).collect();
+        assert!(commands.len() >= 5, "{commands:?}");
+        for cmd in commands {
             let cmd = cmd.replace('N', "2");
             keys(&mut e, &format!("{cmd}\n"));
             assert!(!e.message.starts_with("not a command"), "{cmd}");
