@@ -1,7 +1,7 @@
 //! egui front end: draws pages and overlays and feeds keys to the editor.
 //!
-//! egui only repaints on input or when the worker wakes it, so the viewer
-//! sleeps while nothing happens. Everything over the pages is painted
+//! egui only repaints on input, when the worker wakes it or while the
+//! view glides, so the viewer sleeps while nothing happens. Everything over the pages is painted
 //! immediately each frame straight from the editor state.
 
 use std::path::PathBuf;
@@ -15,6 +15,7 @@ use eframe::egui::{
 use crate::editor::{Editor, Effect, Key, Shape};
 use crate::help::{self, Row};
 use crate::geom::{Rect, Vec2};
+use crate::view::Glide;
 use crate::worker::{self, Request, Response, Waker, Worker};
 
 // Compiles only if the egui-winit that ViDF depends on for the clipboard
@@ -50,6 +51,7 @@ struct Viewer {
     /// Set once ViDF itself decided to close the window.
     quitting: bool,
     pages: Vec<PageTexture>,
+    glide: Glide,
     /// Set when the document cannot be opened; reported after the window closes.
     failure: Arc<Mutex<Option<String>>>,
     #[cfg(feature = "e2e")]
@@ -112,6 +114,7 @@ fn open(
                 opened: false,
                 quitting: false,
                 pages: Vec::new(),
+                glide: Glide::default(),
                 failure: fail,
                 #[cfg(feature = "e2e")]
                 script: e2e::Script::from_env(),
@@ -378,9 +381,9 @@ impl Viewer {
         }
     }
 
-    fn draw_pages(&self, painter: &egui::Painter, area: egui::Rect, ppp: f32) {
+    /// Draws the pages as seen from world position `center`.
+    fn draw_pages(&self, painter: &egui::Painter, area: egui::Rect, ppp: f32, center: Vec2) {
         let view = &self.ed.view;
-        let center = view.center;
         let to_screen = |w: Vec2| area.center() + egui::vec2(w.x - center.x, center.y - w.y);
         let screen_rect = |r: Rect| egui::Rect::from_two_pos(to_screen(r.min), to_screen(r.max));
         for (page, pt) in self.pages.iter().enumerate() {
@@ -470,7 +473,11 @@ impl eframe::App for Viewer {
                 self.ed.view.size = size;
                 self.ed.view.scroll(Vec2::ZERO);
             }
-            self.draw_pages(&ui.painter_at(area), area, ui.ctx().pixels_per_point());
+            let center = self.glide.step(&self.ed.view, ui.input(|i| i.stable_dt));
+            if self.glide.moving(&self.ed.view) {
+                ui.ctx().request_repaint();
+            }
+            self.draw_pages(&ui.painter_at(area), area, ui.ctx().pixels_per_point(), center);
             if self.ed.help_shown() {
                 draw_help(&mut self.ed, &ui.painter_at(area), area);
             }
@@ -680,7 +687,8 @@ mod e2e {
         ctx.request_repaint();
         let settled = v.opened
             && v.ed.text.pages.iter().all(Option::is_some)
-            && v.pages.iter().all(|p| p.requested.is_none());
+            && v.pages.iter().all(|p| p.requested.is_none())
+            && !v.glide.moving(&v.ed.view);
         script.frames += 1;
         match script.stage {
             0 if settled => {
