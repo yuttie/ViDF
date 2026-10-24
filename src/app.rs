@@ -17,7 +17,7 @@ use crate::editor::{Editor, Effect, Key, Shape};
 use crate::help::{self, Row};
 use crate::geom::{Rect, Vec2};
 use crate::multiply::{self, Highlights};
-use crate::view::Glide;
+use crate::view::{Drawn, Glide};
 use crate::worker::{self, Request, Response, Waker, Worker};
 
 // Compiles only if the egui-winit that ViDF depends on for the clipboard
@@ -391,18 +391,23 @@ impl Viewer {
         }
     }
 
-    /// Draws the pages and the cursor as seen from world position
-    /// `center`, blurred along `trail` from there. What else is over the
-    /// pages is drawn sharp at `center`, as multiplying highlights again
-    /// would darken them.
-    fn draw_pages(&self, painter: &egui::Painter, area: egui::Rect, ppp: f32, center: Vec2, trail: Vec2) {
+    /// Draws the pages and the cursor as seen as `drawn`, blurred from
+    /// there back to `trail`. What else is over the pages is drawn sharp
+    /// as `drawn`, as multiplying highlights again would darken them.
+    fn draw_pages(&self, painter: &egui::Painter, area: egui::Rect, ppp: f32, drawn: Drawn, trail: Drawn) {
         let view = &self.ed.view;
-        let screen = |center: Vec2| move |w: Vec2| area.center() + egui::vec2(w.x - center.x, center.y - w.y);
-        let samples = ((trail.length() * ppp / BLUR_STEP).ceil() as usize).clamp(1, MAX_BLUR_SAMPLES);
+        let screen = |d: Drawn| {
+            move |w: Vec2| area.center() + egui::vec2(w.x - d.center.x, d.center.y - w.y) * d.scale
+        };
+        // How far the pages move on the screen at most, at a corner.
+        let span = (trail.center - drawn.center).length() * drawn.scale
+            + (trail.scale / drawn.scale - 1.0).abs() * area.size().length() / 2.0;
+        let samples = ((span * ppp / BLUR_STEP).ceil() as usize).clamp(1, MAX_BLUR_SAMPLES);
+        let sample = |k: usize| drawn.lerp(trail, k as f32 / samples as f32);
         for k in 0..samples {
             // Each time over the ones before by 1/(k+1), so all weigh the same.
             let tint = Color32::WHITE.gamma_multiply(1.0 / (k + 1) as f32);
-            let to_screen = screen(center + trail * (k as f32 / samples as f32));
+            let to_screen = screen(sample(k));
             for (page, pt) in self.pages.iter().enumerate() {
                 let r = view.page_rect(page);
                 let rect = egui::Rect::from_two_pos(to_screen(r.min), to_screen(r.max));
@@ -412,7 +417,7 @@ impl Viewer {
                 match &pt.shown {
                     Some((tex, scale)) => {
                         let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-                        let at = page_image_rect(rect, tex.size(), *scale, view.zoom * ppp, ppp);
+                        let at = page_image_rect(rect, tex.size(), *scale, view.zoom * drawn.scale * ppp, ppp);
                         painter.image(tex.id(), at, uv, tint);
                     }
                     None => {
@@ -421,9 +426,9 @@ impl Viewer {
                 }
             }
         }
-        let to_screen = screen(center);
+        let to_screen = screen(drawn);
         let to_page = |page: usize, p: Vec2| to_screen(view.to_world(page, p));
-        let mut shapes = self.ed.shapes(center);
+        let mut shapes = self.ed.shapes(drawn);
         let z = |s: &Shape| match s {
             Shape::Highlight { z, .. }
             | Shape::Quad { z, .. }
@@ -460,13 +465,13 @@ impl Viewer {
                     // where all cover it shows as it would once.
                     let faint = color([r, g, b, 1.0 - (1.0 - a).powf(1.0 / samples as f32)]);
                     for k in 0..samples {
-                        let to_screen = screen(center + trail * (k as f32 / samples as f32));
+                        let to_screen = screen(sample(k));
                         let points = [quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_screen(view.to_world(page, p)));
                         painter.add(EShape::convex_polygon(points.to_vec(), faint, Stroke::NONE));
                     }
                 }
                 Shape::Text { page, at, text, size, color: [r, g, b], .. } => {
-                    let font = FontId::monospace(size * view.zoom);
+                    let font = FontId::monospace(size * view.zoom * drawn.scale);
                     painter.text(to_page(page, at), Align2::LEFT_TOP, text, font, color([r, g, b, 1.0]));
                 }
             }
@@ -519,12 +524,12 @@ impl eframe::App for Viewer {
                 self.ed.view.size = size;
                 self.ed.view.scroll(Vec2::ZERO);
             }
-            let center = self.glide.step(&self.ed.view, ui.input(|i| i.stable_dt));
+            let drawn = self.glide.step(&self.ed.view, ui.input(|i| i.stable_dt));
             if self.glide.moving(&self.ed.view) {
                 ui.ctx().request_repaint();
             }
             let ppp = ui.ctx().pixels_per_point();
-            self.draw_pages(&ui.painter_at(area), area, ppp, center, self.glide.trail());
+            self.draw_pages(&ui.painter_at(area), area, ppp, drawn, self.glide.trail(drawn));
             if self.ed.help_shown() {
                 draw_help(&mut self.ed, &ui.painter_at(area), area);
             }
@@ -683,7 +688,8 @@ mod tests {
         // and t for text.
         let drawn = |v: &Viewer| -> String {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                v.draw_pages(&ui.painter_at(area), area, 1.0, v.ed.view.center, Vec2::ZERO);
+                let still = Drawn::still(v.ed.view.center);
+                v.draw_pages(&ui.painter_at(area), area, 1.0, still, still);
             });
             out.textures_delta.clear();
             let kind = |s: &EShape| match s {

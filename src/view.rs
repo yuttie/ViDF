@@ -96,13 +96,13 @@ impl View {
     /// Whether some of `page` is between the top and bottom of the
     /// viewport.
     pub fn shows(&self, page: usize) -> bool {
-        self.shows_from(page, self.center)
+        self.shows_from(page, Drawn::still(self.center))
     }
 
     /// Whether some of `page` is between the top and bottom of the
-    /// viewport when centred on world position `center`.
-    pub fn shows_from(&self, page: usize, center: Vec2) -> bool {
-        let (r, v) = (self.page_rect(page), Rect::from_center_size(center, self.size));
+    /// viewport when drawn as `drawn`.
+    pub fn shows_from(&self, page: usize, drawn: Drawn) -> bool {
+        let (r, v) = (self.page_rect(page), Rect::from_center_size(drawn.center, self.size / drawn.scale));
         r.max.y >= v.min.y && r.min.y <= v.max.y
     }
 
@@ -179,49 +179,81 @@ impl View {
     }
 }
 
-/// Where the viewport is drawn: it glides to where the view is rather
-/// than jumping there, so that scrolling is smooth.
+/// How the viewport is drawn: centred on a world position, at a scale
+/// to the view's zoom.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Drawn {
+    pub center: Vec2,
+    pub scale: f32,
+}
+
+impl Drawn {
+    /// Drawn as the view is, centred on `center`.
+    pub fn still(center: Vec2) -> Drawn {
+        Drawn { center, scale: 1.0 }
+    }
+
+    /// `t` of the way to `to`, the scale changing by the same factor
+    /// over each step of the way, as a glide's does.
+    pub fn lerp(self, to: Drawn, t: f32) -> Drawn {
+        Drawn { center: self.center + (to.center - self.center) * t, scale: self.scale * (to.scale / self.scale).powf(t) }
+    }
+}
+
+/// Where the viewport is drawn: it glides to where the view is and to
+/// its zoom rather than jumping there, so that scrolling and zooming are
+/// smooth.
 #[derive(Default)]
 pub struct Glide {
-    /// How far the centre drawn is from the view's, and the centre, zoom
-    /// and size of the view it was drawn for; none before the first frame.
-    /// The offset is kept apart from the centre, which far down a long
-    /// document is too coarse to hold it to a quarter of a pixel.
-    shown: Option<(Vec2, Vec2, f32, Vec2)>,
-    /// From the centre drawn back along the way it came this frame, as
-    /// far as the shutter was open.
-    trail: Vec2,
+    /// How far the centre drawn is from the view's, the scale drawn at,
+    /// and the centre, zoom and size of the view it was drawn for; none
+    /// before the first frame. The offset is kept apart from the centre,
+    /// which far down a long document is too coarse to hold it to a
+    /// quarter of a pixel.
+    shown: Option<(Vec2, f32, Vec2, f32, Vec2)>,
+    /// How the viewport was drawn as the shutter opened this frame.
+    trail: Option<Drawn>,
 }
 
 impl Glide {
-    /// Moves the centre drawn `dt` seconds on towards `view`'s and returns
-    /// it. A change of zoom or size lands at once, as the centre drawn
-    /// would mean another place, and a glide starts at most a screen away,
-    /// as far as pages are rendered ahead of the view, so that every page
-    /// it passes is rendered or being rendered.
-    pub fn step(&mut self, view: &View, dt: f32) -> Vec2 {
-        let (from, off) = match self.shown {
-            Some((off, center, zoom, size)) if zoom == view.zoom && size == view.size => {
-                let from = (off + (center - view.center)).clamp(-view.size, view.size);
-                let off = from * (-dt / GLIDE_TIME).exp();
-                (from, if off.abs().max_element() < GLIDE_LANDS { Vec2::ZERO } else { off })
+    /// Moves the viewport drawn `dt` seconds on towards `view` and returns
+    /// it. A change of size lands at once, as the centre drawn would mean
+    /// another place. A glide starts at most a screen away and at most
+    /// twice or half the zoom, as far as pages are rendered ahead of the
+    /// view, so that every page it passes is rendered or being rendered.
+    pub fn step(&mut self, view: &View, dt: f32) -> Drawn {
+        let decay = (-dt / GLIDE_TIME).exp();
+        let (from, off, scale) = match self.shown {
+            Some((off, scale, center, zoom, size)) if size == view.size => {
+                // The centre drawn, in world positions at the view's zoom.
+                let ratio = view.zoom / zoom;
+                let from = (off * ratio + (center * ratio - view.center)).clamp(-view.size, view.size);
+                let from_scale = (scale / ratio).clamp(0.5, 2.0);
+                let (off, scale) = (from * decay, from_scale.powf(decay));
+                let near = off.abs().max_element().max((scale - 1.0).abs() * view.size.max_element());
+                let landed = near < GLIDE_LANDS;
+                ((from, from_scale), if landed { Vec2::ZERO } else { off }, if landed { 1.0 } else { scale })
             }
-            _ => (Vec2::ZERO, Vec2::ZERO),
+            _ => ((Vec2::ZERO, 1.0), Vec2::ZERO, 1.0),
         };
-        self.trail = (from - off) * SHUTTER;
-        self.shown = Some((off, view.center, view.zoom, view.size));
-        view.center + off
+        self.shown = Some((off, scale, view.center, view.zoom, view.size));
+        let drawn = Drawn { center: view.center + off, scale };
+        let from = Drawn { center: view.center + from.0, scale: from.1 };
+        self.trail = Some(drawn).filter(|&d| d != from).map(|d| d.lerp(from, SHUTTER));
+        drawn
     }
 
-    /// From the centre last drawn back along the way it came that frame,
-    /// over which to blur what moves with the pages.
-    pub fn trail(&self) -> Vec2 {
-        self.trail
+    /// How the viewport last drawn was drawn as the shutter opened, from
+    /// where to blur what moves with the pages to it.
+    pub fn trail(&self, drawn: Drawn) -> Drawn {
+        self.trail.unwrap_or(drawn)
     }
 
-    /// Whether the centre drawn is not yet the view's.
+    /// Whether the viewport drawn is not yet the view's.
     pub fn moving(&self, view: &View) -> bool {
-        self.shown.is_some_and(|(off, center, ..)| off != Vec2::ZERO || center != view.center)
+        self.shown.is_some_and(|(off, scale, center, zoom, _)| {
+            off != Vec2::ZERO || scale != 1.0 || center != view.center || zoom != view.zoom
+        })
     }
 }
 
@@ -280,10 +312,10 @@ mod tests {
     fn glide_lands_on_the_view() {
         let mut v = view();
         let mut g = Glide::default();
-        assert_eq!(g.step(&v, 0.0), v.center);
+        assert_eq!(g.step(&v, 0.0), Drawn::still(v.center));
         let from = v.center;
         v.scroll(Vec2::new(0.0, -100.0));
-        let c = g.step(&v, 0.016);
+        let c = g.step(&v, 0.016).center;
         assert!(c.y < from.y && c.y > v.center.y);
         assert!(g.moving(&v));
         for _ in 0..60 {
@@ -298,7 +330,7 @@ mod tests {
         let mut g = Glide::default();
         g.step(&v, 0.0);
         v.scroll(Vec2::new(0.0, -1e6));
-        let c = g.step(&v, 0.0);
+        let c = g.step(&v, 0.0).center;
         assert!((c.y - (v.center.y + v.size.y)).abs() < 1e-3);
     }
 
@@ -324,26 +356,64 @@ mod tests {
     fn glide_trails_half_the_way_it_came() {
         let mut v = view();
         let mut g = Glide::default();
-        g.step(&v, 0.0);
-        assert_eq!(g.trail(), Vec2::ZERO);
+        let d = g.step(&v, 0.0);
+        assert_eq!(g.trail(d), d);
         let from = v.center;
         v.scroll(Vec2::new(0.0, -100.0));
-        let c = g.step(&v, 0.016);
-        assert!((g.trail() - (from - c) * SHUTTER).length() < 1e-3);
+        let d = g.step(&v, 0.016);
+        let trail = g.trail(d);
+        assert!((trail.center - (d.center + (from - d.center) * SHUTTER)).length() < 1e-3);
+        assert_eq!(trail.scale, 1.0);
         for _ in 0..60 {
             g.step(&v, 0.016);
         }
-        assert_eq!(g.trail(), Vec2::ZERO);
+        let d = g.step(&v, 0.016);
+        assert_eq!(g.trail(d), d);
     }
 
     #[test]
-    fn glide_lands_at_once_on_zoom() {
+    fn glide_zooms_from_the_zoom_drawn() {
+        let mut v = view();
+        v.scroll(Vec2::new(0.0, -300.0));
+        let mut g = Glide::default();
+        g.step(&v, 0.0);
+        let at = v.from_world(v.center);
+        v.set_zoom(1.5);
+        let d = g.step(&v, 0.0);
+        // Drawn as before, the same place at the centre.
+        assert!((d.scale - 1.0 / 1.5).abs() < 1e-5);
+        assert_eq!(v.from_world(d.center).map(|a| a.0), at.map(|a| a.0));
+        let d = g.step(&v, 0.016);
+        assert!(d.scale > 1.0 / 1.5 && d.scale < 1.0);
+        let trail = g.trail(d);
+        assert!(trail.scale < d.scale);
+        assert!(g.moving(&v));
+        for _ in 0..60 {
+            g.step(&v, 0.016);
+        }
+        assert!(!g.moving(&v));
+        assert_eq!(g.step(&v, 0.016), Drawn::still(v.center));
+    }
+
+    #[test]
+    fn glide_starts_at_most_twice_the_zoom_away() {
+        let mut v = view();
+        let mut g = Glide::default();
+        g.step(&v, 0.0);
+        v.set_zoom(8.0);
+        assert_eq!(g.step(&v, 0.0).scale, 0.5);
+    }
+
+    #[test]
+    fn glide_lands_at_once_on_resize() {
         let mut v = view();
         let mut g = Glide::default();
         g.step(&v, 0.0);
         v.scroll(Vec2::new(0.0, -100.0));
         v.set_zoom(2.0);
-        assert_eq!(g.step(&v, 0.0), v.center);
-        assert_eq!(g.trail(), Vec2::ZERO);
+        v.size = Vec2::new(500.0, 300.0);
+        let d = g.step(&v, 0.0);
+        assert_eq!(d, Drawn::still(v.center));
+        assert_eq!(g.trail(d), d);
     }
 }
