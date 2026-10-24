@@ -107,27 +107,38 @@ pub enum Row {
     Blank,
 }
 
-/// The sections in as many columns as fit in `width` characters, in
-/// order, with the columns about equally tall.
+/// The sections in order, in no more columns than fit in `width`
+/// characters, with the tallest column as short as it can be.
 pub fn columns(width: usize) -> Vec<Vec<Row>> {
     let n = ((width + GAP) / (column_width() + GAP)).clamp(1, SECTIONS.len());
-    let rows = |s: &Section| s.keys.len() + 1;
-    let total = SECTIONS.iter().map(rows).sum::<usize>() + SECTIONS.len() - 1;
-    let target = total.div_ceil(n);
-    let mut out = vec![Vec::new()];
-    for s in SECTIONS {
-        let col = out.last().unwrap();
-        if !col.is_empty() && col.len() + 1 + rows(s) > target && out.len() < n {
+    // Filling each column as far as a height allows takes the fewest
+    // columns, so the first height that takes no more than n is the least.
+    let height = (1..).find(|&h| starts(h).filter(|&s| s).count() <= n).unwrap();
+    let mut out: Vec<Vec<Row>> = Vec::new();
+    for (s, start) in SECTIONS.iter().zip(starts(height)) {
+        if start {
             out.push(Vec::new());
+        } else {
+            out.last_mut().unwrap().push(Row::Blank);
         }
         let col = out.last_mut().unwrap();
-        if !col.is_empty() {
-            col.push(Row::Blank);
-        }
         col.push(Row::Title(s.title));
         col.extend(s.keys.iter().map(|&(k, d)| Row::Keys(k, d)));
     }
     out
+}
+
+/// Whether each section starts a column, when the sections fill the
+/// columns in order and a column ends before it grows taller than
+/// `height` rows.
+fn starts(height: usize) -> impl Iterator<Item = bool> {
+    let mut rows = 0;
+    SECTIONS.iter().map(move |s| {
+        let section = s.keys.len() + 1;
+        let start = rows == 0 || rows + 1 + section > height;
+        rows = if start { section } else { rows + 1 + section };
+        start
+    })
 }
 
 #[cfg(test)]
@@ -149,9 +160,30 @@ mod tests {
             assert_eq!(entries(&cols), all);
         }
         assert_eq!(columns(2 * column_width() + GAP).len(), 2);
-        // Two columns are about equally tall.
-        let cols = columns(2 * column_width() + GAP);
-        assert!(cols[0].len().abs_diff(cols[1].len()) <= 10);
+    }
+
+    /// The least height of the tallest column, over every way to cut
+    /// the sections into at most `n` columns in order.
+    fn least_height(n: usize) -> usize {
+        let rows: Vec<usize> = SECTIONS.iter().map(|s| s.keys.len() + 1).collect();
+        let tallest = |cuts: u32| {
+            let (mut col, mut tallest) = (0, 0);
+            for (i, r) in rows.iter().enumerate() {
+                col = if i == 0 || (cuts >> (i - 1)) & 1 == 1 { *r } else { col + 1 + r };
+                tallest = tallest.max(col);
+            }
+            tallest
+        };
+        (0..1 << (rows.len() - 1)).filter(|c: &u32| (c.count_ones() as usize) < n).map(tallest).min().unwrap()
+    }
+
+    #[test]
+    fn columns_are_as_short_as_they_can_be() {
+        for n in 1..=SECTIONS.len() {
+            let cols = columns(n * column_width() + (n - 1) * GAP);
+            assert!(cols.len() <= n);
+            assert_eq!(cols.iter().map(Vec::len).max(), Some(least_height(n)), "{n} columns");
+        }
     }
 
     #[test]

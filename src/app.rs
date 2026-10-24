@@ -137,7 +137,7 @@ fn page_image_rect(rect: egui::Rect, size: [usize; 2], scale: f32, current: f32,
     egui::Rect::from_min_size(min.to_pos2(), egui::vec2(size[0] as f32, size[1] as f32) / ppp)
 }
 
-/// Draws the overview of keys over `area`, in as many columns as fit,
+/// Draws the overview of keys over `area`, in no more columns than fit,
 /// scrolled to `ed.help_scroll`, which it keeps in range.
 fn draw_help(ed: &mut Editor, painter: &egui::Painter, area: egui::Rect) {
     let font = FontId::monospace(HELP_FONT);
