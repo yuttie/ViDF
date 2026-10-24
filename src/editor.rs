@@ -374,7 +374,7 @@ impl Editor {
     /// 'incsearch' does, scrolling to it from where the view was.
     fn preview_search(&mut self) {
         let Mode::Search { forward } = self.mode else { return };
-        self.view.center = self.line_view;
+        self.restore_view();
         self.preview = self.text.search(self.line_from, &self.line, forward);
         self.show_preview();
     }
@@ -394,6 +394,13 @@ impl Editor {
         self.line_from = before.unwrap_or(m.0);
         self.preview = Some(m);
         self.show_preview();
+    }
+
+    /// Puts the view back where it was when the command line opened,
+    /// kept on the document should the window have changed size since.
+    fn restore_view(&mut self) {
+        self.view.center = self.line_view;
+        self.view.scroll(Vec2::ZERO);
     }
 
     fn show_preview(&mut self) {
@@ -882,7 +889,7 @@ impl Editor {
     /// Leaves the command line for where it was opened.
     fn leave_line(&mut self) {
         if let Mode::Search { .. } = self.mode {
-            self.view.center = self.line_view;
+            self.restore_view();
             self.preview = None;
         }
         self.mode = if std::mem::take(&mut self.over_help) { Mode::Help } else { Mode::Normal };
@@ -1380,6 +1387,24 @@ mod tests {
         e.key(Key::Ctrl('g'));
         keys(&mut e, " ");
         assert_eq!(shown(&e), Some((0, 0)));
+    }
+
+    #[test]
+    fn views_put_back_after_a_resize_stay_on_the_document() {
+        let mut e = editor();
+        keys(&mut e, "/alph");
+        // The window grows taller as the search is typed; the app keeps
+        // the view on the document by scrolling it by nothing.
+        e.view.size = Vec2::new(624.0, 800.0);
+        e.view.scroll(Vec2::ZERO);
+        // Back where it was without a match, and when the search is left,
+        // but still on the document, which scrolling by nothing keeps it on.
+        for k in [Key::Char('x'), Key::Esc] {
+            e.key(k);
+            let center = e.view.center;
+            e.view.scroll(Vec2::ZERO);
+            assert_eq!(e.view.center, center, "{k:?}");
+        }
     }
 
     #[test]
