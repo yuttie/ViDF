@@ -55,7 +55,8 @@ const CURSOR: [f32; 4] = [0.95, 0.25, 0.1, 0.45];
 /// highlights.
 const MATCH: [f32; 4] = [0.9, 0.45, 0.0, 1.0];
 const MATCH_FILL: [f32; 4] = [1.0, 0.6, 0.0, 0.15];
-/// The match at the cursor stands out, as with Neovim's CurSearch.
+/// The match at the cursor, or the one found as a search is typed,
+/// stands out, as with Neovim's CurSearch.
 const CURRENT_MATCH_FILL: [f32; 4] = [1.0, 0.6, 0.0, 0.45];
 const NOTE_BACKGROUND: [f32; 4] = [1.0, 1.0, 0.97, 1.0];
 /// Lines kept between the cursor and the edge of the viewport, in points.
@@ -87,6 +88,11 @@ pub struct Editor {
     /// Whether the matches of the last search are shown; `:noh` and ^L
     /// hide them until the next search.
     matches_shown: bool,
+    /// Where the view was when the command line opened, to go back to
+    /// when a search typed there is not taken.
+    line_view: Vec2,
+    /// The match of the search being typed, shown before it runs.
+    preview: Option<(Pos, Pos)>,
     quit_after_save: bool,
     /// First row of the overview of keys on screen.
     pub help_scroll: usize,
@@ -345,6 +351,17 @@ impl Editor {
                 self.message = format!("/{needle}");
             }
             None => self.message = format!("pattern not found: {needle}"),
+        }
+    }
+
+    /// Shows the first match of the search being typed, as Vim's
+    /// 'incsearch' does, scrolling to it from where the view was.
+    fn preview_search(&mut self) {
+        let Mode::Search { forward } = self.mode else { return };
+        self.view.center = self.line_view;
+        self.preview = self.text.search(self.cursor, &self.line, forward);
+        if let Some(r) = self.preview.and_then(|(a, _)| self.glyph_world(a)) {
+            self.view.ensure_visible(r, SCROLL_OFF * self.view.zoom);
         }
     }
 
@@ -734,6 +751,7 @@ impl Editor {
             Mode::Command | Mode::Search { .. } => {
                 let text = text.trim_end_matches('\n');
                 self.line.extend(text.chars().filter_map(|c| if c == '\n' { Some(' ') } else { blank(c) }));
+                self.preview_search();
             }
             Mode::Normal | Mode::Visual { .. } => {
                 // Like a key that no command takes, it ends one begun.
@@ -771,6 +789,7 @@ impl Editor {
     fn start_line(&mut self, mode: Mode) {
         self.line.clear();
         self.mode = mode;
+        self.line_view = self.view.center;
     }
 
     fn line_key(&mut self, k: Key, fx: &mut Vec<Effect>) {
@@ -779,8 +798,11 @@ impl Editor {
             Key::Backspace if self.line.is_empty() => self.leave_line(),
             Key::Backspace => {
                 self.line.pop();
+                self.preview_search();
             }
             Key::Enter => {
+                // The search runs from the cursor again, to the match shown.
+                self.preview = None;
                 let line = std::mem::take(&mut self.line);
                 let over_help = std::mem::take(&mut self.over_help);
                 let mode = std::mem::replace(&mut self.mode, Mode::Normal);
@@ -803,7 +825,10 @@ impl Editor {
                     _ => {}
                 }
             }
-            Key::Char(c) => self.line.push(c),
+            Key::Char(c) => {
+                self.line.push(c);
+                self.preview_search();
+            }
             _ => {}
         }
         self.changed();
@@ -811,6 +836,10 @@ impl Editor {
 
     /// Leaves the command line for where it was opened.
     fn leave_line(&mut self) {
+        if let Mode::Search { .. } = self.mode {
+            self.view.center = self.line_view;
+            self.preview = None;
+        }
         self.mode = if std::mem::take(&mut self.over_help) { Mode::Help } else { Mode::Normal };
     }
 
@@ -931,9 +960,15 @@ impl Editor {
                 AnnotKind::Note { at, text, size } => note_shapes(&mut out, a.page, *at, text, *size, a.color),
             }
         }
-        if self.matches_shown && let Some((needle, _)) = &self.last_search {
+        // A search being typed shows its matches instead.
+        let needle = match self.mode {
+            Mode::Search { .. } if !self.line.is_empty() => Some(&self.line),
+            _ if self.matches_shown => self.last_search.as_ref().map(|(s, _)| s),
+            _ => None,
+        };
+        if let Some(needle) = needle {
             let at_cursor = |&(a, b): &(Pos, Pos)| a <= self.cursor && self.cursor <= b;
-            let current = self.text.matches(self.cursor.page, needle).into_iter().find(at_cursor);
+            let current = self.preview.or_else(|| self.text.matches(self.cursor.page, needle).into_iter().find(at_cursor));
             // Over highlights, under notes, which hide the text below them.
             let mut outline = |(a, b), fill| {
                 for (page, quad) in self.text.line_quads(a, b) {
@@ -1205,6 +1240,32 @@ mod tests {
         keys(&mut e, "w");
         assert!(current_match(&e).is_empty());
         assert_eq!(outlined(&e), [0; 2]);
+    }
+
+    #[test]
+    fn searches_show_their_match_as_they_are_typed() {
+        let mut e = editor();
+        let (cursor, center) = (e.cursor, e.view.center);
+        // From the cursor on the first "alpha", the next is on page 1,
+        // below the screen.
+        keys(&mut e, "/alph");
+        assert_eq!((e.cursor, current_match(&e)), (cursor, vec![1]));
+        assert_ne!(e.view.center, center);
+        // The view goes back without a match, as without a search.
+        keys(&mut e, "x");
+        assert_eq!((e.view.center, outlined(&e)), (center, vec![]));
+        e.key(Key::Backspace);
+        assert_eq!(current_match(&e), [1]);
+        for _ in 0..4 {
+            e.key(Key::Backspace);
+        }
+        assert_eq!((e.mode, e.view.center), (Mode::Search { forward: true }, center));
+        // And when the search is not taken, with nothing shown as before.
+        keys(&mut e, "alph\x1b");
+        assert_eq!((e.cursor, e.view.center, outlined(&e)), (cursor, center, vec![]));
+        // Enter goes to the match shown.
+        keys(&mut e, "/alph\n");
+        assert_eq!(e.cursor, Pos { page: 1, idx: 0 });
     }
 
     #[test]
