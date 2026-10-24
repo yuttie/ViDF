@@ -86,6 +86,12 @@ impl View {
         Rect::from_center_size(self.center, self.size)
     }
 
+    /// Whether any of `page` is in the viewport.
+    pub fn shows(&self, page: usize) -> bool {
+        let (r, v) = (self.page_rect(page), self.viewport());
+        r.max.y >= v.min.y && r.min.y <= v.max.y
+    }
+
     pub fn set_zoom(&mut self, zoom: f32) {
         let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
         self.center *= zoom / self.zoom;

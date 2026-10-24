@@ -438,6 +438,16 @@ impl DocText {
         None
     }
 
+    /// Every match of `needle` on `page`, in reading order, matched as
+    /// `search` does.
+    pub fn matches(&self, page: usize, needle: &str) -> Vec<(Pos, Pos)> {
+        let needle: Vec<char> = needle.to_lowercase().chars().collect();
+        if needle.is_empty() {
+            return vec![];
+        }
+        self.hits_on(page, &needle)
+    }
+
     /// Matches of a lowercased, non-empty `needle` on `page`.
     fn hits_on(&self, page: usize, needle: &[char]) -> Vec<(Pos, Pos)> {
         let Some(t) = self.page(page) else { return vec![] };

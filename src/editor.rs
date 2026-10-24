@@ -42,6 +42,8 @@ pub enum Effect {
 
 pub enum Shape {
     Quad { page: usize, quad: Quad, color: [f32; 4], z: f32 },
+    /// The edges of a quad, as a line as thin at any zoom.
+    Outline { page: usize, quad: Quad, color: [f32; 4], z: f32 },
     Rect { page: usize, rect: Rect, color: [f32; 4], z: f32 },
     Text { page: usize, at: Vec2, text: String, size: f32, color: [f32; 3], z: f32 },
 }
@@ -49,6 +51,10 @@ pub enum Shape {
 const HIGHLIGHT_ALPHA: f32 = 0.4;
 const SELECTION: [f32; 4] = [0.25, 0.45, 1.0, 0.3];
 const CURSOR: [f32; 4] = [0.95, 0.25, 0.1, 0.45];
+/// Matches of the search are outlined, so that they do not pass for
+/// highlights.
+const MATCH: [f32; 4] = [0.9, 0.45, 0.0, 1.0];
+const MATCH_FILL: [f32; 4] = [1.0, 0.6, 0.0, 0.15];
 const NOTE_BACKGROUND: [f32; 4] = [1.0, 1.0, 0.97, 1.0];
 /// Lines kept between the cursor and the edge of the viewport, in points.
 const SCROLL_OFF: f32 = 36.0;
@@ -76,6 +82,9 @@ pub struct Editor {
     pub color: usize,
     pub message: String,
     last_search: Option<(String, bool)>,
+    /// Whether the matches of the last search are shown; `:noh` hides
+    /// them until the next search.
+    hlsearch: bool,
     quit_after_save: bool,
     /// First row of the overview of keys on screen.
     pub help_scroll: usize,
@@ -217,11 +226,7 @@ impl Editor {
         let v = self.view.viewport();
         let x = self.cursor_world().map_or(v.center().x, |r| r.center().x);
         let w = Vec2::new(x, v.max.y - v.height() * fy);
-        let candidates = (0..self.view.pages.len()).filter_map(|page| {
-            let r = self.view.page_rect(page);
-            if r.max.y < v.min.y || r.min.y > v.max.y {
-                return None;
-            }
+        let candidates = (0..self.view.pages.len()).filter(|&page| self.view.shows(page)).filter_map(|page| {
             // Page y grows downwards, world y upwards.
             let (top, bottom) = (self.view.to_page(page, v.max).y, self.view.to_page(page, v.min).y);
             let p = self.text.nearest_in(page, self.view.to_page(page, w), top, bottom)?;
@@ -330,6 +335,8 @@ impl Editor {
     }
 
     fn search(&mut self, needle: &str, forward: bool) {
+        self.hlsearch = true;
+        self.changed();
         match self.text.search(self.cursor, needle, forward) {
             Some((a, _)) => {
                 self.cursor = a;
@@ -879,7 +886,7 @@ impl Editor {
                 Ok(z) => self.zoom(z / 100.0 / self.view.zoom),
                 Err(_) => self.message = format!("zoom: {:.0}%", self.view.zoom * 100.0),
             },
-            "noh" | "nohlsearch" => {}
+            "noh" | "nohlsearch" => self.hlsearch = false,
             "h" | "help" => {
                 self.mode = Mode::Help;
                 self.help_scroll = 0;
@@ -911,6 +918,17 @@ impl Editor {
                     }
                 }
                 AnnotKind::Note { at, text, size } => note_shapes(&mut out, a.page, *at, text, *size, a.color),
+            }
+        }
+        if let Some((needle, _)) = self.last_search.as_ref().filter(|_| self.hlsearch) {
+            // Over highlights, under notes, which hide the text below them.
+            for page in (0..self.view.pages.len()).filter(|&p| self.view.shows(p)) {
+                for (a, b) in self.text.matches(page, needle) {
+                    for (page, quad) in self.text.line_quads(a, b) {
+                        out.push(Shape::Quad { page, quad, color: MATCH_FILL, z: 1.5 });
+                        out.push(Shape::Outline { page, quad, color: MATCH, z: 1.5 });
+                    }
+                }
             }
         }
         if let Some((page, at)) = self.insert {
@@ -1108,6 +1126,30 @@ mod tests {
         assert_eq!(e.cursor, Pos { page: 1, idx: 22 });
         let fx = keys(&mut e, "ggvjy");
         assert_eq!(fx, vec![Effect::Yank("alpha beta gamma d".into())]);
+    }
+
+    /// Pages of the matches outlined.
+    fn outlined(e: &Editor) -> Vec<usize> {
+        e.shapes().iter().filter_map(|s| if let Shape::Outline { page, .. } = s { Some(*page) } else { None }).collect()
+    }
+
+    #[test]
+    fn matches_on_screen_are_outlined() {
+        let mut e = editor();
+        assert!(outlined(&e).is_empty());
+        // Page 1 is below the screen.
+        keys(&mut e, "/a\n");
+        assert_eq!(outlined(&e), [0; 6]);
+        keys(&mut e, ":noh\n");
+        assert!(outlined(&e).is_empty());
+        // Until the next search, as in Vim.
+        keys(&mut e, "N");
+        assert_eq!(outlined(&e), [0; 6]);
+        keys(&mut e, "J");
+        assert_eq!(outlined(&e), [1; 6]);
+        // One outline for each line a match is on.
+        keys(&mut e, "/gamma delta\n");
+        assert_eq!(outlined(&e), [1; 2]);
     }
 
     #[test]

@@ -29,6 +29,8 @@ const MAX_TEXTURE: f32 = 6144.0;
 const BACKGROUND: Color32 = Color32::from_rgb(46, 46, 51);
 const STATUS_BACKGROUND: Color32 = Color32::from_rgb(26, 26, 31);
 const STATUS_TEXT: Color32 = Color32::from_rgb(230, 230, 230);
+/// Width of `Shape::Outline`, in logical pixels.
+const OUTLINE_WIDTH: f32 = 1.5;
 const HELP_FONT: f32 = 14.0;
 const HELP_MARGIN: f32 = 24.0;
 const HELP_BACKGROUND: Color32 = Color32::from_rgba_premultiplied(20, 20, 24, 240);
@@ -400,7 +402,7 @@ impl Viewer {
         let to_page = |page: usize, p: Vec2| to_screen(view.to_world(page, p));
         let mut shapes = self.ed.shapes();
         let z = |s: &Shape| match s {
-            Shape::Quad { z, .. } | Shape::Rect { z, .. } | Shape::Text { z, .. } => *z,
+            Shape::Quad { z, .. } | Shape::Outline { z, .. } | Shape::Rect { z, .. } | Shape::Text { z, .. } => *z,
         };
         shapes.sort_by(|a, b| z(a).total_cmp(&z(b)));
         for shape in shapes {
@@ -408,6 +410,10 @@ impl Viewer {
                 Shape::Quad { page, quad, color: c, .. } => {
                     let points = [quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(page, p)).to_vec();
                     painter.add(EShape::convex_polygon(points, color(c), Stroke::NONE));
+                }
+                Shape::Outline { page, quad, color: c, .. } => {
+                    let points = [quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(page, p)).to_vec();
+                    painter.add(EShape::closed_line(points, Stroke::new(OUTLINE_WIDTH, color(c))));
                 }
                 Shape::Rect { page, rect, color: c, .. } => {
                     let r = egui::Rect::from_two_pos(to_page(page, rect.min), to_page(page, rect.max));
