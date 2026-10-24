@@ -41,6 +41,8 @@ pub enum Effect {
 }
 
 pub enum Shape {
+    /// Multiplied with the page under it, so that text stays as dark.
+    Highlight { page: usize, quad: Quad, color: [f32; 3], z: f32 },
     Quad { page: usize, quad: Quad, color: [f32; 4], z: f32 },
     /// The edges of a quad, drawn the same width at any zoom.
     Outline { page: usize, quad: Quad, color: [f32; 4], z: f32 },
@@ -48,7 +50,6 @@ pub enum Shape {
     Text { page: usize, at: Vec2, text: String, size: f32, color: [f32; 3], z: f32 },
 }
 
-const HIGHLIGHT_ALPHA: f32 = 0.4;
 const SELECTION: [f32; 4] = [0.25, 0.45, 1.0, 0.3];
 const CURSOR: [f32; 4] = [0.95, 0.25, 0.1, 0.45];
 /// Matches of the search are outlined, so that they do not pass for
@@ -1014,9 +1015,8 @@ impl Editor {
             }
             match &a.kind {
                 AnnotKind::Highlight { quads } => {
-                    let [r, g, b] = a.color;
                     for q in quads {
-                        out.push(Shape::Quad { page: a.page, quad: *q, color: [r, g, b, HIGHLIGHT_ALPHA], z: 1.0 });
+                        out.push(Shape::Highlight { page: a.page, quad: *q, color: a.color, z: 1.0 });
                     }
                 }
                 AnnotKind::Note { at, text, size } => note_shapes(&mut out, a.page, *at, text, *size, a.color),

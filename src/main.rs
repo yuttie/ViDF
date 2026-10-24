@@ -3,6 +3,7 @@ mod app;
 mod editor;
 mod geom;
 mod help;
+mod multiply;
 mod pdf;
 mod text;
 mod view;

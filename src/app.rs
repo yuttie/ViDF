@@ -16,6 +16,7 @@ use eframe::egui::{
 use crate::editor::{Editor, Effect, Key, Shape};
 use crate::help::{self, Row};
 use crate::geom::{Rect, Vec2};
+use crate::multiply::{self, Highlights};
 use crate::view::Glide;
 use crate::worker::{self, Request, Response, Waker, Worker};
 
@@ -99,6 +100,9 @@ fn open(
                 return Err(Box::new(OnCpu));
             }
             started.set(true);
+            if let Some(rs) = &cc.wgpu_render_state {
+                multiply::install(rs);
+            }
             // Keys belong to the editor: egui would quit on Ctrl+Q and
             // scale its whole UI on Ctrl+=, Ctrl+- and Ctrl+0.
             cc.egui_ctx.options_mut(|o| {
@@ -407,11 +411,23 @@ impl Viewer {
         let to_page = |page: usize, p: Vec2| to_screen(view.to_world(page, p));
         let mut shapes = self.ed.shapes(center);
         let z = |s: &Shape| match s {
-            Shape::Quad { z, .. } | Shape::Outline { z, .. } | Shape::Rect { z, .. } | Shape::Text { z, .. } => *z,
+            Shape::Highlight { z, .. }
+            | Shape::Quad { z, .. }
+            | Shape::Outline { z, .. }
+            | Shape::Rect { z, .. }
+            | Shape::Text { z, .. } => *z,
         };
         shapes.sort_by(|a, b| z(a).total_cmp(&z(b)));
+        // Highlights next to each other in drawing order are drawn at once.
+        let mut highlights = Highlights::default();
         for shape in shapes {
+            if !matches!(shape, Shape::Highlight { .. }) && !highlights.is_empty() {
+                painter.add(std::mem::take(&mut highlights).shape(painter.clip_rect()));
+            }
             match shape {
+                Shape::Highlight { page, quad, color, .. } => {
+                    highlights.push([quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(page, p)), color);
+                }
                 Shape::Quad { page, quad, color: c, .. } => {
                     let points = [quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(page, p)).to_vec();
                     painter.add(EShape::convex_polygon(points, color(c), Stroke::NONE));
@@ -429,6 +445,9 @@ impl Viewer {
                     painter.text(to_page(page, at), Align2::LEFT_TOP, text, font, color([r, g, b, 1.0]));
                 }
             }
+        }
+        if !highlights.is_empty() {
+            painter.add(highlights.shape(painter.clip_rect()));
         }
     }
 
