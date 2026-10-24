@@ -1253,7 +1253,10 @@ mod tests {
         // Page 1 is below the screen.
         keys(&mut e, "/a\n");
         assert_eq!(outlined(&e), [0; 6]);
-        keys(&mut e, ":noh\n");
+        // Until another search is typed after / or ?.
+        keys(&mut e, "/");
+        assert_eq!(outlined(&e), [0; 6]);
+        keys(&mut e, "\x1b:noh\n");
         assert!(outlined(&e).is_empty());
         // Until the next search, as in Vim.
         keys(&mut e, "N");
