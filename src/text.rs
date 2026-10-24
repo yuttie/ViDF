@@ -446,15 +446,12 @@ impl DocText {
         if needle.is_empty() {
             return vec![];
         }
-        let mut hits = self.hits_on(page, &needle);
-        let mut end = None;
-        hits.retain(|h| {
-            let keep = end.is_none_or(|e| h.0 > e);
-            if keep {
-                end = Some(h.1);
+        let mut hits: Vec<(Pos, Pos)> = Vec::new();
+        for h in self.hits_on(page, &needle) {
+            if hits.last().is_none_or(|last| h.0 > last.1) {
+                hits.push(h);
             }
-            keep
-        });
+        }
         hits
     }
 
