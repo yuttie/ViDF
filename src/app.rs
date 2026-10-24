@@ -142,6 +142,10 @@ fn page_image_rect(rect: egui::Rect, size: [usize; 2], scale: f32, current: f32,
 fn draw_help(ed: &mut Editor, painter: &egui::Painter, area: egui::Rect) {
     let font = FontId::monospace(HELP_FONT);
     let (char_w, row_h) = painter.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font) * 1.25));
+    // Text goes on whole pixels; rows a fraction of a pixel apart would be
+    // spaced unevenly.
+    let ppp = painter.pixels_per_point();
+    let row_h = (row_h * ppp).round() / ppp;
     let inner = area.shrink(HELP_MARGIN);
     let cols = help::columns((inner.width() / char_w) as usize);
     // The title, the note and a blank line stay put; the columns scroll.
@@ -440,6 +444,9 @@ mod tests {
                         if let Some((_, u)) = texts[..i].iter().find(|(q, _)| q.intersects(*r)) {
                             panic!("{at}: {t:?} overlaps {u:?}");
                         }
+                        // Whole pixels below the title, so evenly spaced.
+                        let below = (r.top() - texts[0].0.top()) * ppp;
+                        assert!((below - below.round()).abs() < 1e-3, "{at}: {t:?} {below} pixels down");
                     }
                     bottom.push(texts.iter().map(|(r, _)| r.top()).fold(0.0, f32::max));
                     seen.extend(texts.into_iter().map(|(_, t)| t));
