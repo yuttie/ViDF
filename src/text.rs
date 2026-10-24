@@ -411,7 +411,8 @@ impl DocText {
 
     /// Case-insensitive search for `needle`, starting after (or before) `from`.
     /// Matches may span line breaks within a page, which read as a space, or
-    /// as nothing after a hyphen. Wraps around the document.
+    /// as nothing after a hyphen. Wraps around the document. Like Vim, with
+    /// 'c' in its default 'cpoptions', it goes only to the matches shown.
     pub fn search(&self, from: Pos, needle: &str, forward: bool) -> Option<(Pos, Pos)> {
         let needle: Vec<char> = needle.to_lowercase().chars().collect();
         if needle.is_empty() || self.pages.is_empty() {
@@ -446,16 +447,11 @@ impl DocText {
         if needle.is_empty() {
             return vec![];
         }
-        let mut hits: Vec<(Pos, Pos)> = Vec::new();
-        for h in self.hits_on(page, &needle) {
-            if hits.last().is_none_or(|last| h.0 > last.1) {
-                hits.push(h);
-            }
-        }
-        hits
+        self.hits_on(page, &needle)
     }
 
-    /// Matches of a lowercased, non-empty `needle` on `page`.
+    /// Matches of a lowercased, non-empty `needle` on `page`, each
+    /// starting after the end of the one before.
     fn hits_on(&self, page: usize, needle: &[char]) -> Vec<(Pos, Pos)> {
         let Some(t) = self.page(page) else { return vec![] };
         // Flatten the page into chars with a glyph index for each.
@@ -473,7 +469,7 @@ impl DocText {
             }
             chars.extend(g.c.to_lowercase().map(|c| Flat { c, glyph: i, optional: false, line_break: false }));
         }
-        let mut hits = Vec::new();
+        let mut hits: Vec<(Pos, Pos)> = Vec::new();
         for s in 0..chars.len() {
             if chars[s].c != needle[0] {
                 continue;
@@ -482,7 +478,10 @@ impl DocText {
                 // A match from a line break starts on the next line; a line
                 // break alone is no match.
                 let Some(first) = chars[s..end].iter().find(|c| !c.line_break) else { continue };
-                hits.push((Pos { page, idx: first.glyph }, Pos { page, idx: chars[end - 1].glyph }));
+                let hit = (Pos { page, idx: first.glyph }, Pos { page, idx: chars[end - 1].glyph });
+                if hits.last().is_none_or(|last| hit.0 > last.1) {
+                    hits.push(hit);
+                }
             }
         }
         hits
@@ -617,8 +616,10 @@ mod tests {
         let d = DocText { pages: vec![Some(page(&["a ... aaaa"]))] };
         assert_eq!(d.matches(0, ".."), [(p(0, 2), p(0, 3))]);
         assert_eq!(d.matches(0, "aa"), [(p(0, 6), p(0, 7)), (p(0, 8), p(0, 9))]);
-        // The search still goes to each.
-        assert_eq!(d.search(p(0, 2), "..", true), Some((p(0, 3), p(0, 4))));
+        // Nor does the search go to one inside another, as in Vim.
+        assert_eq!(d.search(p(0, 2), "..", true), Some((p(0, 2), p(0, 3))));
+        assert_eq!(d.search(p(0, 6), "aa", true), Some((p(0, 8), p(0, 9))));
+        assert_eq!(d.search(p(0, 8), "aa", false), Some((p(0, 6), p(0, 7))));
     }
 
     #[test]

@@ -1277,6 +1277,30 @@ mod tests {
     }
 
     #[test]
+    fn searches_go_only_to_the_matches_shown() {
+        // Not to the second ".." of "...", which is not outlined, as in Vim.
+        let mut e = editor_with(&[("a ... aaaa", 50.0, 100.0)]);
+        // The cursor and whether the current match is filled from it.
+        let current = |e: &Editor| {
+            let filled = e.shapes().iter().find_map(|s| match s {
+                Shape::Quad { quad, color, .. } if *color == CURRENT_MATCH_FILL => Some(quad.ul),
+                _ => None,
+            });
+            (e.cursor.idx, filled.is_some() && filled == e.text.glyph(e.cursor).map(|g| g.quad.ul))
+        };
+        keys(&mut e, "/..\n");
+        assert_eq!(current(&e), (2, true));
+        keys(&mut e, "n");
+        assert_eq!(current(&e), (2, true));
+        keys(&mut e, "/aa\nn");
+        assert_eq!(current(&e), (8, true));
+        // So with ^G while typing.
+        keys(&mut e, "0/aa");
+        e.key(Key::Ctrl('g'));
+        assert_eq!(e.preview.map(|(a, _)| a.idx), Some(8));
+    }
+
+    #[test]
     fn searches_show_their_match_as_they_are_typed() {
         let mut e = editor();
         let (cursor, center) = (e.cursor, e.view.center);
