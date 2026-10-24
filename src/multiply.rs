@@ -97,10 +97,19 @@ pub fn install(rs: &RenderState) {
 #[derive(Default)]
 pub struct Highlights {
     quads: Vec<([Pos2; 4], [f32; 3])>,
+    /// How many times each place is drawn, to blur it; 0 means once.
+    times: u32,
     vertices: OnceLock<(wgpu::Buffer, u32)>,
 }
 
 impl Highlights {
+    /// Highlights each drawn `times` times, by the colour's `times`th
+    /// root, so that where all cover a place it is multiplied by the
+    /// colour once.
+    pub fn times(times: u32) -> Self {
+        Highlights { times, ..Default::default() }
+    }
+
     pub fn push(&mut self, corners: [Pos2; 4], color: [f32; 3]) {
         self.quads.push((corners, color));
     }
@@ -134,6 +143,7 @@ impl CallbackTrait for Highlights {
         let mut data = Vec::with_capacity(self.quads.len() * 6 * VERTEX_LEN);
         for (corners, color) in &self.quads {
             let color = if p.linear { color.map(linear_from_gamma) } else { *color };
+            let color = color.map(|c| c.powf(1.0 / self.times.max(1) as f32));
             for i in [0, 1, 2, 0, 2, 3] {
                 data.extend(clip(corners[i]));
                 data.extend(color);

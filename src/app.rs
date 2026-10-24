@@ -218,6 +218,15 @@ fn page_image_rect(rect: egui::Rect, size: [usize; 2], scale: f32, current: f32,
     egui::Rect::from_min_size(min.to_pos2(), egui::vec2(size[0] as f32, size[1] as f32) / ppp)
 }
 
+/// The opacity to draw something of opacity `a` with the `k`th of `n`
+/// times, over the ones before, so that where all cover a place each
+/// weighs the same and they show as it would once: the kth leaves 1 - a
+/// k/n of what was under them all.
+fn blur_alpha(a: f32, k: usize, n: usize) -> f32 {
+    let n = n as f32;
+    (a / n / (1.0 - a * k as f32 / n)).min(1.0)
+}
+
 /// The band a quad sweeps from `tail` to `head`, `color` at the head
 /// fading out towards the tail.
 fn trail_mesh(head: [Pos2; 4], tail: [Pos2; 4], color: Color32) -> egui::Mesh {
@@ -426,11 +435,10 @@ impl Viewer {
         }
     }
 
-    /// Draws the pages as seen as `drawn`, blurred from there back to
-    /// `trail`, and over everything the cursor at its corners, blurred
-    /// with the pages, over the trail it leaves back to the corners of its
-    /// end. What else is over the pages is drawn sharp as `drawn`, as
-    /// multiplying highlights again would darken them.
+    /// Draws the pages and what is over them as seen as `drawn`, blurred
+    /// from there back to `trail`, and over everything the cursor at its
+    /// corners, blurred with the pages, over the trail it leaves back to
+    /// the corners of its end.
     fn draw_pages(
         &self,
         painter: &egui::Painter,
@@ -472,8 +480,6 @@ impl Viewer {
                 }
             }
         }
-        let to_screen = screen(drawn);
-        let to_page = |page: usize, p: Vec2| to_screen(view.to_world(page, p));
         let mut shapes = self.ed.shapes(drawn);
         let z = |s: &Shape| match s {
             Shape::Highlight { z, .. }
@@ -484,30 +490,37 @@ impl Viewer {
         };
         shapes.sort_by(|a, b| z(a).total_cmp(&z(b)));
         // Highlights next to each other in drawing order are drawn at once.
-        let mut highlights = Highlights::default();
-        for shape in shapes {
+        let mut highlights = Highlights::times(samples as u32);
+        for shape in &shapes {
             if !matches!(shape, Shape::Highlight { .. }) && !highlights.is_empty() {
-                painter.add(std::mem::take(&mut highlights).shape(painter.clip_rect()));
+                let done = std::mem::replace(&mut highlights, Highlights::times(samples as u32));
+                painter.add(done.shape(painter.clip_rect()));
             }
-            match shape {
-                Shape::Highlight { page, quad, color, .. } => {
-                    highlights.push([quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(page, p)), color);
-                }
-                Shape::Quad { page, quad, color: c, .. } => {
-                    let points = [quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(page, p)).to_vec();
-                    painter.add(EShape::convex_polygon(points, color(c), Stroke::NONE));
-                }
-                Shape::Outline { page, quad, color: c, .. } => {
-                    let points = [quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(page, p)).to_vec();
-                    painter.add(EShape::closed_line(points, Stroke::new(OUTLINE_WIDTH, color(c))));
-                }
-                Shape::Rect { page, rect, color: c, .. } => {
-                    let r = egui::Rect::from_two_pos(to_page(page, rect.min), to_page(page, rect.max));
-                    painter.rect_filled(r, 0.0, color(c));
-                }
-                Shape::Text { page, at, text, size, color: [r, g, b], .. } => {
-                    let font = FontId::monospace(size * view.zoom * drawn.scale);
-                    painter.text(to_page(page, at), Align2::LEFT_TOP, text, font, color([r, g, b, 1.0]));
+            // Each shape is blurred with the pages.
+            for k in 0..samples {
+                let d = sample(k);
+                let to_page = |page: usize, p: Vec2| screen(d)(view.to_world(page, p));
+                let fade = |[r, g, b, a]: [f32; 4]| color([r, g, b, blur_alpha(a, k, samples)]);
+                match shape {
+                    Shape::Highlight { page, quad, color, .. } => {
+                        highlights.push([quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(*page, p)), *color);
+                    }
+                    Shape::Quad { page, quad, color: c, .. } => {
+                        let points = [quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(*page, p)).to_vec();
+                        painter.add(EShape::convex_polygon(points, fade(*c), Stroke::NONE));
+                    }
+                    Shape::Outline { page, quad, color: c, .. } => {
+                        let points = [quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(*page, p)).to_vec();
+                        painter.add(EShape::closed_line(points, Stroke::new(OUTLINE_WIDTH, fade(*c))));
+                    }
+                    Shape::Rect { page, rect, color: c, .. } => {
+                        let r = egui::Rect::from_two_pos(to_page(*page, rect.min), to_page(*page, rect.max));
+                        painter.rect_filled(r, 0.0, fade(*c));
+                    }
+                    Shape::Text { page, at, text, size, color: [r, g, b], .. } => {
+                        let font = FontId::monospace(size * view.zoom * d.scale);
+                        painter.text(to_page(*page, *at), Align2::LEFT_TOP, text, font, fade([*r, *g, *b, 1.0]));
+                    }
                 }
             }
         }
@@ -747,10 +760,12 @@ mod tests {
         let ctx = egui::Context::default();
         // What is drawn, in order: h for a set of highlights, r for a rect
         // and t for text.
-        let drawn = |v: &Viewer| -> String {
+        // Drawn as the view is, or moving 40 points down to it.
+        let drawn_moving = |v: &Viewer, moved: f32| -> String {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let still = Drawn::still(v.ed.view.center);
-                v.draw_pages(&ui.painter_at(area), area, 1.0, still, still, None);
+                let trail = Drawn::still(v.ed.view.center + Vec2::new(0.0, moved));
+                v.draw_pages(&ui.painter_at(area), area, 1.0, still, trail, None);
             });
             out.textures_delta.clear();
             let kind = |s: &EShape| match s {
@@ -764,8 +779,13 @@ mod tests {
             };
             out.shapes.iter().map(|s| kind(&s.shape)).collect()
         };
+        let drawn = |v: &Viewer| drawn_moving(v, 0.0);
         // The page, both highlights in one callback, then the note.
         assert_eq!(drawn(&v), "rhrrt");
+        // Blurred, each of them every 2 pixels of the 40 moved, the
+        // highlights still at once.
+        let times = |s: &str| s.repeat(20);
+        assert_eq!(drawn_moving(&v, 40.0), format!("{}h{}{}{}", times("r"), times("r"), times("r"), times("t")));
         // Highlights drawn last are drawn too.
         v.ed.annots.remove(1);
         assert_eq!(drawn(&v), "rh");
@@ -797,6 +817,21 @@ mod tests {
             m.indices.chunks(3).map(triangle).sum::<f32>()
         };
         assert!((area(&down) - 8.0 * 90.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn blurred_shapes_show_as_they_would_once() {
+        for a in [0.15, 0.45, 1.0] {
+            for n in [1, 2, 7, 32] {
+                // Over black, in white, all n times at the same place.
+                let shown = (0..n).fold(0.0, |under, k| {
+                    let alpha = blur_alpha(a, k, n);
+                    assert!((0.0..=1.0).contains(&alpha), "{a} {k} {n}");
+                    under * (1.0 - alpha) + alpha
+                });
+                assert!((shown - a).abs() < 1e-5, "{a} {n}: {shown}");
+            }
+        }
     }
 
     #[test]
