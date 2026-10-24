@@ -15,6 +15,9 @@ pub const MAX_ZOOM: f32 = 8.0;
 const GLIDE_TIME: f32 = 0.04;
 /// How near a glide gets to the view before it lands, in logical pixels.
 const GLIDE_LANDS: f32 = 0.25;
+/// Share of a frame's glide that its motion blur spans, as a camera's
+/// shutter open half the frame.
+const SHUTTER: f32 = 0.5;
 
 #[derive(Default)]
 pub struct View {
@@ -185,6 +188,9 @@ pub struct Glide {
     /// The offset is kept apart from the centre, which far down a long
     /// document is too coarse to hold it to a quarter of a pixel.
     shown: Option<(Vec2, Vec2, f32, Vec2)>,
+    /// From the centre drawn back along the way it came this frame, as
+    /// far as the shutter was open.
+    trail: Vec2,
 }
 
 impl Glide {
@@ -194,15 +200,23 @@ impl Glide {
     /// as far as pages are rendered ahead of the view, so that every page
     /// it passes is rendered or being rendered.
     pub fn step(&mut self, view: &View, dt: f32) -> Vec2 {
-        let off = match self.shown {
+        let (from, off) = match self.shown {
             Some((off, center, zoom, size)) if zoom == view.zoom && size == view.size => {
-                let off = (off + (center - view.center)).clamp(-view.size, view.size) * (-dt / GLIDE_TIME).exp();
-                if off.abs().max_element() < GLIDE_LANDS { Vec2::ZERO } else { off }
+                let from = (off + (center - view.center)).clamp(-view.size, view.size);
+                let off = from * (-dt / GLIDE_TIME).exp();
+                (from, if off.abs().max_element() < GLIDE_LANDS { Vec2::ZERO } else { off })
             }
-            _ => Vec2::ZERO,
+            _ => (Vec2::ZERO, Vec2::ZERO),
         };
+        self.trail = (from - off) * SHUTTER;
         self.shown = Some((off, view.center, view.zoom, view.size));
         view.center + off
+    }
+
+    /// From the centre last drawn back along the way it came that frame,
+    /// over which to blur what moves with the pages.
+    pub fn trail(&self) -> Vec2 {
+        self.trail
     }
 
     /// Whether the centre drawn is not yet the view's.
@@ -307,6 +321,22 @@ mod tests {
     }
 
     #[test]
+    fn glide_trails_half_the_way_it_came() {
+        let mut v = view();
+        let mut g = Glide::default();
+        g.step(&v, 0.0);
+        assert_eq!(g.trail(), Vec2::ZERO);
+        let from = v.center;
+        v.scroll(Vec2::new(0.0, -100.0));
+        let c = g.step(&v, 0.016);
+        assert!((g.trail() - (from - c) * SHUTTER).length() < 1e-3);
+        for _ in 0..60 {
+            g.step(&v, 0.016);
+        }
+        assert_eq!(g.trail(), Vec2::ZERO);
+    }
+
+    #[test]
     fn glide_lands_at_once_on_zoom() {
         let mut v = view();
         let mut g = Glide::default();
@@ -314,5 +344,6 @@ mod tests {
         v.scroll(Vec2::new(0.0, -100.0));
         v.set_zoom(2.0);
         assert_eq!(g.step(&v, 0.0), v.center);
+        assert_eq!(g.trail(), Vec2::ZERO);
     }
 }

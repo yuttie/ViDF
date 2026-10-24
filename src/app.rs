@@ -39,6 +39,10 @@ const HELP_MARGIN: f32 = 24.0;
 const HELP_BACKGROUND: Color32 = Color32::from_rgba_premultiplied(20, 20, 24, 240);
 const HELP_HEADING: Color32 = Color32::from_rgb(255, 227, 51);
 const HELP_KEYS: Color32 = Color32::from_rgb(128, 191, 255);
+/// Pixels of motion blur between the times pages are drawn in a frame.
+const BLUR_STEP: f32 = 2.0;
+/// Most times pages are drawn in a frame to blur them.
+const MAX_BLUR_SAMPLES: usize = 32;
 
 #[derive(Default)]
 struct PageTexture {
@@ -387,27 +391,36 @@ impl Viewer {
         }
     }
 
-    /// Draws the pages as seen from world position `center`.
-    fn draw_pages(&self, painter: &egui::Painter, area: egui::Rect, ppp: f32, center: Vec2) {
+    /// Draws the pages as seen from world position `center`, blurred
+    /// along `trail` from there. What is over the pages is drawn sharp at
+    /// `center`, as multiplying highlights again would darken them.
+    fn draw_pages(&self, painter: &egui::Painter, area: egui::Rect, ppp: f32, center: Vec2, trail: Vec2) {
         let view = &self.ed.view;
-        let to_screen = |w: Vec2| area.center() + egui::vec2(w.x - center.x, center.y - w.y);
-        let screen_rect = |r: Rect| egui::Rect::from_two_pos(to_screen(r.min), to_screen(r.max));
-        for (page, pt) in self.pages.iter().enumerate() {
-            let rect = screen_rect(view.page_rect(page));
-            if !rect.intersects(area) {
-                continue;
-            }
-            match &pt.shown {
-                Some((tex, scale)) => {
-                    let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-                    let at = page_image_rect(rect, tex.size(), *scale, view.zoom * ppp, ppp);
-                    painter.image(tex.id(), at, uv, Color32::WHITE);
+        let screen = |center: Vec2| move |w: Vec2| area.center() + egui::vec2(w.x - center.x, center.y - w.y);
+        let samples = ((trail.length() * ppp / BLUR_STEP).ceil() as usize).clamp(1, MAX_BLUR_SAMPLES);
+        for k in 0..samples {
+            // Each time over the ones before by 1/(k+1), so all weigh the same.
+            let tint = Color32::WHITE.gamma_multiply(1.0 / (k + 1) as f32);
+            let to_screen = screen(center + trail * (k as f32 / samples as f32));
+            for (page, pt) in self.pages.iter().enumerate() {
+                let r = view.page_rect(page);
+                let rect = egui::Rect::from_two_pos(to_screen(r.min), to_screen(r.max));
+                if !rect.intersects(area) {
+                    continue;
                 }
-                None => {
-                    painter.rect_filled(rect, 0.0, Color32::WHITE);
+                match &pt.shown {
+                    Some((tex, scale)) => {
+                        let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                        let at = page_image_rect(rect, tex.size(), *scale, view.zoom * ppp, ppp);
+                        painter.image(tex.id(), at, uv, tint);
+                    }
+                    None => {
+                        painter.rect_filled(rect, 0.0, tint);
+                    }
                 }
             }
         }
+        let to_screen = screen(center);
         let to_page = |page: usize, p: Vec2| to_screen(view.to_world(page, p));
         let mut shapes = self.ed.shapes(center);
         let z = |s: &Shape| match s {
@@ -498,7 +511,8 @@ impl eframe::App for Viewer {
             if self.glide.moving(&self.ed.view) {
                 ui.ctx().request_repaint();
             }
-            self.draw_pages(&ui.painter_at(area), area, ui.ctx().pixels_per_point(), center);
+            let ppp = ui.ctx().pixels_per_point();
+            self.draw_pages(&ui.painter_at(area), area, ppp, center, self.glide.trail());
             if self.ed.help_shown() {
                 draw_help(&mut self.ed, &ui.painter_at(area), area);
             }
@@ -657,7 +671,7 @@ mod tests {
         // and t for text.
         let drawn = |v: &Viewer| -> String {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                v.draw_pages(&ui.painter_at(area), area, 1.0, v.ed.view.center);
+                v.draw_pages(&ui.painter_at(area), area, 1.0, v.ed.view.center, Vec2::ZERO);
             });
             out.textures_delta.clear();
             let kind = |s: &EShape| match s {
