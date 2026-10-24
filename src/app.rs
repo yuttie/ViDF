@@ -330,6 +330,10 @@ impl Viewer {
                 // egui turns these shortcuts into clipboard events.
                 Event::Copy => vec![Key::Ctrl('c')],
                 Event::Cut => vec![Key::Ctrl('x')],
+                Event::Paste(text) => {
+                    self.ed.paste(&text);
+                    continue;
+                }
                 _ => continue,
             };
             for k in keys {

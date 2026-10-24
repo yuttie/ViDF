@@ -67,7 +67,12 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         title: "In a note",
-        keys: &[("Enter", "new line"), ("^W", "delete the word before"), ("Esc", "finish; also ^C")],
+        keys: &[
+            ("Enter", "new line"),
+            ("^W", "delete the word before"),
+            ("^V", "paste; also on the command line"),
+            ("Esc", "finish; also ^C"),
+        ],
     },
     Section {
         title: "Commands",
