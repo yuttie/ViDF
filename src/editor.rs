@@ -684,9 +684,14 @@ impl Editor {
             Key::Backspace => {
                 self.line.pop();
             }
+            // As in Vim: the spaces before the cursor and the word before
+            // them, or a line break alone.
+            Key::Ctrl('w') if self.line.ends_with('\n') => {
+                self.line.pop();
+            }
             Key::Ctrl('w') => {
-                let t = self.line.trim_end_matches(|c: char| !c.is_whitespace()).len();
-                let t = if t == self.line.len() { self.line.trim_end().len() } else { t };
+                let t = self.line.trim_end_matches(|c: char| c.is_whitespace() && c != '\n');
+                let t = t.trim_end_matches(|c: char| !c.is_whitespace()).len();
                 self.line.truncate(t);
             }
             Key::Char(c) => self.line.push(c),
@@ -1151,6 +1156,19 @@ mod tests {
         e.key(Key::Ctrl('c'));
         assert_eq!(e.mode, Mode::Normal);
         assert_eq!(e.annots.len(), 1);
+    }
+
+    #[test]
+    fn ctrl_w_deletes_the_word_before() {
+        let mut e = editor();
+        keys(&mut e, "ione two  ");
+        let mut lines = Vec::new();
+        for text in ["", "\nthree", "", "", ""] {
+            keys(&mut e, text);
+            e.key(Key::Ctrl('w'));
+            lines.push(e.line.clone());
+        }
+        assert_eq!(lines, ["one ", "one \n", "one ", "", ""]);
     }
 
     #[test]
