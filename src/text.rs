@@ -439,13 +439,23 @@ impl DocText {
     }
 
     /// Every match of `needle` on `page`, in reading order, matched as
-    /// `search` does.
+    /// `search` does. As Vim shows them, each starts after the end of the
+    /// one before, so none overlap.
     pub fn matches(&self, page: usize, needle: &str) -> Vec<(Pos, Pos)> {
         let needle: Vec<char> = needle.to_lowercase().chars().collect();
         if needle.is_empty() {
             return vec![];
         }
-        self.hits_on(page, &needle)
+        let mut hits = self.hits_on(page, &needle);
+        let mut end = None;
+        hits.retain(|h| {
+            let keep = end.is_none_or(|e| h.0 > e);
+            if keep {
+                end = Some(h.1);
+            }
+            keep
+        });
+        hits
     }
 
     /// Matches of a lowercased, non-empty `needle` on `page`.
@@ -603,6 +613,15 @@ mod tests {
         assert_eq!(d.search(p(0, 0), " the", true), Some((p(0, 6), p(0, 8))));
         // A line break alone is no match, as no glyph shows it.
         assert_eq!(d.matches(0, " "), [(p(0, 3), p(0, 3)), (p(0, 9), p(0, 9))]);
+    }
+
+    #[test]
+    fn matches_do_not_overlap() {
+        let d = DocText { pages: vec![Some(page(&["a ... aaaa"]))] };
+        assert_eq!(d.matches(0, ".."), [(p(0, 2), p(0, 3))]);
+        assert_eq!(d.matches(0, "aa"), [(p(0, 6), p(0, 7)), (p(0, 8), p(0, 9))]);
+        // The search still goes to each.
+        assert_eq!(d.search(p(0, 2), "..", true), Some((p(0, 3), p(0, 4))));
     }
 
     #[test]
