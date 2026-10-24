@@ -79,6 +79,8 @@ pub struct Editor {
     quit_after_save: bool,
     /// First row of the overview of keys on screen; the app keeps it in range.
     pub help_scroll: usize,
+    /// Whether the command line was opened over the overview of keys.
+    over_help: bool,
     /// Bumped whenever what is drawn over the pages changes.
     pub generation: u64,
 }
@@ -732,15 +734,17 @@ impl Editor {
 
     fn line_key(&mut self, k: Key, fx: &mut Vec<Effect>) {
         match k {
-            Key::Esc | Key::Ctrl('c') => self.mode = Mode::Normal,
-            Key::Backspace if self.line.is_empty() => self.mode = Mode::Normal,
+            Key::Esc | Key::Ctrl('c') => self.leave_line(),
+            Key::Backspace if self.line.is_empty() => self.leave_line(),
             Key::Backspace => {
                 self.line.pop();
             }
             Key::Enter => {
                 let line = std::mem::take(&mut self.line);
+                let over_help = std::mem::take(&mut self.over_help);
                 let mode = std::mem::replace(&mut self.mode, Mode::Normal);
                 match mode {
+                    Mode::Command if over_help => self.help_command(line.trim(), fx),
                     Mode::Command => self.command(line.trim(), fx),
                     Mode::Search { forward } => {
                         let needle = if line.is_empty() {
@@ -764,6 +768,16 @@ impl Editor {
         self.changed();
     }
 
+    /// Leaves the command line for where it was opened.
+    fn leave_line(&mut self) {
+        self.mode = if std::mem::take(&mut self.over_help) { Mode::Help } else { Mode::Normal };
+    }
+
+    /// Whether the overview of keys is on screen.
+    pub fn help_shown(&self) -> bool {
+        self.mode == Mode::Help || self.over_help
+    }
+
     fn help_key(&mut self, k: Key) {
         let s = self.help_scroll;
         self.help_scroll = match k {
@@ -777,8 +791,24 @@ impl Editor {
                 self.mode = Mode::Normal;
                 s
             }
+            Key::Char(':') => {
+                self.start_line(Mode::Command);
+                self.over_help = true;
+                s
+            }
             _ => s,
         };
+    }
+
+    /// Runs a command typed over the overview of keys. As in Vim's help
+    /// window, `:q` closes it rather than ViDF; other commands close it
+    /// and run.
+    fn help_command(&mut self, cmd: &str, fx: &mut Vec<Effect>) {
+        match cmd {
+            "" => self.mode = Mode::Help,
+            "q" | "q!" => {}
+            _ => self.command(cmd, fx),
+        }
     }
 
     /// Writes, then quits; quits right away if there is nothing to write.
@@ -1212,6 +1242,27 @@ mod tests {
             assert!(!e.message.starts_with("not a command"), "{cmd}");
             e.mode = Mode::Normal;
         }
+    }
+
+    #[test]
+    fn help_takes_commands() {
+        let mut e = editor();
+        keys(&mut e, "vea:help\njj:2");
+        // The command line opens over the overview, and Esc goes back to it.
+        assert_eq!((e.mode, e.help_shown()), (Mode::Command, true));
+        keys(&mut e, "\x1b");
+        assert_eq!((e.mode, e.help_scroll), (Mode::Help, 2));
+        // As in Vim's help window, :q closes it rather than ViDF.
+        assert!(keys(&mut e, ":q\n").is_empty());
+        assert_eq!((e.mode, e.help_shown()), (Mode::Normal, false));
+        // Other commands close it and run; the a of :qa does not reach
+        // normal mode, where it would start a note.
+        keys(&mut e, ":h\n:2\n");
+        assert_eq!((e.mode, e.cursor.page), (Mode::Normal, 1));
+        keys(&mut e, ":h\n:qa\n");
+        assert_eq!(e.mode, Mode::Normal);
+        assert!(e.message.starts_with("unsaved annotations"), "{:?}", e.message);
+        assert_eq!(keys(&mut e, ":h\n:wq\n"), vec![Effect::Save]);
     }
 
     #[test]

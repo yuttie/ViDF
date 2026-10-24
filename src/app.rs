@@ -13,7 +13,7 @@ use eframe::egui::{
     TextureOptions,
 };
 
-use crate::editor::{Editor, Effect, Key, Mode, Shape};
+use crate::editor::{Editor, Effect, Key, Shape};
 use crate::help::{self, Row};
 use crate::geom::{Rect, Vec2};
 use crate::worker::{self, Request, Response, Waker, Worker};
@@ -388,7 +388,7 @@ impl eframe::App for Viewer {
                 self.ed.view.scroll(Vec2::ZERO);
             }
             self.draw_pages(&ui.painter_at(area), area, ui.ctx().pixels_per_point());
-            if self.ed.mode == Mode::Help {
+            if self.ed.help_shown() {
                 draw_help(&mut self.ed, &ui.painter_at(area), area);
             }
         });
