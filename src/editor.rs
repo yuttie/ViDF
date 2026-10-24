@@ -29,6 +29,8 @@ pub enum Mode {
     Insert,
     Command,
     Search { forward: bool },
+    /// Showing the overview of keys.
+    Help,
 }
 
 #[derive(Debug, PartialEq)]
@@ -75,6 +77,13 @@ pub struct Editor {
     pub message: String,
     last_search: Option<(String, bool)>,
     quit_after_save: bool,
+    /// First row of the overview of keys on screen.
+    pub help_scroll: usize,
+    /// The last first row, as the app last drew the overview; unknown
+    /// until it is drawn.
+    pub help_end: Option<usize>,
+    /// Whether the command line was opened over the overview of keys.
+    over_help: bool,
     /// Bumped whenever what is drawn over the pages changes.
     pub generation: u64,
 }
@@ -170,6 +179,10 @@ impl Editor {
             Mode::Visual { .. } => self.visual(k, &mut fx),
             Mode::Insert => self.insert_key(k),
             Mode::Command | Mode::Search { .. } => self.line_key(k, &mut fx),
+            Mode::Help => {
+                self.message.clear();
+                self.help_key(k);
+            }
         }
         if (self.cursor, self.mode, self.view.zoom) != before {
             self.changed();
@@ -463,8 +476,9 @@ impl Editor {
         }
         if !self.pending.is_empty() {
             let p = std::mem::take(&mut self.pending);
+            let count = self.count.take();
             if let ("g", Key::Char('g')) = (p.as_str(), k) {
-                let page = self.count.take().map_or(0, |c| c.saturating_sub(1));
+                let page = count.map_or(0, |c| c.saturating_sub(1));
                 self.cursor = self.goto_page(page);
                 self.follow_cursor();
             } else if let ("\"", Key::Char(c)) = (p.as_str(), k) {
@@ -485,7 +499,11 @@ impl Editor {
                 self.mode = if self.mode == (Mode::Visual { line }) { Mode::Normal } else { Mode::Visual { line } };
             }
             Key::Char('o') => std::mem::swap(&mut self.anchor, &mut self.cursor),
-            Key::Char(c @ ('g' | '"')) => self.pending.push(c),
+            Key::Char(c @ ('g' | '"')) => {
+                // The count is for the key that completes it, as in `3gg`.
+                self.pending.push(c);
+                return;
+            }
             Key::Char('a') | Key::Char('s') | Key::Enter => {
                 self.highlight_selection();
                 self.mode = Mode::Normal;
@@ -674,9 +692,14 @@ impl Editor {
             Key::Backspace => {
                 self.line.pop();
             }
+            // As in Vim: the spaces before the cursor and the word before
+            // them, or a line break alone.
+            Key::Ctrl('w') if self.line.ends_with('\n') => {
+                self.line.pop();
+            }
             Key::Ctrl('w') => {
-                let t = self.line.trim_end_matches(|c: char| !c.is_whitespace()).len();
-                let t = if t == self.line.len() { self.line.trim_end().len() } else { t };
+                let t = self.line.trim_end_matches(|c: char| c.is_whitespace() && c != '\n');
+                let t = t.trim_end_matches(|c: char| !c.is_whitespace()).len();
                 self.line.truncate(t);
             }
             Key::Char(c) => self.line.push(c),
@@ -714,15 +737,17 @@ impl Editor {
 
     fn line_key(&mut self, k: Key, fx: &mut Vec<Effect>) {
         match k {
-            Key::Esc | Key::Ctrl('c') => self.mode = Mode::Normal,
-            Key::Backspace if self.line.is_empty() => self.mode = Mode::Normal,
+            Key::Esc | Key::Ctrl('c') => self.leave_line(),
+            Key::Backspace if self.line.is_empty() => self.leave_line(),
             Key::Backspace => {
                 self.line.pop();
             }
             Key::Enter => {
                 let line = std::mem::take(&mut self.line);
+                let over_help = std::mem::take(&mut self.over_help);
                 let mode = std::mem::replace(&mut self.mode, Mode::Normal);
                 match mode {
+                    Mode::Command if over_help => self.help_command(line.trim(), fx),
                     Mode::Command => self.command(line.trim(), fx),
                     Mode::Search { forward } => {
                         let needle = if line.is_empty() {
@@ -744,6 +769,51 @@ impl Editor {
             _ => {}
         }
         self.changed();
+    }
+
+    /// Leaves the command line for where it was opened.
+    fn leave_line(&mut self) {
+        self.mode = if std::mem::take(&mut self.over_help) { Mode::Help } else { Mode::Normal };
+    }
+
+    /// Whether the overview of keys is on screen.
+    pub fn help_shown(&self) -> bool {
+        self.mode == Mode::Help || self.over_help
+    }
+
+    fn help_key(&mut self, k: Key) {
+        let s = self.help_scroll;
+        let scroll = match k {
+            Key::Char('j') | Key::Down | Key::Enter | Key::Ctrl('e') => s.saturating_add(1),
+            Key::Char('k') | Key::Up | Key::Ctrl('y') => s.saturating_sub(1),
+            Key::Ctrl('d' | 'f') | Key::PageDown | Key::Char(' ') => s.saturating_add(10),
+            Key::Ctrl('u' | 'b') | Key::PageUp => s.saturating_sub(10),
+            Key::Char('g') => 0,
+            Key::Char('G') => usize::MAX,
+            Key::Char('q') | Key::Esc | Key::Ctrl('c') => {
+                self.mode = Mode::Normal;
+                s
+            }
+            Key::Char(':') => {
+                self.start_line(Mode::Command);
+                self.over_help = true;
+                s
+            }
+            _ => s,
+        };
+        // Clamp here too, as several keys may come before the next frame.
+        self.help_scroll = scroll.min(self.help_end.unwrap_or(usize::MAX));
+    }
+
+    /// Runs a command typed over the overview of keys. As in Vim's help
+    /// window, `:q` closes it rather than ViDF; other commands close it
+    /// and run.
+    fn help_command(&mut self, cmd: &str, fx: &mut Vec<Effect>) {
+        match cmd {
+            "" => self.mode = Mode::Help,
+            "q" | "q!" => {}
+            _ => self.command(cmd, fx),
+        }
     }
 
     /// Writes, then quits; quits right away if there is nothing to write.
@@ -789,6 +859,10 @@ impl Editor {
                 Err(_) => self.message = format!("zoom: {:.0}%", self.view.zoom * 100.0),
             },
             "noh" | "nohlsearch" => {}
+            "h" | "help" => {
+                self.mode = Mode::Help;
+                self.help_scroll = 0;
+            }
             _ => match name.parse::<usize>() {
                 Ok(page) => {
                     let page = page.saturating_sub(1).min(self.view.pages.len().saturating_sub(1));
@@ -840,6 +914,7 @@ impl Editor {
             Mode::Command => format!(":{}", self.line),
             Mode::Search { forward } => format!("{}{}", if forward { '/' } else { '?' }, self.line),
             _ if !self.message.is_empty() => self.message.clone(),
+            Mode::Help => "-- HELP --".into(),
             Mode::Visual { line: false } => "-- VISUAL --".into(),
             Mode::Visual { line: true } => "-- VISUAL LINE --".into(),
             Mode::Insert => "-- INSERT -- (Esc to finish)".into(),
@@ -952,6 +1027,18 @@ mod tests {
         assert_eq!(e.cursor, Pos { page: 1, idx: 0 });
         keys(&mut e, "gg");
         assert_eq!(e.cursor, Pos { page: 0, idx: 0 });
+    }
+
+    #[test]
+    fn selections_go_to_the_page_counted() {
+        let mut e = editor_pages(&[true, true, true]);
+        keys(&mut e, "v3gg");
+        assert_eq!((e.cursor, e.mode), (Pos { page: 2, idx: 0 }, Mode::Visual { line: false }));
+        keys(&mut e, "2G");
+        assert_eq!(e.cursor, Pos { page: 1, idx: 0 });
+        // A count before a color is used up by it.
+        keys(&mut e, "3\"gw");
+        assert_eq!(e.cursor, Pos { page: 1, idx: 6 });
     }
 
     #[test]
@@ -1110,10 +1197,110 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_w_deletes_the_word_before() {
+        let mut e = editor();
+        keys(&mut e, "ione two  ");
+        let mut lines = Vec::new();
+        for text in ["", "\nthree", "", "", ""] {
+            keys(&mut e, text);
+            e.key(Key::Ctrl('w'));
+            lines.push(e.line.clone());
+        }
+        assert_eq!(lines, ["one ", "one \n", "one ", "", ""]);
+    }
+
+    #[test]
     fn visual_counts_are_capped() {
         let mut e = editor();
         keys(&mut e, &format!("v{}w", "9".repeat(25)));
         assert_eq!(e.cursor, e.text.last_until(usize::MAX).unwrap());
+    }
+
+    #[test]
+    fn help_scrolls_and_closes() {
+        let mut e = editor();
+        keys(&mut e, "vea");
+        let cursor = e.cursor;
+        keys(&mut e, ":help\n");
+        assert_eq!(e.mode, Mode::Help);
+        assert!(e.status().0.starts_with("-- HELP --"));
+        // Keys scroll the overview and leave the document alone.
+        keys(&mut e, "jjjkxuiv");
+        assert_eq!((e.mode, e.help_scroll, e.cursor, e.annots.len()), (Mode::Help, 2, cursor, 1));
+        keys(&mut e, "gg");
+        assert_eq!(e.help_scroll, 0);
+        keys(&mut e, "G");
+        assert_eq!(e.help_scroll, usize::MAX);
+        keys(&mut e, "q");
+        assert_eq!(e.mode, Mode::Normal);
+        // It opens at the top again.
+        keys(&mut e, ":h\n");
+        assert_eq!((e.mode, e.help_scroll), (Mode::Help, 0));
+        keys(&mut e, "\x1b");
+        assert_eq!(e.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn help_lists_real_commands() {
+        let mut e = editor();
+        // Commands are named among the keys and in what they do, as in "also :x".
+        let words = crate::help::SECTIONS.iter().flat_map(|s| s.keys).flat_map(|k| k.0.split(' ').chain(k.1.split(' ')));
+        let commands: Vec<_> =
+            words.map(|w| w.trim_matches([',', ';', '.', '(', ')'])).filter(|w| w.starts_with(':')).collect();
+        assert!(commands.len() >= 5, "{commands:?}");
+        for cmd in commands {
+            let cmd = cmd.replace('N', "2");
+            keys(&mut e, &format!("{cmd}\n"));
+            assert!(!e.message.starts_with("not a command"), "{cmd}");
+            e.mode = Mode::Normal;
+        }
+    }
+
+    #[test]
+    fn help_scrolls_within_the_end_drawn() {
+        let mut e = editor();
+        keys(&mut e, ":help\n");
+        e.help_end = Some(5);
+        // Several keys in one frame, before the app clamps again.
+        keys(&mut e, "Gk");
+        assert_eq!(e.help_scroll, 4);
+        keys(&mut e, "jjjjjjk");
+        assert_eq!(e.help_scroll, 4);
+        e.key(Key::Ctrl('d'));
+        assert_eq!(e.help_scroll, 5);
+    }
+
+    #[test]
+    fn help_takes_commands() {
+        let mut e = editor();
+        keys(&mut e, "vea:help\njj:2");
+        // The command line opens over the overview, and Esc goes back to it.
+        assert_eq!((e.mode, e.help_shown()), (Mode::Command, true));
+        keys(&mut e, "\x1b");
+        assert_eq!((e.mode, e.help_scroll), (Mode::Help, 2));
+        // As in Vim's help window, :q closes it rather than ViDF.
+        assert!(keys(&mut e, ":q\n").is_empty());
+        assert_eq!((e.mode, e.help_shown()), (Mode::Normal, false));
+        // Other commands close it and run; the a of :qa does not reach
+        // normal mode, where it would start a note.
+        keys(&mut e, ":h\n:2\n");
+        assert_eq!((e.mode, e.cursor.page), (Mode::Normal, 1));
+        keys(&mut e, ":h\n:qa\n");
+        assert_eq!(e.mode, Mode::Normal);
+        assert!(e.message.starts_with("unsaved annotations"), "{:?}", e.message);
+        assert_eq!(keys(&mut e, ":h\n:wq\n"), vec![Effect::Save]);
+    }
+
+    #[test]
+    fn help_shows_messages() {
+        let mut e = editor();
+        keys(&mut e, "vea:help\n");
+        // Closing the window is refused while the overview is open, and says why.
+        assert!(!e.may_close());
+        assert!(e.status().0.starts_with("unsaved annotations"), "{:?}", e.status());
+        // Like in normal mode, the next key clears it.
+        keys(&mut e, "j");
+        assert_eq!(e.status().0, "-- HELP --");
     }
 
     #[test]

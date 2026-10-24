@@ -2,6 +2,7 @@ mod annot;
 mod app;
 mod editor;
 mod geom;
+mod help;
 mod pdf;
 mod text;
 mod view;
@@ -12,7 +13,9 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: vidf [--clear] FILE.pdf
 
-  --clear  remove all ViDF annotations, restoring the original file";
+  --clear  remove all ViDF annotations, restoring the original file
+
+In the viewer, :help lists the keys.";
 
 fn main() -> ExitCode {
     let mut clear = false;

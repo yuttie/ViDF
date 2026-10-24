@@ -14,6 +14,7 @@ use eframe::egui::{
 };
 
 use crate::editor::{Editor, Effect, Key, Shape};
+use crate::help::{self, Row};
 use crate::geom::{Rect, Vec2};
 use crate::worker::{self, Request, Response, Waker, Worker};
 
@@ -24,6 +25,11 @@ const MAX_TEXTURE: f32 = 6144.0;
 const BACKGROUND: Color32 = Color32::from_rgb(46, 46, 51);
 const STATUS_BACKGROUND: Color32 = Color32::from_rgb(26, 26, 31);
 const STATUS_TEXT: Color32 = Color32::from_rgb(230, 230, 230);
+const HELP_FONT: f32 = 14.0;
+const HELP_MARGIN: f32 = 24.0;
+const HELP_BACKGROUND: Color32 = Color32::from_rgba_premultiplied(20, 20, 24, 240);
+const HELP_HEADING: Color32 = Color32::from_rgb(255, 227, 51);
+const HELP_KEYS: Color32 = Color32::from_rgb(128, 191, 255);
 
 #[derive(Default)]
 struct PageTexture {
@@ -129,6 +135,60 @@ fn page_image_rect(rect: egui::Rect, size: [usize; 2], scale: f32, current: f32,
     }
     let min = (rect.min.to_vec2() * ppp).round() / ppp;
     egui::Rect::from_min_size(min.to_pos2(), egui::vec2(size[0] as f32, size[1] as f32) / ppp)
+}
+
+/// Draws the overview of keys over `area`, in no more columns than fit,
+/// scrolled to `ed.help_scroll`, which it keeps in range.
+fn draw_help(ed: &mut Editor, painter: &egui::Painter, area: egui::Rect) {
+    let font = FontId::monospace(HELP_FONT);
+    let (char_w, row_h) = painter.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font) * 1.25));
+    // Text goes on whole pixels; rows a fraction of a pixel apart would be
+    // spaced unevenly.
+    let ppp = painter.pixels_per_point();
+    let row_h = (row_h * ppp).round() / ppp;
+    let inner = area.shrink(HELP_MARGIN);
+    let cols = help::columns((inner.width() / char_w) as usize);
+    // The title, the note and a blank line stay put; the columns scroll.
+    let visible = ((inner.height() / row_h) as usize).saturating_sub(3).max(1);
+    let rows = cols.iter().map(Vec::len).max().unwrap_or(0);
+    let end = rows.saturating_sub(visible);
+    ed.help_end = Some(end);
+    ed.help_scroll = ed.help_scroll.min(end);
+
+    painter.rect_filled(area, 0.0, HELP_BACKGROUND);
+    let n = cols.len();
+    let width = (n * help::column_width() + (n - 1) * help::GAP) as f32 * char_w;
+    let left = (inner.center().x - width / 2.0).max(inner.left());
+    let text = |x: f32, row: usize, s: &str, color| {
+        painter.text(Pos2::new(x, inner.top() + row as f32 * row_h), Align2::LEFT_TOP, s, font.clone(), color);
+    };
+    text(left, 0, help::TITLE, HELP_HEADING);
+    // Where the columns are scrolled to, put as Vim's ruler puts it.
+    let hint = match ed.help_scroll {
+        _ if end == 0 => help::HINT.to_owned(),
+        0 => format!("{}   Top", help::HINT_SCROLL),
+        s if s == end => format!("{}   Bot", help::HINT_SCROLL),
+        s => format!("{}   {}%", help::HINT_SCROLL, s * 100 / end),
+    };
+    // Flush with the columns, or with the margin when they are cut off.
+    let right = (left + width).min(inner.right());
+    let hint_x = (right - hint.len() as f32 * char_w).max(left + (help::TITLE.len() + 4) as f32 * char_w);
+    text(hint_x, 0, &hint, STATUS_TEXT);
+    text(left, 1, help::NOTE, STATUS_TEXT);
+    let key_w = help::key_width() as f32 * char_w;
+    for (c, col) in cols.iter().enumerate() {
+        let x = left + (c * (help::column_width() + help::GAP)) as f32 * char_w;
+        for (i, row) in col.iter().skip(ed.help_scroll).take(visible).enumerate() {
+            match *row {
+                Row::Title(t) => text(x, i + 3, t, HELP_HEADING),
+                Row::Keys(k, d) => {
+                    text(x, i + 3, k, HELP_KEYS);
+                    text(x + key_w, i + 3, d, STATUS_TEXT);
+                }
+                Row::Blank => {}
+            }
+        }
+    }
 }
 
 fn color(c: [f32; 4]) -> Color32 {
@@ -342,6 +402,9 @@ impl eframe::App for Viewer {
                 self.ed.view.scroll(Vec2::ZERO);
             }
             self.draw_pages(&ui.painter_at(area), area, ui.ctx().pixels_per_point());
+            if self.ed.help_shown() {
+                draw_help(&mut self.ed, &ui.painter_at(area), area);
+            }
         });
         self.request_renders(ctx.pixels_per_point());
     }
@@ -350,6 +413,98 @@ impl eframe::App for Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The texts the overview draws over `area` at `ppp` pixels per point,
+    /// and where, scrolled to `scroll`, which it keeps in range.
+    fn help_texts(ctx: &egui::Context, area: egui::Rect, ppp: f32, scroll: &mut usize) -> Vec<(egui::Rect, String)> {
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+        let mut ed = Editor::default();
+        ed.help_scroll = *scroll;
+        let mut out = ctx.run_ui(input, |ui| draw_help(&mut ed, &ui.painter_at(area), area));
+        out.textures_delta.clear();
+        *scroll = ed.help_scroll;
+        let texts = out.shapes.into_iter().filter_map(|s| match s.shape {
+            EShape::Text(t) => Some((t.galley.rect.translate(t.pos.to_vec2()), t.galley.text().to_owned())),
+            _ => None,
+        });
+        texts.collect()
+    }
+
+    #[test]
+    fn help_shows_every_key_inside_the_window() {
+        let entries: Vec<&str> = help::SECTIONS.iter().flat_map(|s| s.keys).map(|k| k.1).collect();
+        let ctx = egui::Context::default();
+        for (w, h) in [(1600.0, 1000.0), (1280.0, 800.0), (700.0, 500.0), (560.0, 300.0)] {
+            for ppp in [1.0, 1.5] {
+                let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h));
+                let at = format!("{w}x{h} at {ppp}");
+                let mut end = usize::MAX;
+                help_texts(&ctx, area, ppp, &mut end);
+                let mut seen = Vec::new();
+                let mut bottom = Vec::new();
+                for scroll in 0..=end {
+                    let mut kept = scroll;
+                    let texts = help_texts(&ctx, area, ppp, &mut kept);
+                    assert_eq!(kept, scroll, "{at}");
+                    for (i, (r, t)) in texts.iter().enumerate() {
+                        assert!(area.shrink(HELP_MARGIN - 0.5).contains_rect(*r), "{at}: {t:?} at {r:?}");
+                        if let Some((_, u)) = texts[..i].iter().find(|(q, _)| q.intersects(*r)) {
+                            panic!("{at}: {t:?} overlaps {u:?}");
+                        }
+                        // Whole pixels below the title, so evenly spaced.
+                        let below = (r.top() - texts[0].0.top()) * ppp;
+                        assert!((below - below.round()).abs() < 1e-3, "{at}: {t:?} {below} pixels down");
+                    }
+                    bottom.push(texts.iter().map(|(r, _)| r.top()).fold(0.0, f32::max));
+                    seen.extend(texts.into_iter().map(|(_, t)| t));
+                }
+                assert!(entries.iter().all(|e| seen.iter().any(|t| t == e)), "{at}: an entry never shows");
+                // At the end the last row is in the lowest place, as the row
+                // before it was one row back, rather than above empty places.
+                if let [.., before, last] = bottom[..] {
+                    assert_eq!(before, last, "{at}");
+                }
+                // A large window shows everything at once.
+                assert_eq!(end == 0, w >= 1280.0, "{at}: {end}");
+            }
+        }
+    }
+
+    #[test]
+    fn help_says_how_to_close_in_narrow_windows() {
+        // Narrower than a column, the entries are cut off, but the hint
+        // moves in to stay on screen, without running into the title.
+        let ctx = egui::Context::default();
+        for w in [400.0, 300.0] {
+            let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(w, 500.0));
+            let texts = help_texts(&ctx, area, 1.0, &mut 0);
+            let at = |s: &str| texts.iter().find(|t| t.1.starts_with(s)).unwrap().0;
+            let (title, hint) = (at(help::TITLE), at(help::HINT_SCROLL));
+            assert!(!title.intersects(hint), "{w}: {title:?} {hint:?}");
+            if w == 400.0 {
+                assert!(area.shrink(HELP_MARGIN - 0.5).contains_rect(hint), "{w}: {hint:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn help_says_where_it_is_scrolled_to() {
+        let ctx = egui::Context::default();
+        let hint = |w, h, mut scroll| {
+            let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h));
+            let texts = help_texts(&ctx, area, 1.0, &mut scroll);
+            let beside_title = texts.iter().find(|t| t.0.top() == texts[0].0.top() && t.1 != help::TITLE);
+            (beside_title.unwrap().1.clone(), scroll)
+        };
+        assert_eq!(hint(1600.0, 1000.0, usize::MAX).0, help::HINT);
+        let (bottom, end) = hint(700.0, 500.0, usize::MAX);
+        assert_eq!(bottom, format!("{}   Bot", help::HINT_SCROLL));
+        assert_eq!(hint(700.0, 500.0, 0).0, format!("{}   Top", help::HINT_SCROLL));
+        let half = hint(700.0, 500.0, end / 2).0;
+        let percent = half.strip_prefix(help::HINT_SCROLL).and_then(|p| p.trim().strip_suffix('%'));
+        assert!(percent.and_then(|p| p.parse().ok()).is_some_and(|p: usize| (40..=60).contains(&p)), "{half:?}");
+    }
 
     #[test]
     fn page_images_snap_to_pixels() {
