@@ -2626,6 +2626,7 @@ name = "vidf"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "egui-winit",
  "glam",
  "mupdf",
 ]

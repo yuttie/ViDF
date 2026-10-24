@@ -17,6 +17,11 @@ use crate::help::{self, Row};
 use crate::geom::{Rect, Vec2};
 use crate::worker::{self, Request, Response, Waker, Worker};
 
+// Compiles only if the egui-winit that ViDF depends on for the clipboard
+// is eframe's. Another version would get the feature instead, and ViDF
+// would quietly copy and paste within itself only.
+const _: fn(egui_winit::egui::Context) -> egui::Context = |ctx| ctx;
+
 const STATUS_HEIGHT: f32 = 24.0;
 const STATUS_FONT: f32 = 14.0;
 /// Largest rendered page side in pixels; bounds memory at high zoom.
