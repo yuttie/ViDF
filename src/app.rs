@@ -43,6 +43,8 @@ const HELP_KEYS: Color32 = Color32::from_rgb(128, 191, 255);
 const BLUR_STEP: f32 = 2.0;
 /// Most times pages are drawn in a frame to blur them.
 const MAX_BLUR_SAMPLES: usize = 32;
+/// Opacity of the cursor's streak next to it, to the cursor's own.
+const STREAK_OPACITY: f32 = 0.4;
 
 #[derive(Default)]
 struct PageTexture {
@@ -515,7 +517,9 @@ impl Viewer {
         if let Some((corners, end)) = cursor {
             if let Some(end) = end {
                 let to_screen = screen(drawn);
-                painter.add(trail_mesh(corners.map(to_screen), end.map(to_screen), color(CURSOR)));
+                let [r, g, b, a] = CURSOR;
+                let color = color([r, g, b, a * STREAK_OPACITY]);
+                painter.add(trail_mesh(corners.map(to_screen), end.map(to_screen), color));
             }
             // Each time so faint that where all cover it shows as it would once.
             let [r, g, b, a] = CURSOR;
