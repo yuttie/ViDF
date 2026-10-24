@@ -93,7 +93,13 @@ impl View {
     /// Whether some of `page` is between the top and bottom of the
     /// viewport.
     pub fn shows(&self, page: usize) -> bool {
-        let (r, v) = (self.page_rect(page), self.viewport());
+        self.shows_from(page, self.center)
+    }
+
+    /// Whether some of `page` is between the top and bottom of the
+    /// viewport when centred on world position `center`.
+    pub fn shows_from(&self, page: usize, center: Vec2) -> bool {
+        let (r, v) = (self.page_rect(page), Rect::from_center_size(center, self.size));
         r.max.y >= v.min.y && r.min.y <= v.max.y
     }
 

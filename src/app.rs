@@ -403,7 +403,7 @@ impl Viewer {
             }
         }
         let to_page = |page: usize, p: Vec2| to_screen(view.to_world(page, p));
-        let mut shapes = self.ed.shapes();
+        let mut shapes = self.ed.shapes(center);
         let z = |s: &Shape| match s {
             Shape::Quad { z, .. } | Shape::Outline { z, .. } | Shape::Rect { z, .. } | Shape::Text { z, .. } => *z,
         };
