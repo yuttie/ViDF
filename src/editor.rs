@@ -136,6 +136,13 @@ impl Editor {
                 self.changed();
             }
         }
+        // A search being typed may find a nearer match in the text read since.
+        if let Mode::Search { forward } = self.mode
+            && self.text.search(self.line_from, &self.line, forward) != self.preview
+        {
+            self.preview_search();
+            self.changed();
+        }
     }
 
     pub fn dirty(&self) -> bool {
@@ -1323,6 +1330,19 @@ mod tests {
         assert_eq!((e.cursor, e.view.center, outlined(&e)), (cursor, center, vec![]));
         // Enter goes to the match shown.
         keys(&mut e, "/alph\n");
+        assert_eq!(e.cursor, Pos { page: 1, idx: 0 });
+    }
+
+    #[test]
+    fn searches_typed_take_the_text_read_meanwhile() {
+        let mut e = editor_pages(&[true, false, true]);
+        keys(&mut e, "/alph");
+        assert_eq!(current_match(&e), [2]);
+        // As when the text of page 1 is read after the search is typed,
+        // soon after the document opens.
+        e.set_text(1, sample_text());
+        assert_eq!(current_match(&e), [1]);
+        keys(&mut e, "\n");
         assert_eq!(e.cursor, Pos { page: 1, idx: 0 });
     }
 
