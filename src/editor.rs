@@ -94,7 +94,8 @@ pub struct Editor {
     /// Where the search being typed is searched from: the cursor, until
     /// ^G or ^T move on.
     line_from: Pos,
-    /// The match of the search being typed, shown before it runs.
+    /// The match of the search being typed, shown before it runs; none
+    /// once the command line is left, as it is drawn in any mode.
     preview: Option<(Pos, Pos)>,
     quit_after_save: bool,
     /// First row of the overview of keys on screen.
@@ -384,7 +385,8 @@ impl Editor {
     fn step_preview(&mut self, next: bool) {
         let (Mode::Search { forward }, Some((a, _))) = (self.mode, self.preview) else { return };
         let Some(m) = self.text.search(a, &self.line, next) else { return };
-        // The glyph before it as the search goes, around the ends.
+        // From the glyph before it as the search goes, around the ends,
+        // so that typing on finds it again while it still matches.
         let t = &self.text;
         let before = if forward {
             t.prev(m.0).map(|(p, _)| p).or_else(|| t.last_until(usize::MAX))
@@ -868,7 +870,8 @@ impl Editor {
                         };
                         self.last_search = Some((needle.clone(), forward));
                         // To the match shown as it was typed, wherever ^G
-                        // or ^T moved it.
+                        // or ^T moved it; with nothing typed, none is
+                        // shown, and the last search runs from the cursor.
                         let found = preview.or_else(|| self.text.search(self.cursor, &needle, forward));
                         self.go_to_match(&needle, found);
                         self.follow_cursor();
