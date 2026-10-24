@@ -316,6 +316,30 @@ impl Drop for TempFile {
     }
 }
 
+/// Note text that MuPDF can draw. It draws a dot for a letter Helvetica
+/// lacks, but Chinese, Japanese and Korean need a font that ViDF is built
+/// without, and MuPDF then fails to draw the note at all; so these get the
+/// dot here. The blocks are wider than those scripts, but Helvetica lacks
+/// every letter in them.
+fn drawable(text: &str) -> String {
+    let cjk = |c: char| {
+        matches!(c as u32,
+            0x2EA..=0x2EB // Bopomofo tone marks
+            | 0x1100..=0x11FF // Hangul Jamo
+            | 0x2E80..=0xA4CF // CJK radicals to Yi
+            | 0xA960..=0xA97F // Hangul Jamo Extended-A
+            | 0xAC00..=0xD7FF // Hangul syllables, Hangul Jamo Extended-B
+            | 0xF900..=0xFAFF // CJK compatibility ideographs
+            | 0xFF00..=0xFFEF // halfwidth and fullwidth forms
+            | 0x16FE0..=0x16FFF // ideographic symbols
+            | 0x1AFF0..=0x1B2FF // kana supplements and Nushu
+            | 0x1F200..=0x1F2FF // enclosed ideographs
+            | 0x20000..=0x3FFFF // the ideographic planes
+        )
+    };
+    text.chars().map(|c| if cjk(c) { '·' } else { c }).collect()
+}
+
 /// `base` followed by an incremental update holding `annots`.
 fn with_annots(base: &[u8], annots: &[Annot]) -> Result<Vec<u8>, String> {
     let doc = PdfDocument::from_bytes(base).map_err(err)?;
@@ -342,7 +366,8 @@ fn with_annots(base: &[u8], annots: &[Annot]) -> Result<Vec<u8>, String> {
                 let mut an = page.create_annotation(PdfAnnotationType::FreeText).map_err(err)?;
                 let r = note_rect(*at, text, *size);
                 an.set_rect(mupdf::Rect::new(r.min.x, r.min.y, r.max.x, r.max.y)).map_err(err)?;
-                an.set_contents(text).map_err(err)?;
+                // MuPDF draws the appearance from this.
+                an.set_contents(&drawable(text)).map_err(err)?;
                 an.set_default_appearance(NOTE_FONT, *size, Some(rgb(a.color))).map_err(err)?;
                 an.set_border_width(0.0).map_err(err)?;
                 // MuPDF adds a callout line when the rect is set; notes have none.
@@ -358,8 +383,11 @@ fn with_annots(base: &[u8], annots: &[Annot]) -> Result<Vec<u8>, String> {
         if !an.update().map_err(err)? {
             return Err(format!("could not create the appearance of annotation {}", i + 1));
         }
-        if let AnnotKind::Note { .. } = a.kind {
+        if let AnnotKind::Note { text, .. } = &a.kind {
             fill_note_background(&an.object())?;
+            // Drawn, the note gets its own text back; set this way, MuPDF
+            // does not draw it again.
+            obj.dict_put("Contents", PdfObject::new_string(text).map_err(err)?).map_err(err)?;
         }
     }
     drop(pages);
@@ -540,6 +568,34 @@ mod tests {
         let shown = shown_lines(&path).concat();
         assert!(shown.contains(text), "{text:?} not drawn; got {:?}", &shown[shown.len().saturating_sub(80)..]);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn notes_keep_text_other_viewers_cannot_draw() {
+        let Some((dir, path)) = scratch("undrawn") else { return };
+        let mut opened = open(&path).unwrap();
+        // Followed by another note, which must not make MuPDF draw the first again.
+        let annots = [note("see 日本語 and 한국어, ×😀"), note("next")];
+        save(&path, opened.base_len, &annots, &mut opened.stamp).unwrap();
+        // ViDF reads the text back as it was written...
+        assert_eq!(open(&path).unwrap().annots, annots);
+        // ...and other viewers show a dot for a letter Helvetica lacks.
+        let shown = shown_lines(&path).concat();
+        let drawn = "see ··· and ···, ×·next";
+        assert!(shown.contains(drawn), "{drawn:?} not drawn; got {:?}", &shown[shown.len().saturating_sub(80)..]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn notes_take_any_text() {
+        let base = classic_pdf(0);
+        let text: Vec<char> = ('\u{20}'..=char::MAX).filter(|c| !c.is_control()).collect();
+        for chunk in text.chunks(1 << 16) {
+            let text: String = chunk.iter().collect();
+            if let Err(e) = with_annots(&base, &[note(&text)]) {
+                panic!("{e}: from {:?} to {:?}", chunk[0], chunk[chunk.len() - 1]);
+            }
+        }
     }
 
     #[test]

@@ -708,6 +708,27 @@ impl Editor {
         self.changed();
     }
 
+    /// Text from the clipboard, for a note being written or the command
+    /// line. Elsewhere it would run as keys, so it is refused.
+    pub fn paste(&mut self, text: &str) {
+        let blank = |c: char| if c == '\t' { Some(' ') } else { (!c.is_control()).then_some(c) };
+        match self.mode {
+            Mode::Insert => self.line.extend(text.chars().filter_map(|c| if c == '\n' { Some(c) } else { blank(c) })),
+            Mode::Command | Mode::Search { .. } => {
+                let text = text.trim_end_matches('\n');
+                self.line.extend(text.chars().filter_map(|c| if c == '\n' { Some(' ') } else { blank(c) }));
+            }
+            Mode::Normal | Mode::Visual { .. } => {
+                // Like a key that no command takes, it ends one begun.
+                self.pending.clear();
+                self.count = None;
+                self.message = "paste into a note (i) or the command line (:)".into();
+            }
+            Mode::Help => {}
+        }
+        self.changed();
+    }
+
     fn finish_insert(&mut self) {
         self.mode = Mode::Normal;
         let (Some((page, at)), editing) = (self.insert.take(), self.editing.take()) else { return };
@@ -1185,6 +1206,59 @@ mod tests {
         assert_eq!(e.cursor, Pos { page: 0, idx: 16 });
         keys(&mut e, "gg/gamma\nj");
         assert_eq!(e.cursor, Pos { page: 0, idx: 27 });
+    }
+
+    #[test]
+    fn pastes_into_notes_and_the_command_line() {
+        let mut e = editor();
+        // Not into normal mode, where the text would run as keys.
+        e.paste("dd");
+        assert!(e.message.starts_with("paste into"));
+        keys(&mut e, "i");
+        e.paste("one\ttwo\nthree\u{7}");
+        keys(&mut e, "\x1b");
+        let AnnotKind::Note { text, .. } = &e.annots[0].kind else { panic!() };
+        assert_eq!(text, "one two\nthree");
+        keys(&mut e, ":");
+        e.paste("2\n");
+        keys(&mut e, "\n");
+        assert_eq!(e.cursor.page, 1);
+    }
+
+    #[test]
+    fn a_refused_paste_ends_the_command_begun() {
+        let mut e = editor();
+        // The hint names i, which must then start a note.
+        for prefix in ["d", "\""] {
+            keys(&mut e, prefix);
+            e.paste("x");
+            keys(&mut e, "i");
+            assert_eq!(e.mode, Mode::Insert, "{prefix:?}");
+            keys(&mut e, "\x1b");
+        }
+    }
+
+    #[test]
+    fn pastes_never_run_as_keys() {
+        let mut e = editor();
+        // As keys, x would delete the highlight under the selection.
+        keys(&mut e, "veave");
+        e.paste("xa");
+        assert_eq!((e.mode, e.annots.len()), (Mode::Visual { line: false }, 1));
+        // As keys, :q would close the overview; its command line takes text.
+        keys(&mut e, "\x1b:help\n");
+        e.paste(":q\n");
+        assert_eq!(e.mode, Mode::Help);
+        keys(&mut e, ":");
+        e.paste("2");
+        keys(&mut e, "\n");
+        assert_eq!((e.mode, e.cursor.page), (Mode::Normal, 1));
+        // A search runs on Enter only, with line breaks as spaces.
+        keys(&mut e, "gg/");
+        e.paste("gamma\ndelta\n");
+        assert_eq!(e.mode, Mode::Search { forward: true });
+        keys(&mut e, "\n");
+        assert_eq!(e.cursor, Pos { page: 0, idx: 11 });
     }
 
     #[test]

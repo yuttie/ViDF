@@ -4,7 +4,6 @@
 //! sleeps while nothing happens. Everything over the pages is painted
 //! immediately each frame straight from the editor state.
 
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -17,6 +16,11 @@ use crate::editor::{Editor, Effect, Key, Shape};
 use crate::help::{self, Row};
 use crate::geom::{Rect, Vec2};
 use crate::worker::{self, Request, Response, Waker, Worker};
+
+// Compiles only if the egui-winit that ViDF depends on for the clipboard
+// is eframe's. Another version would get the feature instead, and ViDF
+// would quietly copy and paste within itself only.
+const _: fn(egui_winit::egui::Context) -> egui::Context = |ctx| ctx;
 
 const STATUS_HEIGHT: f32 = 24.0;
 const STATUS_FONT: f32 = 14.0;
@@ -157,15 +161,6 @@ fn wgpu_options(gpu: Gpu) -> eframe::WgpuConfiguration {
         setup.instance_descriptor.backends = eframe::wgpu::Backends::VULKAN;
     }
     options
-}
-
-fn yank(text: String) -> Result<(), String> {
-    let mut child = std::process::Command::new("wl-copy")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("wl-copy: {e}"))?;
-    child.stdin.take().unwrap().write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 /// Keys that egui reports as key presses; printable characters come as text.
@@ -323,11 +318,7 @@ impl Viewer {
                     let _ = self.worker.tx.send(Request::Save { annots });
                 }
                 Effect::Quit => self.quit(ctx),
-                Effect::Yank(text) => {
-                    if let Err(e) = yank(text) {
-                        self.ed.message = e;
-                    }
-                }
+                Effect::Yank(text) => ctx.copy_text(text),
             }
         }
     }
@@ -344,6 +335,10 @@ impl Viewer {
                 // egui turns these shortcuts into clipboard events.
                 Event::Copy => vec![Key::Ctrl('c')],
                 Event::Cut => vec![Key::Ctrl('x')],
+                Event::Paste(text) => {
+                    self.ed.paste(&text);
+                    continue;
+                }
                 _ => continue,
             };
             for k in keys {
