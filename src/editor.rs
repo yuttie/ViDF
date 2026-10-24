@@ -718,7 +718,12 @@ impl Editor {
                 let text = text.trim_end_matches('\n');
                 self.line.extend(text.chars().filter_map(|c| if c == '\n' { Some(' ') } else { blank(c) }));
             }
-            Mode::Normal | Mode::Visual { .. } => self.message = "paste into a note (i) or the command line (:)".into(),
+            Mode::Normal | Mode::Visual { .. } => {
+                // Like a key that no command takes, it ends one begun.
+                self.pending.clear();
+                self.count = None;
+                self.message = "paste into a note (i) or the command line (:)".into();
+            }
             Mode::Help => {}
         }
         self.changed();
@@ -1218,6 +1223,19 @@ mod tests {
         e.paste("2\n");
         keys(&mut e, "\n");
         assert_eq!(e.cursor.page, 1);
+    }
+
+    #[test]
+    fn a_refused_paste_ends_the_command_begun() {
+        let mut e = editor();
+        // The hint names i, which must then start a note.
+        for prefix in ["d", "\""] {
+            keys(&mut e, prefix);
+            e.paste("x");
+            keys(&mut e, "i");
+            assert_eq!(e.mode, Mode::Insert, "{prefix:?}");
+            keys(&mut e, "\x1b");
+        }
     }
 
     #[test]
