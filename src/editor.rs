@@ -47,13 +47,12 @@ pub enum Shape {
     /// The edges of a quad, drawn the same width at any zoom.
     Outline { page: usize, quad: Quad, color: [f32; 4], z: f32 },
     Rect { page: usize, rect: Rect, color: [f32; 4], z: f32 },
-    /// A quad blurred with the pages as they glide.
-    Cursor { page: usize, quad: Quad, color: [f32; 4], z: f32 },
     Text { page: usize, at: Vec2, text: String, size: f32, color: [f32; 3], z: f32 },
 }
 
 const SELECTION: [f32; 4] = [0.25, 0.45, 1.0, 0.3];
-const CURSOR: [f32; 4] = [0.95, 0.25, 0.1, 0.45];
+/// Drawn over everything else, as it glides from glyph to glyph.
+pub const CURSOR: [f32; 4] = [0.95, 0.25, 0.1, 0.45];
 /// Matches of the search are outlined, so that they do not pass for
 /// highlights.
 const MATCH: [f32; 4] = [0.9, 0.45, 0.0, 1.0];
@@ -1053,12 +1052,13 @@ impl Editor {
                 out.push(Shape::Quad { page, quad, color: SELECTION, z: 4.0 });
             }
         }
-        if self.mode != Mode::Insert {
-            if let Some(g) = self.text.glyph(self.cursor) {
-                out.push(Shape::Cursor { page: self.cursor.page, quad: g.quad, color: CURSOR, z: 5.0 });
-            }
-        }
         out
+    }
+
+    /// The page and quad of the glyph at the cursor, if it is shown.
+    pub fn cursor_quad(&self) -> Option<(usize, Quad)> {
+        let g = self.text.glyph(self.cursor).filter(|_| self.mode != Mode::Insert)?;
+        Some((self.cursor.page, g.quad))
     }
 
     pub fn status(&self) -> (String, String) {

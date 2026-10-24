@@ -13,11 +13,11 @@ use eframe::egui::{
     TextureOptions,
 };
 
-use crate::editor::{Editor, Effect, Key, Shape};
+use crate::editor::{CURSOR, Editor, Effect, Key, Shape};
 use crate::help::{self, Row};
 use crate::geom::{Rect, Vec2};
 use crate::multiply::{self, Highlights};
-use crate::view::{Drawn, Glide};
+use crate::view::{CursorGlide, Drawn, Glide};
 use crate::worker::{self, Request, Response, Waker, Worker};
 
 // Compiles only if the egui-winit that ViDF depends on for the clipboard
@@ -58,6 +58,7 @@ struct Viewer {
     quitting: bool,
     pages: Vec<PageTexture>,
     glide: Glide,
+    cursor: CursorGlide,
     /// Set when the document cannot be opened; reported after the window closes.
     failure: Arc<Mutex<Option<String>>>,
     #[cfg(feature = "e2e")]
@@ -124,6 +125,7 @@ fn open(
                 quitting: false,
                 pages: Vec::new(),
                 glide: Glide::default(),
+                cursor: CursorGlide::default(),
                 failure: fail,
                 #[cfg(feature = "e2e")]
                 script: e2e::Script::from_env(),
@@ -391,10 +393,20 @@ impl Viewer {
         }
     }
 
-    /// Draws the pages and the cursor as seen as `drawn`, blurred from
-    /// there back to `trail`. What else is over the pages is drawn sharp
-    /// as `drawn`, as multiplying highlights again would darken them.
-    fn draw_pages(&self, painter: &egui::Painter, area: egui::Rect, ppp: f32, drawn: Drawn, trail: Drawn) {
+    /// Draws the pages as seen as `drawn`, blurred from there back to
+    /// `trail`, and over everything the cursor at the corners drawn,
+    /// blurred back to those of its trail as well. What else is over the
+    /// pages is drawn sharp as `drawn`, as multiplying highlights again
+    /// would darken them.
+    fn draw_pages(
+        &self,
+        painter: &egui::Painter,
+        area: egui::Rect,
+        ppp: f32,
+        drawn: Drawn,
+        trail: Drawn,
+        cursor: Option<([Vec2; 4], [Vec2; 4])>,
+    ) {
         let view = &self.ed.view;
         let screen = |d: Drawn| {
             move |w: Vec2| area.center() + egui::vec2(w.x - d.center.x, d.center.y - w.y) * d.scale
@@ -402,7 +414,8 @@ impl Viewer {
         // How far the pages move on the screen at most, at a corner.
         let span = (trail.center - drawn.center).length() * drawn.scale
             + (trail.scale / drawn.scale - 1.0).abs() * area.size().length() / 2.0;
-        let samples = ((span * ppp / BLUR_STEP).ceil() as usize).clamp(1, MAX_BLUR_SAMPLES);
+        let count = |span: f32| ((span * ppp / BLUR_STEP).ceil() as usize).clamp(1, MAX_BLUR_SAMPLES);
+        let samples = count(span);
         let sample = |k: usize| drawn.lerp(trail, k as f32 / samples as f32);
         for k in 0..samples {
             // Each time over the ones before by 1/(k+1), so all weigh the same.
@@ -434,7 +447,6 @@ impl Viewer {
             | Shape::Quad { z, .. }
             | Shape::Outline { z, .. }
             | Shape::Rect { z, .. }
-            | Shape::Cursor { z, .. }
             | Shape::Text { z, .. } => *z,
         };
         shapes.sort_by(|a, b| z(a).total_cmp(&z(b)));
@@ -460,16 +472,6 @@ impl Viewer {
                     let r = egui::Rect::from_two_pos(to_page(page, rect.min), to_page(page, rect.max));
                     painter.rect_filled(r, 0.0, color(c));
                 }
-                Shape::Cursor { page, quad, color: [r, g, b, a], .. } => {
-                    // Drawn where the pages were, each time so faint that
-                    // where all cover it shows as it would once.
-                    let faint = color([r, g, b, 1.0 - (1.0 - a).powf(1.0 / samples as f32)]);
-                    for k in 0..samples {
-                        let to_screen = screen(sample(k));
-                        let points = [quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_screen(view.to_world(page, p)));
-                        painter.add(EShape::convex_polygon(points.to_vec(), faint, Stroke::NONE));
-                    }
-                }
                 Shape::Text { page, at, text, size, color: [r, g, b], .. } => {
                     let font = FontId::monospace(size * view.zoom * drawn.scale);
                     painter.text(to_page(page, at), Align2::LEFT_TOP, text, font, color([r, g, b, 1.0]));
@@ -479,6 +481,25 @@ impl Viewer {
         if !highlights.is_empty() {
             painter.add(highlights.shape(painter.clip_rect()));
         }
+        if let Some((corners, back)) = cursor {
+            let moved = (0..4).map(|i| (back[i] - corners[i]).length()).fold(0.0, f32::max);
+            let samples = count(span + moved * drawn.scale);
+            // Each time so faint that where all cover it shows as it would once.
+            let [r, g, b, a] = CURSOR;
+            let faint = color([r, g, b, 1.0 - (1.0 - a).powf(1.0 / samples as f32)]);
+            for k in 0..samples {
+                let t = k as f32 / samples as f32;
+                let to_screen = screen(drawn.lerp(trail, t));
+                let points = (0..4).map(|i| to_screen(corners[i] + (back[i] - corners[i]) * t)).collect();
+                painter.add(EShape::convex_polygon(points, faint, Stroke::NONE));
+            }
+        }
+    }
+
+    /// The corners of the cursor shown, in world positions.
+    fn cursor_corners(&self) -> Option<[Vec2; 4]> {
+        let (page, q) = self.ed.cursor_quad()?;
+        Some([q.ul, q.ur, q.lr, q.ll].map(|p| self.ed.view.to_world(page, p)))
     }
 
     fn status_bar(&self, ui: &mut egui::Ui) {
@@ -524,12 +545,15 @@ impl eframe::App for Viewer {
                 self.ed.view.size = size;
                 self.ed.view.scroll(Vec2::ZERO);
             }
-            let drawn = self.glide.step(&self.ed.view, ui.input(|i| i.stable_dt));
-            if self.glide.moving(&self.ed.view) {
+            let dt = ui.input(|i| i.stable_dt);
+            let drawn = self.glide.step(&self.ed.view, dt);
+            let cursor = self.cursor.step(&self.ed.view, self.cursor_corners(), dt);
+            if self.glide.moving(&self.ed.view) || self.cursor.moving(cursor) {
                 ui.ctx().request_repaint();
             }
             let ppp = ui.ctx().pixels_per_point();
-            self.draw_pages(&ui.painter_at(area), area, ppp, drawn, self.glide.trail(drawn));
+            let cursor = cursor.map(|c| (c, self.cursor.trail(c)));
+            self.draw_pages(&ui.painter_at(area), area, ppp, drawn, self.glide.trail(drawn), cursor);
             if self.ed.help_shown() {
                 draw_help(&mut self.ed, &ui.painter_at(area), area);
             }
@@ -668,6 +692,7 @@ mod tests {
             quitting: false,
             pages: vec![PageTexture::default()],
             glide: Glide::default(),
+            cursor: CursorGlide::default(),
             failure: Arc::default(),
             #[cfg(feature = "e2e")]
             script: None,
@@ -689,7 +714,7 @@ mod tests {
         let drawn = |v: &Viewer| -> String {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let still = Drawn::still(v.ed.view.center);
-                v.draw_pages(&ui.painter_at(area), area, 1.0, still, still);
+                v.draw_pages(&ui.painter_at(area), area, 1.0, still, still, None);
             });
             out.textures_delta.clear();
             let kind = |s: &EShape| match s {
@@ -789,12 +814,14 @@ mod e2e {
     }
 
     pub fn step(v: &mut Viewer, ctx: &egui::Context) {
+        let cursor = v.cursor_corners();
         let Some(script) = &mut v.script else { return };
         ctx.request_repaint();
         let settled = v.opened
             && v.ed.text.pages.iter().all(Option::is_some)
             && v.pages.iter().all(|p| p.requested.is_none())
-            && !v.glide.moving(&v.ed.view);
+            && !v.glide.moving(&v.ed.view)
+            && !v.cursor.moving(cursor);
         script.frames += 1;
         match script.stage {
             0 if settled => {

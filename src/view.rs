@@ -257,6 +257,56 @@ impl Glide {
     }
 }
 
+/// Where the cursor is drawn: it glides from glyph to glyph as the view
+/// glides, so that where it went can be seen.
+#[derive(Default)]
+pub struct CursorGlide {
+    /// How far each corner drawn is from the cursor's, and the cursor's
+    /// corners and the zoom and size of the view it was drawn for; none
+    /// while no cursor is shown.
+    shown: Option<([Vec2; 4], [Vec2; 4], f32, Vec2)>,
+    /// The corners drawn as the shutter opened this frame.
+    trail: Option<[Vec2; 4]>,
+}
+
+impl CursorGlide {
+    /// Moves the corners drawn `dt` seconds on towards `cursor`'s, in world
+    /// positions, and returns them. A cursor shown again, or a change of
+    /// zoom or size, lands at once, and a glide starts at most a screen
+    /// away, as the view's does.
+    pub fn step(&mut self, view: &View, cursor: Option<[Vec2; 4]>, dt: f32) -> Option<[Vec2; 4]> {
+        let Some(to) = cursor else {
+            (self.shown, self.trail) = (None, None);
+            return None;
+        };
+        let from = match self.shown {
+            Some((off, at, zoom, size)) if zoom == view.zoom && size == view.size => {
+                std::array::from_fn(|i| (off[i] + (at[i] - to[i])).clamp(-view.size, view.size))
+            }
+            _ => [Vec2::ZERO; 4],
+        };
+        let mut off = from.map(|f| f * (-dt / GLIDE_TIME).exp());
+        if off.iter().all(|o| o.abs().max_element() < GLIDE_LANDS) {
+            off = [Vec2::ZERO; 4];
+        }
+        self.shown = Some((off, to, view.zoom, view.size));
+        let drawn = std::array::from_fn(|i| to[i] + off[i]);
+        self.trail = (off != from).then(|| std::array::from_fn(|i| drawn[i] + (from[i] - off[i]) * SHUTTER));
+        Some(drawn)
+    }
+
+    /// The corners drawn as the shutter opened, from where to blur the
+    /// cursor to `drawn`.
+    pub fn trail(&self, drawn: [Vec2; 4]) -> [Vec2; 4] {
+        self.trail.unwrap_or(drawn)
+    }
+
+    /// Whether the cursor drawn is not yet at `cursor`.
+    pub fn moving(&self, cursor: Option<[Vec2; 4]>) -> bool {
+        self.shown.is_some_and(|(off, at, ..)| off != [Vec2::ZERO; 4] || Some(at) != cursor)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -402,6 +452,42 @@ mod tests {
         g.step(&v, 0.0);
         v.set_zoom(8.0);
         assert_eq!(g.step(&v, 0.0).scale, 0.5);
+    }
+
+    fn corners(v: &View, x: f32, y: f32) -> Option<[Vec2; 4]> {
+        let p = |dx, dy| v.to_world(0, Vec2::new(x + dx, y + dy));
+        Some([p(0.0, 0.0), p(8.0, 0.0), p(8.0, 10.0), p(0.0, 10.0)])
+    }
+
+    #[test]
+    fn cursor_glides_to_where_it_went() {
+        let v = view();
+        let mut g = CursorGlide::default();
+        let (from, to) = (corners(&v, 50.0, 100.0), corners(&v, 50.0, 300.0));
+        assert_eq!(g.step(&v, from, 0.0), from);
+        assert!(g.moving(to));
+        let drawn = g.step(&v, to, 0.016).unwrap();
+        // On the way down, and blurred back up along it.
+        assert!(drawn[0].y < from.unwrap()[0].y && drawn[0].y > to.unwrap()[0].y);
+        let trail = g.trail(drawn);
+        assert!(trail[0].y > drawn[0].y && trail[0].y < from.unwrap()[0].y);
+        assert_eq!(trail[0].x, drawn[0].x);
+        for _ in 0..60 {
+            g.step(&v, to, 0.016);
+        }
+        assert!(!g.moving(to));
+        assert_eq!(g.step(&v, to, 0.016), to);
+        assert_eq!(g.trail(to.unwrap()), to.unwrap());
+    }
+
+    #[test]
+    fn cursor_shown_again_lands_at_once() {
+        let v = view();
+        let mut g = CursorGlide::default();
+        g.step(&v, corners(&v, 50.0, 100.0), 0.0);
+        assert_eq!(g.step(&v, None, 0.016), None);
+        let to = corners(&v, 50.0, 300.0);
+        assert_eq!(g.step(&v, to, 0.016), to);
     }
 
     #[test]
