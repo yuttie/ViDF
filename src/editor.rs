@@ -55,6 +55,8 @@ const CURSOR: [f32; 4] = [0.95, 0.25, 0.1, 0.45];
 /// highlights.
 const MATCH: [f32; 4] = [0.9, 0.45, 0.0, 1.0];
 const MATCH_FILL: [f32; 4] = [1.0, 0.6, 0.0, 0.15];
+/// The match at the cursor stands out, as with Neovim's CurSearch.
+const CURRENT_MATCH_FILL: [f32; 4] = [1.0, 0.6, 0.0, 0.45];
 const NOTE_BACKGROUND: [f32; 4] = [1.0, 1.0, 0.97, 1.0];
 /// Lines kept between the cursor and the edge of the viewport, in points.
 const SCROLL_OFF: f32 = 36.0;
@@ -930,14 +932,22 @@ impl Editor {
             }
         }
         if self.matches_shown && let Some((needle, _)) = &self.last_search {
+            let at_cursor = |&(a, b): &(Pos, Pos)| a <= self.cursor && self.cursor <= b;
+            let current = self.text.matches(self.cursor.page, needle).into_iter().find(at_cursor);
             // Over highlights, under notes, which hide the text below them.
-            for page in (0..self.view.pages.len()).filter(|&p| self.view.shows(p)) {
-                for (a, b) in self.text.matches(page, needle) {
-                    for (page, quad) in self.text.line_quads(a, b) {
-                        out.push(Shape::Quad { page, quad, color: MATCH_FILL, z: 1.5 });
-                        out.push(Shape::Outline { page, quad, color: MATCH, z: 1.5 });
-                    }
+            let mut outline = |(a, b), fill| {
+                for (page, quad) in self.text.line_quads(a, b) {
+                    out.push(Shape::Quad { page, quad, color: fill, z: 1.5 });
+                    out.push(Shape::Outline { page, quad, color: MATCH, z: 1.5 });
                 }
+            };
+            for page in (0..self.view.pages.len()).filter(|&p| self.view.shows(p)) {
+                for m in self.text.matches(page, needle).into_iter().filter(|&m| Some(m) != current) {
+                    outline(m, MATCH_FILL);
+                }
+            }
+            if let Some(m) = current {
+                outline(m, CURRENT_MATCH_FILL);
             }
         }
         if let Some((page, at)) = self.insert {
@@ -1137,9 +1147,21 @@ mod tests {
         assert_eq!(fx, vec![Effect::Yank("alpha beta gamma d".into())]);
     }
 
-    /// The page of each outline drawn.
+    /// The page of each outline drawn, in page order.
     fn outlined(e: &Editor) -> Vec<usize> {
-        e.shapes().iter().filter_map(|s| if let Shape::Outline { page, .. } = s { Some(*page) } else { None }).collect()
+        let mut pages: Vec<usize> =
+            e.shapes().iter().filter_map(|s| if let Shape::Outline { page, .. } = s { Some(*page) } else { None }).collect();
+        pages.sort_unstable();
+        pages
+    }
+
+    /// The page of each quad filled as the current match.
+    fn current_match(e: &Editor) -> Vec<usize> {
+        let filled = |s: &Shape| match s {
+            Shape::Quad { page, color, .. } if *color == CURRENT_MATCH_FILL => Some(*page),
+            _ => None,
+        };
+        e.shapes().iter().filter_map(filled).collect()
     }
 
     #[test]
@@ -1167,6 +1189,22 @@ mod tests {
         // Every page on screen, not only the cursor's.
         keys(&mut e, ":zoom 25\n");
         assert_eq!(outlined(&e), [0, 0, 1, 1]);
+    }
+
+    #[test]
+    fn the_match_at_the_cursor_stands_out() {
+        let mut e = editor();
+        keys(&mut e, "/gamma delta\n");
+        assert_eq!(current_match(&e), [0; 2]);
+        // On any glyph of it, on either line.
+        keys(&mut e, "e");
+        assert_eq!(current_match(&e), [0; 2]);
+        keys(&mut e, "w");
+        assert_eq!(current_match(&e), [0; 2]);
+        // Off it, it is outlined as the others.
+        keys(&mut e, "w");
+        assert!(current_match(&e).is_empty());
+        assert_eq!(outlined(&e), [0; 2]);
     }
 
     #[test]
