@@ -1386,6 +1386,14 @@ mod tests {
         e.key(Key::Ctrl('g'));
         keys(&mut e, " ");
         assert_eq!(shown(&e), Some((0, 0)));
+        // So with ?, from a match at the end of the document: typing on
+        // loses it, and erasing what was typed finds it again.
+        keys(&mut e, "\x1bG?n");
+        e.key(Key::Ctrl('t'));
+        assert_eq!(shown(&e), Some((1, 28)));
+        keys(&mut e, "x");
+        e.key(Key::Backspace);
+        assert_eq!(shown(&e), Some((1, 28)));
     }
 
     #[test]
