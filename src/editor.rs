@@ -1283,6 +1283,8 @@ mod tests {
         assert_eq!(current_match(&e), [0; 2]);
         keys(&mut e, "w");
         assert_eq!(current_match(&e), [0; 2]);
+        keys(&mut e, "e");
+        assert_eq!(current_match(&e), [0; 2]);
         // Off it, it is outlined as the others.
         keys(&mut e, "w");
         assert!(current_match(&e).is_empty());
