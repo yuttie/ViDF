@@ -45,7 +45,7 @@ pub const SECTIONS: &[Section] = &[
         keys: &[
             ("/ ?", "search forward, backward"),
             ("n N", "repeat the search, the other way"),
-            (":noh", "hide the matches until the next search"),
+            (":noh ^L", "hide the matches until the next search"),
         ],
     },
     Section {

@@ -346,6 +346,12 @@ impl Editor {
         }
     }
 
+    /// Hides the matches of the search until the next one.
+    fn hide_matches(&mut self) {
+        self.hlsearch = false;
+        self.changed();
+    }
+
     /// Adds a typed digit to the count; `0` alone is a motion.
     fn count_digit(&mut self, k: Key) -> bool {
         let Key::Char(d @ '0'..='9') = k else { return false };
@@ -392,6 +398,8 @@ impl Editor {
                 self.keep_cursor_on_screen();
             }
             Key::Ctrl('g') => self.message = self.info(),
+            // As Neovim maps it by default.
+            Key::Ctrl('l') => self.hide_matches(),
             Key::Esc => {}
             _ => {}
         }
@@ -886,7 +894,7 @@ impl Editor {
                 Ok(z) => self.zoom(z / 100.0 / self.view.zoom),
                 Err(_) => self.message = format!("zoom: {:.0}%", self.view.zoom * 100.0),
             },
-            "noh" | "nohlsearch" => self.hlsearch = false,
+            "noh" | "nohlsearch" => self.hide_matches(),
             "h" | "help" => {
                 self.mode = Mode::Help;
                 self.help_scroll = 0;
@@ -1150,6 +1158,11 @@ mod tests {
         // One outline for each line a match is on.
         keys(&mut e, "/gamma delta\n");
         assert_eq!(outlined(&e), [1; 2]);
+        e.key(Key::Ctrl('l'));
+        assert!(outlined(&e).is_empty());
+        // n wraps around to the match on page 0.
+        keys(&mut e, "n");
+        assert_eq!(outlined(&e), [0; 2]);
     }
 
     #[test]
