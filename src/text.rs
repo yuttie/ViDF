@@ -459,12 +459,12 @@ impl DocText {
                     // Either hyphenated ("con-tinuous") or a real hyphen ("state-of-the-art").
                     Some(last) if last.c == '-' => last.optional = true,
                     Some(last) if !last.c.is_whitespace() && !g.c.is_whitespace() => {
-                        chars.push(Flat { c: ' ', glyph: i - 1, optional: false })
+                        chars.push(Flat { c: ' ', glyph: i - 1, optional: false, line_break: true })
                     }
                     _ => {}
                 }
             }
-            chars.extend(g.c.to_lowercase().map(|c| Flat { c, glyph: i, optional: false }));
+            chars.extend(g.c.to_lowercase().map(|c| Flat { c, glyph: i, optional: false, line_break: false }));
         }
         let mut hits = Vec::new();
         for s in 0..chars.len() {
@@ -472,7 +472,10 @@ impl DocText {
                 continue;
             }
             if let Some(end) = match_from(&chars, s + 1, &needle[1..]) {
-                hits.push((Pos { page, idx: chars[s].glyph }, Pos { page, idx: chars[end - 1].glyph }));
+                // A match from a line break starts on the next line; a line
+                // break alone is no match.
+                let Some(first) = chars[s..end].iter().find(|c| !c.line_break) else { continue };
+                hits.push((Pos { page, idx: first.glyph }, Pos { page, idx: chars[end - 1].glyph }));
             }
         }
         hits
@@ -485,6 +488,8 @@ struct Flat {
     glyph: usize,
     /// A hyphen before a line break, which a match may skip.
     optional: bool,
+    /// The space a line break reads as, put on the glyph before it.
+    line_break: bool,
 }
 
 /// The end of a match of `needle` that continues at `chars[at]`.
@@ -588,6 +593,16 @@ mod tests {
         assert_eq!(d.search(p(0, 0), "continuous", true), Some((p(0, 8), p(0, 18))));
         assert_eq!(d.search(p(0, 0), "con- tinuous", true), None);
         assert_eq!(d.search(p(0, 0), "state-of-the-art", true), Some((p(0, 20), p(0, 35))));
+    }
+
+    #[test]
+    fn matches_start_after_line_breaks() {
+        let d = DocText { pages: vec![Some(page(&["one of", "the end"]))] };
+        // On the next line, not on the "f" before the line break.
+        assert_eq!(d.matches(0, " the"), [(p(0, 6), p(0, 8))]);
+        assert_eq!(d.search(p(0, 0), " the", true), Some((p(0, 6), p(0, 8))));
+        // A line break alone is no match, as no glyph shows it.
+        assert_eq!(d.matches(0, " "), [(p(0, 3), p(0, 3)), (p(0, 9), p(0, 9))]);
     }
 
     #[test]
