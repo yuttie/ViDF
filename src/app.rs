@@ -55,6 +55,7 @@ pub fn run(path: PathBuf) -> Result<(), String> {
     let failure = Arc::new(Mutex::new(None));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title(format!("{name} - ViDF")).with_app_id("vidf"),
+        wgpu_options: wgpu_options(),
         ..Default::default()
     };
     let fail = failure.clone();
@@ -84,11 +85,31 @@ pub fn run(path: PathBuf) -> Result<(), String> {
             }))
         }),
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|e| match e {
+        eframe::Error::Wgpu(_) if std::env::var_os(BACKEND_VAR).is_none() => {
+            format!("{e}; without a Vulkan driver, try {BACKEND_VAR}=gl")
+        }
+        e => e.to_string(),
+    })?;
     match failure.lock().unwrap().take() {
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// Chooses the graphics backend; wgpu reads this variable itself.
+const BACKEND_VAR: &str = "WGPU_BACKEND";
+
+/// Vulkan alone, unless `WGPU_BACKEND` names others. egui would also start
+/// OpenGL, which on AMD with Mesa costs 18 MB and 10 threads although
+/// Vulkan is used; it stays available with `WGPU_BACKEND=gl`.
+fn wgpu_options() -> eframe::WgpuConfiguration {
+    let mut options = eframe::WgpuConfiguration::default();
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_setup {
+        setup.instance_descriptor.backends =
+            eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::VULKAN);
+    }
+    options
 }
 
 fn yank(text: String) -> Result<(), String> {
