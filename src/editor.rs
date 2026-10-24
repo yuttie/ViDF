@@ -1371,7 +1371,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_g_and_ctrl_t_move_the_match_typed() {
+    fn ctrl_g_and_ctrl_t_move_the_match_shown() {
         let mut e = editor();
         let shown = |e: &Editor| e.preview.map(|(a, _)| (a.page, a.idx));
         // The a's of "alpha beta gamma" after the cursor are at 4, 9, 12 and 15.
