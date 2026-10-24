@@ -575,6 +575,15 @@ mod tests {
     }
 
     #[test]
+    fn starts_vulkan_alone() {
+        // If egui set up wgpu otherwise, OpenGL would come back unnoticed.
+        let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = wgpu_options(Gpu::Vulkan).wgpu_setup else {
+            panic!("egui does not create the wgpu instance");
+        };
+        assert_eq!(setup.instance_descriptor.backends, eframe::wgpu::Backends::VULKAN);
+    }
+
+    #[test]
     fn falls_back_from_vulkan_only_before_starting() {
         let wgpu = || eframe::Error::Wgpu(eframe::egui_wgpu::WgpuError::NoSurfaceFormatsAvailable);
         assert!(fall_back(Gpu::Vulkan, false, &wgpu()));
