@@ -418,37 +418,9 @@ impl DocText {
             return None;
         }
         let n = self.pages.len();
-        let hits_on = |page: usize| -> Vec<(Pos, Pos)> {
-            let Some(t) = self.page(page) else { return vec![] };
-            // Flatten the page into chars with a glyph index for each.
-            let mut chars: Vec<Flat> = Vec::with_capacity(t.glyphs.len());
-            for (i, g) in t.glyphs.iter().enumerate() {
-                if i > 0 && t.line_of[i] != t.line_of[i - 1] {
-                    match chars.last_mut() {
-                        // Either hyphenated ("con-tinuous") or a real hyphen ("state-of-the-art").
-                        Some(last) if last.c == '-' => last.optional = true,
-                        Some(last) if !last.c.is_whitespace() && !g.c.is_whitespace() => {
-                            chars.push(Flat { c: ' ', glyph: i - 1, optional: false })
-                        }
-                        _ => {}
-                    }
-                }
-                chars.extend(g.c.to_lowercase().map(|c| Flat { c, glyph: i, optional: false }));
-            }
-            let mut hits = Vec::new();
-            for s in 0..chars.len() {
-                if chars[s].c != needle[0] {
-                    continue;
-                }
-                if let Some(end) = match_from(&chars, s + 1, &needle[1..]) {
-                    hits.push((Pos { page, idx: chars[s].glyph }, Pos { page, idx: chars[end - 1].glyph }));
-                }
-            }
-            hits
-        };
         for k in 0..=n {
             let page = if forward { (from.page + k) % n } else { (from.page + n * 2 - k) % n };
-            let hits = hits_on(page);
+            let hits = self.hits_on(page, &needle);
             let found = if k == 0 {
                 if forward { hits.into_iter().find(|h| h.0 > from) } else { hits.into_iter().rev().find(|h| h.0 < from) }
             } else if k == n {
@@ -464,6 +436,36 @@ impl DocText {
             }
         }
         None
+    }
+
+    /// Matches of a lowercased, non-empty `needle` on `page`.
+    fn hits_on(&self, page: usize, needle: &[char]) -> Vec<(Pos, Pos)> {
+        let Some(t) = self.page(page) else { return vec![] };
+        // Flatten the page into chars with a glyph index for each.
+        let mut chars: Vec<Flat> = Vec::with_capacity(t.glyphs.len());
+        for (i, g) in t.glyphs.iter().enumerate() {
+            if i > 0 && t.line_of[i] != t.line_of[i - 1] {
+                match chars.last_mut() {
+                    // Either hyphenated ("con-tinuous") or a real hyphen ("state-of-the-art").
+                    Some(last) if last.c == '-' => last.optional = true,
+                    Some(last) if !last.c.is_whitespace() && !g.c.is_whitespace() => {
+                        chars.push(Flat { c: ' ', glyph: i - 1, optional: false })
+                    }
+                    _ => {}
+                }
+            }
+            chars.extend(g.c.to_lowercase().map(|c| Flat { c, glyph: i, optional: false }));
+        }
+        let mut hits = Vec::new();
+        for s in 0..chars.len() {
+            if chars[s].c != needle[0] {
+                continue;
+            }
+            if let Some(end) = match_from(&chars, s + 1, &needle[1..]) {
+                hits.push((Pos { page, idx: chars[s].glyph }, Pos { page, idx: chars[end - 1].glyph }));
+            }
+        }
+        hits
     }
 }
 
