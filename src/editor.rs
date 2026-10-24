@@ -91,6 +91,9 @@ pub struct Editor {
     /// Where the view was when the command line opened, to go back to
     /// when a search typed there is not taken.
     line_view: Vec2,
+    /// Where the search being typed is searched from: the cursor, until
+    /// ^G or ^T move on.
+    line_from: Pos,
     /// The match of the search being typed, shown before it runs.
     preview: Option<(Pos, Pos)>,
     quit_after_save: bool,
@@ -343,9 +346,15 @@ impl Editor {
     }
 
     fn search(&mut self, needle: &str, forward: bool) {
+        let found = self.text.search(self.cursor, needle, forward);
+        self.go_to_match(needle, found);
+    }
+
+    /// Ends a search at the match found.
+    fn go_to_match(&mut self, needle: &str, found: Option<(Pos, Pos)>) {
         self.matches_shown = true;
         self.changed();
-        match self.text.search(self.cursor, needle, forward) {
+        match found {
             Some((a, _)) => {
                 self.cursor = a;
                 self.message = format!("/{needle}");
@@ -359,7 +368,28 @@ impl Editor {
     fn preview_search(&mut self) {
         let Mode::Search { forward } = self.mode else { return };
         self.view.center = self.line_view;
-        self.preview = self.text.search(self.cursor, &self.line, forward);
+        self.preview = self.text.search(self.line_from, &self.line, forward);
+        self.show_preview();
+    }
+
+    /// Moves the match shown to the next or previous one, as ^G and ^T do
+    /// in Vim; typing on searches from there.
+    fn step_preview(&mut self, next: bool) {
+        let (Mode::Search { forward }, Some((a, _))) = (self.mode, self.preview) else { return };
+        let Some(m) = self.text.search(a, &self.line, next) else { return };
+        // The glyph before it as the search goes, around the ends.
+        let t = &self.text;
+        let before = if forward {
+            t.prev(m.0).map(|(p, _)| p).or_else(|| t.last_until(usize::MAX))
+        } else {
+            t.next(m.0).map(|(p, _)| p).or_else(|| t.first_from(0))
+        };
+        self.line_from = before.unwrap_or(m.0);
+        self.preview = Some(m);
+        self.show_preview();
+    }
+
+    fn show_preview(&mut self) {
         if let Some(r) = self.preview.and_then(|(a, _)| self.glyph_world(a)) {
             self.view.ensure_visible(r, SCROLL_OFF * self.view.zoom);
         }
@@ -790,6 +820,7 @@ impl Editor {
         self.line.clear();
         self.mode = mode;
         self.line_view = self.view.center;
+        self.line_from = self.cursor;
     }
 
     fn line_key(&mut self, k: Key, fx: &mut Vec<Effect>) {
@@ -801,8 +832,7 @@ impl Editor {
                 self.preview_search();
             }
             Key::Enter => {
-                // The search runs from the cursor again, to the match shown.
-                self.preview = None;
+                let preview = self.preview.take();
                 let line = std::mem::take(&mut self.line);
                 let over_help = std::mem::take(&mut self.over_help);
                 let mode = std::mem::replace(&mut self.mode, Mode::Normal);
@@ -819,7 +849,10 @@ impl Editor {
                             line
                         };
                         self.last_search = Some((needle.clone(), forward));
-                        self.search(&needle, forward);
+                        // To the match shown as it was typed, wherever ^G
+                        // or ^T moved it.
+                        let found = preview.or_else(|| self.text.search(self.cursor, &needle, forward));
+                        self.go_to_match(&needle, found);
                         self.follow_cursor();
                     }
                     _ => {}
@@ -829,6 +862,7 @@ impl Editor {
                 self.line.push(c);
                 self.preview_search();
             }
+            Key::Ctrl(c @ ('g' | 't')) => self.step_preview(c == 'g'),
             _ => {}
         }
         self.changed();
@@ -1266,6 +1300,38 @@ mod tests {
         // Enter goes to the match shown.
         keys(&mut e, "/alph\n");
         assert_eq!(e.cursor, Pos { page: 1, idx: 0 });
+    }
+
+    #[test]
+    fn ctrl_g_and_ctrl_t_move_the_match_typed() {
+        let mut e = editor();
+        let shown = |e: &Editor| e.preview.map(|(a, _)| (a.page, a.idx));
+        // The a's of "alpha beta gamma" after the cursor are at 4, 9, 12 and 15.
+        keys(&mut e, "/a");
+        assert_eq!(shown(&e), Some((0, 4)));
+        e.key(Key::Ctrl('g'));
+        e.key(Key::Ctrl('g'));
+        assert_eq!(shown(&e), Some((0, 12)));
+        // Typing on searches from there, not from the cursor.
+        keys(&mut e, " ");
+        assert_eq!(shown(&e), Some((0, 15)));
+        e.key(Key::Ctrl('t'));
+        assert_eq!(shown(&e), Some((0, 9)));
+        // Enter goes to the match shown.
+        keys(&mut e, "\n");
+        assert_eq!(e.cursor, Pos { page: 0, idx: 9 });
+        // So with ?, from the end of "delta".
+        keys(&mut e, "/delta\ne?a");
+        assert_eq!(shown(&e), Some((0, 15)));
+        e.key(Key::Ctrl('t'));
+        keys(&mut e, " ");
+        assert_eq!(shown(&e), Some((0, 9)));
+        // And from a match at the start of the document.
+        keys(&mut e, "\x1bgg/alpha");
+        assert_eq!(shown(&e), Some((1, 0)));
+        e.key(Key::Ctrl('g'));
+        keys(&mut e, " ");
+        assert_eq!(shown(&e), Some((0, 0)));
     }
 
     #[test]
