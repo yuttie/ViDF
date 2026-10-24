@@ -1221,6 +1221,29 @@ mod tests {
     }
 
     #[test]
+    fn pastes_never_run_as_keys() {
+        let mut e = editor();
+        // As keys, x would delete the highlight under the selection.
+        keys(&mut e, "veave");
+        e.paste("xa");
+        assert_eq!((e.mode, e.annots.len()), (Mode::Visual { line: false }, 1));
+        // As keys, :q would close the overview; its command line takes text.
+        keys(&mut e, "\x1b:help\n");
+        e.paste(":q\n");
+        assert_eq!(e.mode, Mode::Help);
+        keys(&mut e, ":");
+        e.paste("2");
+        keys(&mut e, "\n");
+        assert_eq!((e.mode, e.cursor.page), (Mode::Normal, 1));
+        // A search runs on Enter only, with line breaks as spaces.
+        keys(&mut e, "gg/");
+        e.paste("gamma\ndelta\n");
+        assert_eq!(e.mode, Mode::Search { forward: true });
+        keys(&mut e, "\n");
+        assert_eq!(e.cursor, Pos { page: 0, idx: 11 });
+    }
+
+    #[test]
     fn ctrl_c_keeps_the_note() {
         let mut e = editor();
         keys(&mut e, "ihello");
