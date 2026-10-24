@@ -13,7 +13,8 @@ use eframe::egui::{
     TextureOptions,
 };
 
-use crate::editor::{Editor, Effect, Key, Shape};
+use crate::editor::{Editor, Effect, Key, Mode, Shape};
+use crate::help::{self, Row};
 use crate::geom::{Rect, Vec2};
 use crate::worker::{self, Request, Response, Waker, Worker};
 
@@ -24,6 +25,11 @@ const MAX_TEXTURE: f32 = 6144.0;
 const BACKGROUND: Color32 = Color32::from_rgb(46, 46, 51);
 const STATUS_BACKGROUND: Color32 = Color32::from_rgb(26, 26, 31);
 const STATUS_TEXT: Color32 = Color32::from_rgb(230, 230, 230);
+const HELP_FONT: f32 = 14.0;
+const HELP_MARGIN: f32 = 24.0;
+const HELP_BACKGROUND: Color32 = Color32::from_rgba_premultiplied(20, 20, 24, 240);
+const HELP_HEADING: Color32 = Color32::from_rgb(255, 227, 51);
+const HELP_KEYS: Color32 = Color32::from_rgb(128, 191, 255);
 
 #[derive(Default)]
 struct PageTexture {
@@ -129,6 +135,46 @@ fn page_image_rect(rect: egui::Rect, size: [usize; 2], scale: f32, current: f32,
     }
     let min = (rect.min.to_vec2() * ppp).round() / ppp;
     egui::Rect::from_min_size(min.to_pos2(), egui::vec2(size[0] as f32, size[1] as f32) / ppp)
+}
+
+/// Draws the overview of keys over `area`, in as many columns as fit,
+/// scrolled to `ed.help_scroll`, which it keeps in range.
+fn draw_help(ed: &mut Editor, painter: &egui::Painter, area: egui::Rect) {
+    let font = FontId::monospace(HELP_FONT);
+    let (char_w, row_h) = painter.fonts_mut(|f| (f.glyph_width(&font, 'M'), f.row_height(&font) * 1.25));
+    let inner = area.shrink(HELP_MARGIN);
+    let cols = help::columns((inner.width() / char_w) as usize);
+    // The title, the note and a blank line stay put; the columns scroll.
+    let visible = ((inner.height() / row_h) as usize).saturating_sub(3).max(1);
+    let rows = cols.iter().map(Vec::len).max().unwrap_or(0);
+    ed.help_scroll = ed.help_scroll.min(rows.saturating_sub(visible));
+
+    painter.rect_filled(area, 0.0, HELP_BACKGROUND);
+    let n = cols.len();
+    let width = (n * help::column_width() + (n - 1) * help::GAP) as f32 * char_w;
+    let left = (inner.center().x - width / 2.0).max(inner.left());
+    let text = |x: f32, row: usize, s: &str, color| {
+        painter.text(Pos2::new(x, inner.top() + row as f32 * row_h), Align2::LEFT_TOP, s, font.clone(), color);
+    };
+    text(left, 0, help::TITLE, HELP_HEADING);
+    let hint = if rows > visible { help::HINT_SCROLL } else { help::HINT };
+    let hint_x = (left + width - hint.len() as f32 * char_w).max(left + (help::TITLE.len() + 4) as f32 * char_w);
+    text(hint_x, 0, hint, STATUS_TEXT);
+    text(left, 1, help::NOTE, STATUS_TEXT);
+    let key_w = help::key_width() as f32 * char_w;
+    for (c, col) in cols.iter().enumerate() {
+        let x = left + (c * (help::column_width() + help::GAP)) as f32 * char_w;
+        for (i, row) in col.iter().skip(ed.help_scroll).take(visible).enumerate() {
+            match *row {
+                Row::Title(t) => text(x, i + 3, t, HELP_HEADING),
+                Row::Keys(k, d) => {
+                    text(x, i + 3, k, HELP_KEYS);
+                    text(x + key_w, i + 3, d, STATUS_TEXT);
+                }
+                Row::Blank => {}
+            }
+        }
+    }
 }
 
 fn color(c: [f32; 4]) -> Color32 {
@@ -342,6 +388,9 @@ impl eframe::App for Viewer {
                 self.ed.view.scroll(Vec2::ZERO);
             }
             self.draw_pages(&ui.painter_at(area), area, ui.ctx().pixels_per_point());
+            if self.ed.mode == Mode::Help {
+                draw_help(&mut self.ed, &ui.painter_at(area), area);
+            }
         });
         self.request_renders(ctx.pixels_per_point());
     }
@@ -350,6 +399,25 @@ impl eframe::App for Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn help_stays_in_range() {
+        let ctx = egui::Context::default();
+        let mut scrolls = Vec::new();
+        for size in [egui::vec2(1600.0, 1000.0), egui::vec2(500.0, 300.0)] {
+            let mut ed = Editor::default();
+            ed.help_scroll = usize::MAX;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let area = egui::Rect::from_min_size(Pos2::ZERO, size);
+                draw_help(&mut ed, &ui.painter_at(area), area);
+            });
+            out.textures_delta.clear();
+            scrolls.push(ed.help_scroll);
+        }
+        // Everything fits in a large window; a small one scrolls, but not past the end.
+        assert_eq!(scrolls[0], 0);
+        assert!((1..100).contains(&scrolls[1]), "{scrolls:?}");
+    }
 
     #[test]
     fn page_images_snap_to_pixels() {

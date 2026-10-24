@@ -29,6 +29,8 @@ pub enum Mode {
     Insert,
     Command,
     Search { forward: bool },
+    /// Showing the overview of keys.
+    Help,
 }
 
 #[derive(Debug, PartialEq)]
@@ -75,6 +77,8 @@ pub struct Editor {
     pub message: String,
     last_search: Option<(String, bool)>,
     quit_after_save: bool,
+    /// First row of the overview of keys on screen; the app keeps it in range.
+    pub help_scroll: usize,
     /// Bumped whenever what is drawn over the pages changes.
     pub generation: u64,
 }
@@ -170,6 +174,7 @@ impl Editor {
             Mode::Visual { .. } => self.visual(k, &mut fx),
             Mode::Insert => self.insert_key(k),
             Mode::Command | Mode::Search { .. } => self.line_key(k, &mut fx),
+            Mode::Help => self.help_key(k),
         }
         if (self.cursor, self.mode, self.view.zoom) != before {
             self.changed();
@@ -746,6 +751,23 @@ impl Editor {
         self.changed();
     }
 
+    fn help_key(&mut self, k: Key) {
+        let s = self.help_scroll;
+        self.help_scroll = match k {
+            Key::Char('j') | Key::Down | Key::Enter | Key::Ctrl('e') => s.saturating_add(1),
+            Key::Char('k') | Key::Up | Key::Ctrl('y') => s.saturating_sub(1),
+            Key::Ctrl('d' | 'f') | Key::PageDown | Key::Char(' ') => s.saturating_add(10),
+            Key::Ctrl('u' | 'b') | Key::PageUp => s.saturating_sub(10),
+            Key::Char('g') => 0,
+            Key::Char('G') => usize::MAX,
+            Key::Char('q') | Key::Esc | Key::Ctrl('c') => {
+                self.mode = Mode::Normal;
+                s
+            }
+            _ => s,
+        };
+    }
+
     /// Writes, then quits; quits right away if there is nothing to write.
     fn write_quit(&mut self, fx: &mut Vec<Effect>) {
         if self.dirty() {
@@ -789,6 +811,10 @@ impl Editor {
                 Err(_) => self.message = format!("zoom: {:.0}%", self.view.zoom * 100.0),
             },
             "noh" | "nohlsearch" => {}
+            "h" | "help" => {
+                self.mode = Mode::Help;
+                self.help_scroll = 0;
+            }
             _ => match name.parse::<usize>() {
                 Ok(page) => {
                     let page = page.saturating_sub(1).min(self.view.pages.len().saturating_sub(1));
@@ -839,6 +865,7 @@ impl Editor {
         let left = match self.mode {
             Mode::Command => format!(":{}", self.line),
             Mode::Search { forward } => format!("{}{}", if forward { '/' } else { '?' }, self.line),
+            Mode::Help => "-- HELP --".into(),
             _ if !self.message.is_empty() => self.message.clone(),
             Mode::Visual { line: false } => "-- VISUAL --".into(),
             Mode::Visual { line: true } => "-- VISUAL LINE --".into(),
@@ -1114,6 +1141,37 @@ mod tests {
         let mut e = editor();
         keys(&mut e, &format!("v{}w", "9".repeat(25)));
         assert_eq!(e.cursor, e.text.last_until(usize::MAX).unwrap());
+    }
+
+    #[test]
+    fn help_scrolls_and_closes() {
+        let mut e = editor();
+        let cursor = e.cursor;
+        keys(&mut e, ":help\n");
+        assert_eq!(e.mode, Mode::Help);
+        assert!(e.status().0.starts_with("-- HELP --"));
+        keys(&mut e, "jjjk");
+        assert_eq!((e.help_scroll, e.cursor), (2, cursor));
+        keys(&mut e, "gg");
+        assert_eq!(e.help_scroll, 0);
+        keys(&mut e, "q");
+        assert_eq!(e.mode, Mode::Normal);
+        keys(&mut e, ":h\nG");
+        assert_eq!((e.mode, e.help_scroll), (Mode::Help, usize::MAX));
+        keys(&mut e, "\x1b");
+        assert_eq!(e.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn help_lists_real_commands() {
+        let mut e = editor();
+        let commands = crate::help::SECTIONS.iter().flat_map(|s| s.keys).flat_map(|k| k.0.split(' '));
+        for cmd in commands.filter(|c| c.starts_with(':')) {
+            let cmd = cmd.replace('N', "2");
+            keys(&mut e, &format!("{cmd}\n"));
+            assert!(!e.message.starts_with("not a command"), "{cmd}");
+            e.mode = Mode::Normal;
+        }
     }
 
     #[test]
