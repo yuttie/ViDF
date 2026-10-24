@@ -359,7 +359,8 @@ impl Viewer {
             return;
         }
         let vp = view.viewport();
-        // Render one screen ahead, and free textures more than two screens away.
+        // Render one screen ahead, as a glide may start that far away, and
+        // free textures more than two screens away.
         let near = Rect::from_center_size(vp.center(), vp.size() * Vec2::new(1.0, 3.0));
         let far = Rect::from_center_size(vp.center(), vp.size() * Vec2::new(1.0, 5.0));
         for (page, pt) in self.pages.iter_mut().enumerate() {

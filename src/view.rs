@@ -191,7 +191,8 @@ impl Glide {
     /// Moves the centre drawn `dt` seconds on towards `view`'s and returns
     /// it. A change of zoom or size lands at once, as the centre drawn
     /// would mean another place, and a glide starts at most a screen away,
-    /// so that it passes no page not yet rendered.
+    /// as far as pages are rendered ahead of the view, so that every page
+    /// it passes is rendered or being rendered.
     pub fn step(&mut self, view: &View, dt: f32) -> Vec2 {
         let off = match self.shown {
             Some((off, center, zoom, size)) if zoom == view.zoom && size == view.size => {
