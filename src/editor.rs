@@ -231,11 +231,17 @@ impl Editor {
         self.glyph_world(self.cursor)
     }
 
-    fn follow_cursor(&mut self) {
-        if let Some(r) = self.cursor_world() {
+    /// Scrolls as little as needed to show the glyph at `p`, with
+    /// `SCROLL_OFF` around it.
+    fn scroll_to(&mut self, p: Pos) {
+        if let Some(r) = self.glyph_world(p) {
             let margin = SCROLL_OFF * self.view.zoom;
             self.view.ensure_visible(r, margin);
         }
+    }
+
+    fn follow_cursor(&mut self) {
+        self.scroll_to(self.cursor);
     }
 
     /// Moves the cursor to the text on screen nearest to the given fraction
@@ -406,8 +412,8 @@ impl Editor {
     }
 
     fn show_preview(&mut self) {
-        if let Some(r) = self.preview.and_then(|(a, _)| self.glyph_world(a)) {
-            self.view.ensure_visible(r, SCROLL_OFF * self.view.zoom);
+        if let Some((a, _)) = self.preview {
+            self.scroll_to(a);
         }
     }
 
