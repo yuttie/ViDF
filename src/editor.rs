@@ -1200,7 +1200,9 @@ mod tests {
     #[test]
     fn help_lists_real_commands() {
         let mut e = editor();
-        let commands = crate::help::SECTIONS.iter().flat_map(|s| s.keys).flat_map(|k| k.0.split(' '));
+        // Also those named in the descriptions, such as :q! and :x.
+        let words = crate::help::SECTIONS.iter().flat_map(|s| s.keys).flat_map(|k| [k.0, k.1]);
+        let commands = words.flat_map(|w| w.split(' '));
         for cmd in commands.filter(|c| c.starts_with(':')) {
             let cmd = cmd.replace('N', "2");
             keys(&mut e, &format!("{cmd}\n"));
