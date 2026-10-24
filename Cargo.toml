@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-eframe = { version = "0.37", default-features = false, features = ["wgpu", "wayland", "default_fonts"] }
+eframe = { version = "0.37", default-features = false, features = ["wgpu", "wayland", "default_fonts", "clipboard"] }
 glam = "0.33"
 mupdf = { version = "0.8", default-features = false, features = ["base14-fonts"] }
 

@@ -4,7 +4,6 @@
 //! sleeps while nothing happens. Everything over the pages is painted
 //! immediately each frame straight from the editor state.
 
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -157,15 +156,6 @@ fn wgpu_options(gpu: Gpu) -> eframe::WgpuConfiguration {
         setup.instance_descriptor.backends = eframe::wgpu::Backends::VULKAN;
     }
     options
-}
-
-fn yank(text: String) -> Result<(), String> {
-    let mut child = std::process::Command::new("wl-copy")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("wl-copy: {e}"))?;
-    child.stdin.take().unwrap().write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-    Ok(())
 }
 
 /// Keys that egui reports as key presses; printable characters come as text.
@@ -323,11 +313,7 @@ impl Viewer {
                     let _ = self.worker.tx.send(Request::Save { annots });
                 }
                 Effect::Quit => self.quit(ctx),
-                Effect::Yank(text) => {
-                    if let Err(e) = yank(text) {
-                        self.ed.message = e;
-                    }
-                }
+                Effect::Yank(text) => ctx.copy_text(text),
             }
         }
     }
