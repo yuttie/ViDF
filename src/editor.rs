@@ -836,6 +836,10 @@ impl Editor {
             Key::Backspace if self.line.is_empty() => self.leave_line(),
             Key::Backspace => {
                 self.line.pop();
+                // As in Vim, a search erased starts again from the cursor.
+                if self.line.is_empty() {
+                    self.line_from = self.cursor;
+                }
                 self.preview_search();
             }
             Key::Enter => {
@@ -1376,6 +1380,20 @@ mod tests {
         e.key(Key::Ctrl('g'));
         keys(&mut e, " ");
         assert_eq!(shown(&e), Some((0, 0)));
+    }
+
+    #[test]
+    fn a_search_erased_starts_again_from_the_cursor() {
+        let mut e = editor();
+        keys(&mut e, "/a");
+        e.key(Key::Ctrl('g'));
+        e.key(Key::Ctrl('g'));
+        assert_eq!(e.preview.map(|(a, _)| a), Some(Pos { page: 0, idx: 12 }));
+        // As in Vim, the next one typed searches from the cursor, not from
+        // the match ^G moved to.
+        e.key(Key::Backspace);
+        keys(&mut e, "a\n");
+        assert_eq!(e.cursor, Pos { page: 0, idx: 4 });
     }
 
     #[test]
