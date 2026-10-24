@@ -1022,19 +1022,14 @@ impl Editor {
             let at_cursor = |&(a, b): &(Pos, Pos)| a <= self.cursor && self.cursor <= b;
             let current = self.preview.or_else(|| self.text.matches(self.cursor.page, needle).into_iter().find(at_cursor));
             // Over highlights, under notes, which hide the text below them.
-            let mut outline = |(a, b), fill| {
-                for (page, quad) in self.text.line_quads(a, b) {
-                    out.push(Shape::Quad { page, quad, color: fill, z: 1.5 });
-                    out.push(Shape::Outline { page, quad, color: MATCH, z: 1.5 });
-                }
-            };
             for page in (0..self.view.pages.len()).filter(|&p| self.view.shows(p)) {
-                for m in self.text.matches(page, needle).into_iter().filter(|&m| Some(m) != current) {
-                    outline(m, MATCH_FILL);
+                for m @ (a, b) in self.text.matches(page, needle) {
+                    let fill = if Some(m) == current { CURRENT_MATCH_FILL } else { MATCH_FILL };
+                    for (page, quad) in self.text.line_quads(a, b) {
+                        out.push(Shape::Quad { page, quad, color: fill, z: 1.5 });
+                        out.push(Shape::Outline { page, quad, color: MATCH, z: 1.5 });
+                    }
                 }
-            }
-            if let Some(m) = current {
-                outline(m, CURRENT_MATCH_FILL);
             }
         }
         if let Some((page, at)) = self.insert {
