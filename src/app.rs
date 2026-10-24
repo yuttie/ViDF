@@ -85,6 +85,10 @@ fn open(
         "ViDF",
         options,
         Box::new(move |cc| {
+            let adapter = cc.wgpu_render_state.as_ref().map(|r| r.adapter.get_info().device_type);
+            if gpu == Gpu::Vulkan && adapter == Some(eframe::wgpu::DeviceType::Cpu) {
+                return Err(Box::new(OnCpu));
+            }
             started.set(true);
             // Keys belong to the editor: egui would quit on Ctrl+Q and
             // scale its whole UI on Ctrl+=, Ctrl+- and Ctrl+0.
@@ -120,13 +124,31 @@ enum Gpu {
     Default,
 }
 
-/// Whether to open the window again with [`Gpu::Default`] after `e`, as
-/// when Vulkan alone cannot start without a Vulkan driver. Only for wgpu
-/// errors, as eframe reuses its event loop for the second window but
-/// failing to make one would just fail again, and only before the viewer
-/// started, not to open the document twice.
+/// Refuses Vulkan on the CPU, as lavapipe without a Vulkan driver for the
+/// GPU, where egui would prefer OpenGL on the GPU.
+#[derive(Debug)]
+struct OnCpu;
+
+impl std::fmt::Display for OnCpu {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("Vulkan runs only on the CPU")
+    }
+}
+
+impl std::error::Error for OnCpu {}
+
+/// Whether to open the window again with [`Gpu::Default`] after `e`: when
+/// Vulkan alone cannot start, as without a Vulkan driver, or runs only on
+/// the CPU. Not for other errors, as eframe reuses its event loop for the
+/// second window but failing to make one would just fail again, nor once
+/// the viewer has started, not to open the document twice.
 fn fall_back(gpu: Gpu, started: bool, e: &eframe::Error) -> bool {
-    gpu == Gpu::Vulkan && !started && matches!(e, eframe::Error::Wgpu(_))
+    let failed = match e {
+        eframe::Error::Wgpu(_) => true,
+        eframe::Error::AppCreation(e) => e.is::<OnCpu>(),
+        _ => false,
+    };
+    gpu == Gpu::Vulkan && !started && failed
 }
 
 fn wgpu_options(gpu: Gpu) -> eframe::WgpuConfiguration {
@@ -561,6 +583,8 @@ mod tests {
         // Opening the window again would open the document again.
         assert!(!fall_back(Gpu::Vulkan, true, &wgpu()));
         assert!(!fall_back(Gpu::Vulkan, false, &eframe::Error::AppCreation("no".into())));
+        assert!(fall_back(Gpu::Vulkan, false, &eframe::Error::AppCreation(Box::new(OnCpu))));
+        assert!(!fall_back(Gpu::Default, false, &eframe::Error::AppCreation(Box::new(OnCpu))));
     }
 
     #[test]
