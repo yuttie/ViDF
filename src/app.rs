@@ -151,7 +151,8 @@ fn draw_help(ed: &mut Editor, painter: &egui::Painter, area: egui::Rect) {
     // The title, the note and a blank line stay put; the columns scroll.
     let visible = ((inner.height() / row_h) as usize).saturating_sub(3).max(1);
     let rows = cols.iter().map(Vec::len).max().unwrap_or(0);
-    ed.help_scroll = ed.help_scroll.min(rows.saturating_sub(visible));
+    let end = rows.saturating_sub(visible);
+    ed.help_scroll = ed.help_scroll.min(end);
 
     painter.rect_filled(area, 0.0, HELP_BACKGROUND);
     let n = cols.len();
@@ -161,11 +162,17 @@ fn draw_help(ed: &mut Editor, painter: &egui::Painter, area: egui::Rect) {
         painter.text(Pos2::new(x, inner.top() + row as f32 * row_h), Align2::LEFT_TOP, s, font.clone(), color);
     };
     text(left, 0, help::TITLE, HELP_HEADING);
-    let hint = if rows > visible { help::HINT_SCROLL } else { help::HINT };
+    // Where the columns are scrolled to, put as Vim's ruler puts it.
+    let hint = match ed.help_scroll {
+        _ if end == 0 => help::HINT.to_owned(),
+        0 => format!("{}   Top", help::HINT_SCROLL),
+        s if s == end => format!("{}   Bot", help::HINT_SCROLL),
+        s => format!("{}   {}%", help::HINT_SCROLL, s * 100 / end),
+    };
     // Flush with the columns, or with the margin when they are cut off.
     let right = (left + width).min(inner.right());
     let hint_x = (right - hint.len() as f32 * char_w).max(left + (help::TITLE.len() + 4) as f32 * char_w);
-    text(hint_x, 0, hint, STATUS_TEXT);
+    text(hint_x, 0, &hint, STATUS_TEXT);
     text(left, 1, help::NOTE, STATUS_TEXT);
     let key_w = help::key_width() as f32 * char_w;
     for (c, col) in cols.iter().enumerate() {
@@ -471,13 +478,31 @@ mod tests {
         for w in [400.0, 300.0] {
             let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(w, 500.0));
             let texts = help_texts(&ctx, area, 1.0, &mut 0);
-            let at = |s: &str| texts.iter().find(|t| t.1 == s).unwrap().0;
+            let at = |s: &str| texts.iter().find(|t| t.1.starts_with(s)).unwrap().0;
             let (title, hint) = (at(help::TITLE), at(help::HINT_SCROLL));
             assert!(!title.intersects(hint), "{w}: {title:?} {hint:?}");
             if w == 400.0 {
                 assert!(area.shrink(HELP_MARGIN - 0.5).contains_rect(hint), "{w}: {hint:?}");
             }
         }
+    }
+
+    #[test]
+    fn help_says_where_it_is_scrolled_to() {
+        let ctx = egui::Context::default();
+        let hint = |w, h, mut scroll| {
+            let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h));
+            let texts = help_texts(&ctx, area, 1.0, &mut scroll);
+            let beside_title = texts.iter().find(|t| t.0.top() == texts[0].0.top() && t.1 != help::TITLE);
+            (beside_title.unwrap().1.clone(), scroll)
+        };
+        assert_eq!(hint(1600.0, 1000.0, usize::MAX).0, help::HINT);
+        let (bottom, end) = hint(700.0, 500.0, usize::MAX);
+        assert_eq!(bottom, format!("{}   Bot", help::HINT_SCROLL));
+        assert_eq!(hint(700.0, 500.0, 0).0, format!("{}   Top", help::HINT_SCROLL));
+        let half = hint(700.0, 500.0, end / 2).0;
+        let percent = half.strip_prefix(help::HINT_SCROLL).and_then(|p| p.trim().strip_suffix('%'));
+        assert!(percent.and_then(|p| p.parse().ok()).is_some_and(|p: usize| (40..=60).contains(&p)), "{half:?}");
     }
 
     #[test]
