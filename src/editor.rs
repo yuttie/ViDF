@@ -1137,7 +1137,7 @@ mod tests {
         assert_eq!(fx, vec![Effect::Yank("alpha beta gamma d".into())]);
     }
 
-    /// Pages of the matches outlined.
+    /// The page of each outline drawn.
     fn outlined(e: &Editor) -> Vec<usize> {
         e.shapes().iter().filter_map(|s| if let Shape::Outline { page, .. } = s { Some(*page) } else { None }).collect()
     }
@@ -1164,6 +1164,9 @@ mod tests {
         // n wraps around to the match on page 0.
         keys(&mut e, "n");
         assert_eq!(outlined(&e), [0; 2]);
+        // Every page on screen, not only the cursor's.
+        keys(&mut e, ":zoom 25\n");
+        assert_eq!(outlined(&e), [0, 0, 1, 1]);
     }
 
     #[test]
