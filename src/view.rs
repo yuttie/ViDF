@@ -11,6 +11,10 @@ use crate::pdf::PageInfo;
 const PAGE_GAP: f32 = 12.0;
 pub const MIN_ZOOM: f32 = 0.1;
 pub const MAX_ZOOM: f32 = 8.0;
+/// Seconds for a glide to close all but 1/e of the way to the view.
+const GLIDE_TIME: f32 = 0.04;
+/// How near a glide gets to the view before it lands, in logical pixels.
+const GLIDE_LANDS: f32 = 0.25;
 
 #[derive(Default)]
 pub struct View {
@@ -89,7 +93,13 @@ impl View {
     /// Whether some of `page` is between the top and bottom of the
     /// viewport.
     pub fn shows(&self, page: usize) -> bool {
-        let (r, v) = (self.page_rect(page), self.viewport());
+        self.shows_from(page, self.center)
+    }
+
+    /// Whether some of `page` is between the top and bottom of the
+    /// viewport when centred on world position `center`.
+    pub fn shows_from(&self, page: usize, center: Vec2) -> bool {
+        let (r, v) = (self.page_rect(page), Rect::from_center_size(center, self.size));
         r.max.y >= v.min.y && r.min.y <= v.max.y
     }
 
@@ -166,6 +176,41 @@ impl View {
     }
 }
 
+/// Where the viewport is drawn: it glides to where the view is rather
+/// than jumping there, so that scrolling is smooth.
+#[derive(Default)]
+pub struct Glide {
+    /// How far the centre drawn is from the view's, and the centre, zoom
+    /// and size of the view it was drawn for; none before the first frame.
+    /// The offset is kept apart from the centre, which far down a long
+    /// document is too coarse to hold it to a quarter of a pixel.
+    shown: Option<(Vec2, Vec2, f32, Vec2)>,
+}
+
+impl Glide {
+    /// Moves the centre drawn `dt` seconds on towards `view`'s and returns
+    /// it. A change of zoom or size lands at once, as the centre drawn
+    /// would mean another place, and a glide starts at most a screen away,
+    /// as far as pages are rendered ahead of the view, so that every page
+    /// it passes is rendered or being rendered.
+    pub fn step(&mut self, view: &View, dt: f32) -> Vec2 {
+        let off = match self.shown {
+            Some((off, center, zoom, size)) if zoom == view.zoom && size == view.size => {
+                let off = (off + (center - view.center)).clamp(-view.size, view.size) * (-dt / GLIDE_TIME).exp();
+                if off.abs().max_element() < GLIDE_LANDS { Vec2::ZERO } else { off }
+            }
+            _ => Vec2::ZERO,
+        };
+        self.shown = Some((off, view.center, view.zoom, view.size));
+        view.center + off
+    }
+
+    /// Whether the centre drawn is not yet the view's.
+    pub fn moving(&self, view: &View) -> bool {
+        self.shown.is_some_and(|(off, center, ..)| off != Vec2::ZERO || center != view.center)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,5 +260,59 @@ mod tests {
         v.ensure_visible(r, 20.0);
         let view = v.viewport();
         assert!((view.min.y - (r.min.y - 20.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn glide_lands_on_the_view() {
+        let mut v = view();
+        let mut g = Glide::default();
+        assert_eq!(g.step(&v, 0.0), v.center);
+        let from = v.center;
+        v.scroll(Vec2::new(0.0, -100.0));
+        let c = g.step(&v, 0.016);
+        assert!(c.y < from.y && c.y > v.center.y);
+        assert!(g.moving(&v));
+        for _ in 0..60 {
+            g.step(&v, 0.016);
+        }
+        assert!(!g.moving(&v));
+    }
+
+    #[test]
+    fn glide_starts_a_screen_away() {
+        let mut v = view();
+        let mut g = Glide::default();
+        g.step(&v, 0.0);
+        v.scroll(Vec2::new(0.0, -1e6));
+        let c = g.step(&v, 0.0);
+        assert!((c.y - (v.center.y + v.size.y)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn glide_lands_far_down_a_long_document() {
+        // Past 2^22 logical pixels down, world positions are half a pixel
+        // apart, too coarse to come within a quarter of one.
+        let page = PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+        let mut v = View::new(vec![page; 1000], Vec2::new(624.0, 400.0));
+        v.set_zoom(8.0);
+        v.scroll(Vec2::new(0.0, -1e9));
+        assert!(v.center.y < -4194304.0);
+        let mut g = Glide::default();
+        g.step(&v, 0.0);
+        v.scroll(Vec2::new(0.0, 100.0));
+        for _ in 0..60 {
+            g.step(&v, 0.016);
+        }
+        assert!(!g.moving(&v));
+    }
+
+    #[test]
+    fn glide_lands_at_once_on_zoom() {
+        let mut v = view();
+        let mut g = Glide::default();
+        g.step(&v, 0.0);
+        v.scroll(Vec2::new(0.0, -100.0));
+        v.set_zoom(2.0);
+        assert_eq!(g.step(&v, 0.0), v.center);
     }
 }

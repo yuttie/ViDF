@@ -1004,8 +1004,9 @@ impl Editor {
         }
     }
 
-    /// Everything to draw over the pages.
-    pub fn shapes(&self) -> Vec<Shape> {
+    /// Everything to draw over the pages, seen from world position
+    /// `center`, where the view is drawn as it glides to its own.
+    pub fn shapes(&self, center: Vec2) -> Vec<Shape> {
         let mut out = Vec::new();
         for (i, a) in self.annots.iter().enumerate() {
             if self.editing == Some(i) {
@@ -1031,7 +1032,7 @@ impl Editor {
             let at_cursor = |&(a, b): &(Pos, Pos)| a <= self.cursor && self.cursor <= b;
             let current = self.preview.or_else(|| self.text.matches(self.cursor.page, needle).into_iter().find(at_cursor));
             // Over highlights, under notes, which hide the text below them.
-            for page in (0..self.view.pages.len()).filter(|&p| self.view.shows(p)) {
+            for page in (0..self.view.pages.len()).filter(|&p| self.view.shows_from(p, center)) {
                 for m @ (a, b) in self.text.matches(page, needle) {
                     let fill = if Some(m) == current { CURRENT_MATCH_FILL } else { MATCH_FILL };
                     for (page, quad) in self.text.line_quads(a, b) {
@@ -1240,8 +1241,17 @@ mod tests {
 
     /// The page of each outline drawn, in page order.
     fn outlined(e: &Editor) -> Vec<usize> {
-        let mut pages: Vec<usize> =
-            e.shapes().iter().filter_map(|s| if let Shape::Outline { page, .. } = s { Some(*page) } else { None }).collect();
+        outlined_from(e, e.view.center)
+    }
+
+    /// The page of each outline drawn from world position `center`, in
+    /// page order.
+    fn outlined_from(e: &Editor, center: Vec2) -> Vec<usize> {
+        let mut pages: Vec<usize> = e
+            .shapes(center)
+            .iter()
+            .filter_map(|s| if let Shape::Outline { page, .. } = s { Some(*page) } else { None })
+            .collect();
         pages.sort_unstable();
         pages
     }
@@ -1252,7 +1262,7 @@ mod tests {
             Shape::Quad { page, color, .. } if *color == CURRENT_MATCH_FILL => Some(*page),
             _ => None,
         };
-        e.shapes().iter().filter_map(filled).collect()
+        e.shapes(e.view.center).iter().filter_map(filled).collect()
     }
 
     #[test]
@@ -1286,6 +1296,17 @@ mod tests {
     }
 
     #[test]
+    fn matches_are_outlined_on_the_pages_drawn() {
+        let mut e = editor();
+        keys(&mut e, "/a\n");
+        let top = e.view.center;
+        keys(&mut e, "J");
+        assert_eq!(outlined(&e), [1; 6]);
+        // Page 0 is still drawn while the view glides down to page 1.
+        assert_eq!(outlined_from(&e, top), [0; 6]);
+    }
+
+    #[test]
     fn the_match_at_the_cursor_stands_out() {
         let mut e = editor();
         keys(&mut e, "/gamma delta\n");
@@ -1309,7 +1330,7 @@ mod tests {
         let mut e = editor_with(&[("a ... aaaa", 50.0, 100.0)]);
         // The cursor and whether the current match is filled from it.
         let current = |e: &Editor| {
-            let filled = e.shapes().iter().find_map(|s| match s {
+            let filled = e.shapes(e.view.center).iter().find_map(|s| match s {
                 Shape::Quad { quad, color, .. } if *color == CURRENT_MATCH_FILL => Some(quad.ul),
                 _ => None,
             });
