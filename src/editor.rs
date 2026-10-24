@@ -174,7 +174,10 @@ impl Editor {
             Mode::Visual { .. } => self.visual(k, &mut fx),
             Mode::Insert => self.insert_key(k),
             Mode::Command | Mode::Search { .. } => self.line_key(k, &mut fx),
-            Mode::Help => self.help_key(k),
+            Mode::Help => {
+                self.message.clear();
+                self.help_key(k);
+            }
         }
         if (self.cursor, self.mode, self.view.zoom) != before {
             self.changed();
@@ -875,8 +878,8 @@ impl Editor {
         let left = match self.mode {
             Mode::Command => format!(":{}", self.line),
             Mode::Search { forward } => format!("{}{}", if forward { '/' } else { '?' }, self.line),
-            Mode::Help => "-- HELP --".into(),
             _ if !self.message.is_empty() => self.message.clone(),
+            Mode::Help => "-- HELP --".into(),
             Mode::Visual { line: false } => "-- VISUAL --".into(),
             Mode::Visual { line: true } => "-- VISUAL LINE --".into(),
             Mode::Insert => "-- INSERT -- (Esc to finish)".into(),
@@ -1209,6 +1212,18 @@ mod tests {
             assert!(!e.message.starts_with("not a command"), "{cmd}");
             e.mode = Mode::Normal;
         }
+    }
+
+    #[test]
+    fn help_shows_messages() {
+        let mut e = editor();
+        keys(&mut e, "vea:help\n");
+        // Closing the window is refused while the overview is open, and says why.
+        assert!(!e.may_close());
+        assert!(e.status().0.starts_with("unsaved annotations"), "{:?}", e.status());
+        // Like in normal mode, the next key clears it.
+        keys(&mut e, "j");
+        assert_eq!(e.status().0, "-- HELP --");
     }
 
     #[test]
