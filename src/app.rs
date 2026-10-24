@@ -626,6 +626,59 @@ mod tests {
     }
 
     #[test]
+    fn highlights_are_drawn_at_once_between_the_page_and_notes() {
+        use crate::annot::{Annot, AnnotKind, NOTE_SIZE};
+        let (tx, _) = std::sync::mpsc::channel();
+        let (_, rx) = std::sync::mpsc::channel();
+        let mut v = Viewer {
+            ed: Editor::default(),
+            worker: Worker { tx, rx: Mutex::new(rx) },
+            opened: true,
+            quitting: false,
+            pages: vec![PageTexture::default()],
+            glide: Glide::default(),
+            failure: Arc::default(),
+            #[cfg(feature = "e2e")]
+            script: None,
+        };
+        let quad = |y| {
+            let p = |x, y| Vec2::new(x, y);
+            crate::text::Quad { ul: p(50.0, y), ur: p(90.0, y), ll: p(50.0, y + 10.0), lr: p(90.0, y + 10.0) }
+        };
+        let highlight = |y| Annot { page: 0, color: [1.0, 0.9, 0.2], kind: AnnotKind::Highlight { quads: vec![quad(y)] } };
+        let note = AnnotKind::Note { at: Vec2::new(60.0, 105.0), text: "hi".into(), size: NOTE_SIZE };
+        // A note listed between highlights still goes over both.
+        let annots = vec![highlight(100.0), Annot { page: 0, color: [0.0; 3], kind: note }, highlight(110.0)];
+        let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+        v.ed.open(vec![page], annots, Vec2::new(800.0, 600.0));
+        let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let ctx = egui::Context::default();
+        // What is drawn, in order: h for a set of highlights, r for a rect
+        // and t for text.
+        let drawn = |v: &Viewer| -> String {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                v.draw_pages(&ui.painter_at(area), area, 1.0, v.ed.view.center);
+            });
+            out.textures_delta.clear();
+            let kind = |s: &EShape| match s {
+                EShape::Callback(c) => {
+                    assert_eq!(c.rect, area);
+                    'h'
+                }
+                EShape::Rect(_) => 'r',
+                EShape::Text(_) => 't',
+                _ => '?',
+            };
+            out.shapes.iter().map(|s| kind(&s.shape)).collect()
+        };
+        // The page, both highlights in one callback, then the note.
+        assert_eq!(drawn(&v), "rhrrt");
+        // Highlights drawn last are drawn too.
+        v.ed.annots.remove(1);
+        assert_eq!(drawn(&v), "rh");
+    }
+
+    #[test]
     fn page_images_snap_to_pixels() {
         let rect = egui::Rect::from_min_size(Pos2::new(25.32, 10.7), egui::vec2(100.4, 200.3));
         let at = page_image_rect(rect, [201, 401], 2.0, 2.0, 2.0);
