@@ -77,8 +77,11 @@ pub struct Editor {
     pub message: String,
     last_search: Option<(String, bool)>,
     quit_after_save: bool,
-    /// First row of the overview of keys on screen; the app keeps it in range.
+    /// First row of the overview of keys on screen.
     pub help_scroll: usize,
+    /// The last first row, as the app last drew the overview; unknown
+    /// until it is drawn.
+    pub help_end: Option<usize>,
     /// Whether the command line was opened over the overview of keys.
     over_help: bool,
     /// Bumped whenever what is drawn over the pages changes.
@@ -780,7 +783,7 @@ impl Editor {
 
     fn help_key(&mut self, k: Key) {
         let s = self.help_scroll;
-        self.help_scroll = match k {
+        let scroll = match k {
             Key::Char('j') | Key::Down | Key::Enter | Key::Ctrl('e') => s.saturating_add(1),
             Key::Char('k') | Key::Up | Key::Ctrl('y') => s.saturating_sub(1),
             Key::Ctrl('d' | 'f') | Key::PageDown | Key::Char(' ') => s.saturating_add(10),
@@ -798,6 +801,8 @@ impl Editor {
             }
             _ => s,
         };
+        // Clamp here too, as several keys may come before the next frame.
+        self.help_scroll = scroll.min(self.help_end.unwrap_or(usize::MAX));
     }
 
     /// Runs a command typed over the overview of keys. As in Vim's help
@@ -1249,6 +1254,20 @@ mod tests {
             assert!(!e.message.starts_with("not a command"), "{cmd}");
             e.mode = Mode::Normal;
         }
+    }
+
+    #[test]
+    fn help_scrolls_within_the_end_drawn() {
+        let mut e = editor();
+        keys(&mut e, ":help\n");
+        e.help_end = Some(5);
+        // Several keys in one frame, before the app clamps again.
+        keys(&mut e, "Gk");
+        assert_eq!(e.help_scroll, 4);
+        keys(&mut e, "jjjjjjk");
+        assert_eq!(e.help_scroll, 4);
+        e.key(Key::Ctrl('d'));
+        assert_eq!(e.help_scroll, 5);
     }
 
     #[test]

@@ -152,6 +152,7 @@ fn draw_help(ed: &mut Editor, painter: &egui::Painter, area: egui::Rect) {
     let visible = ((inner.height() / row_h) as usize).saturating_sub(3).max(1);
     let rows = cols.iter().map(Vec::len).max().unwrap_or(0);
     let end = rows.saturating_sub(visible);
+    ed.help_end = Some(end);
     ed.help_scroll = ed.help_scroll.min(end);
 
     painter.rect_filled(area, 0.0, HELP_BACKGROUND);
