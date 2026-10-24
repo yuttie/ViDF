@@ -84,7 +84,7 @@ pub struct Editor {
     last_search: Option<(String, bool)>,
     /// Whether the matches of the last search are shown; `:noh` and ^L
     /// hide them until the next search.
-    hlsearch: bool,
+    matches_shown: bool,
     quit_after_save: bool,
     /// First row of the overview of keys on screen.
     pub help_scroll: usize,
@@ -335,7 +335,7 @@ impl Editor {
     }
 
     fn search(&mut self, needle: &str, forward: bool) {
-        self.hlsearch = true;
+        self.matches_shown = true;
         self.changed();
         match self.text.search(self.cursor, needle, forward) {
             Some((a, _)) => {
@@ -348,7 +348,7 @@ impl Editor {
 
     /// Hides the matches of the search until the next one.
     fn hide_matches(&mut self) {
-        self.hlsearch = false;
+        self.matches_shown = false;
         self.changed();
     }
 
@@ -929,7 +929,7 @@ impl Editor {
                 AnnotKind::Note { at, text, size } => note_shapes(&mut out, a.page, *at, text, *size, a.color),
             }
         }
-        if let Some((needle, _)) = self.last_search.as_ref().filter(|_| self.hlsearch) {
+        if let Some((needle, _)) = self.last_search.as_ref().filter(|_| self.matches_shown) {
             // Over highlights, under notes, which hide the text below them.
             for page in (0..self.view.pages.len()).filter(|&p| self.view.shows(p)) {
                 for (a, b) in self.text.matches(page, needle) {
