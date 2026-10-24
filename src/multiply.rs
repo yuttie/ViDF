@@ -124,6 +124,10 @@ impl CallbackTrait for Highlights {
         _encoder: &mut wgpu::CommandEncoder,
         resources: &mut CallbackResources,
     ) -> Vec<wgpu::CommandBuffer> {
+        // Left without vertices, as wgpu panics on an empty vertex buffer.
+        if self.quads.is_empty() {
+            return Vec::new();
+        }
         let Some(p) = resources.get::<Pipeline>() else { return Vec::new() };
         let [w, h] = screen.size_in_pixels.map(|v| v as f32 / screen.pixels_per_point);
         let clip = |q: Pos2| [q.x / w * 2.0 - 1.0, 1.0 - q.y / h * 2.0];
