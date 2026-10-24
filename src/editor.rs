@@ -42,6 +42,8 @@ pub enum Effect {
 
 pub enum Shape {
     Quad { page: usize, quad: Quad, color: [f32; 4], z: f32 },
+    /// The edges of a quad, drawn the same width at any zoom.
+    Outline { page: usize, quad: Quad, color: [f32; 4], z: f32 },
     Rect { page: usize, rect: Rect, color: [f32; 4], z: f32 },
     Text { page: usize, at: Vec2, text: String, size: f32, color: [f32; 3], z: f32 },
 }
@@ -49,6 +51,13 @@ pub enum Shape {
 const HIGHLIGHT_ALPHA: f32 = 0.4;
 const SELECTION: [f32; 4] = [0.25, 0.45, 1.0, 0.3];
 const CURSOR: [f32; 4] = [0.95, 0.25, 0.1, 0.45];
+/// Matches of the search are outlined, so that they do not pass for
+/// highlights.
+const MATCH: [f32; 4] = [0.9, 0.45, 0.0, 1.0];
+const MATCH_FILL: [f32; 4] = [1.0, 0.6, 0.0, 0.15];
+/// The match at the cursor, or the one found as a search is typed,
+/// stands out, as with Neovim's CurSearch.
+const CURRENT_MATCH_FILL: [f32; 4] = [1.0, 0.6, 0.0, 0.45];
 const NOTE_BACKGROUND: [f32; 4] = [1.0, 1.0, 0.97, 1.0];
 /// Lines kept between the cursor and the edge of the viewport, in points.
 const SCROLL_OFF: f32 = 36.0;
@@ -76,6 +85,18 @@ pub struct Editor {
     pub color: usize,
     pub message: String,
     last_search: Option<(String, bool)>,
+    /// Whether the matches of the last search are shown; `:noh` and ^L
+    /// hide them until the next search.
+    matches_shown: bool,
+    /// Where the view was when the command line opened, to go back to
+    /// when a search typed there is not taken.
+    line_view: Vec2,
+    /// Where the search being typed is searched from: the cursor, until
+    /// ^G or ^T move on.
+    line_from: Pos,
+    /// The match of the search being typed, shown before it runs; none
+    /// once the command line is left, as it is drawn in any mode.
+    preview: Option<(Pos, Pos)>,
     quit_after_save: bool,
     /// First row of the overview of keys on screen.
     pub help_scroll: usize,
@@ -115,6 +136,13 @@ impl Editor {
                 self.anchor = p;
                 self.changed();
             }
+        }
+        // A search being typed may find a nearer match in the text read since.
+        if let Mode::Search { forward } = self.mode
+            && self.text.search(self.line_from, &self.line, forward) != self.preview
+        {
+            self.preview_search();
+            self.changed();
         }
     }
 
@@ -203,11 +231,17 @@ impl Editor {
         self.glyph_world(self.cursor)
     }
 
-    fn follow_cursor(&mut self) {
-        if let Some(r) = self.cursor_world() {
+    /// Scrolls as little as needed to show the glyph at `p`, with
+    /// `SCROLL_OFF` around it.
+    fn scroll_to(&mut self, p: Pos) {
+        if let Some(r) = self.glyph_world(p) {
             let margin = SCROLL_OFF * self.view.zoom;
             self.view.ensure_visible(r, margin);
         }
+    }
+
+    fn follow_cursor(&mut self) {
+        self.scroll_to(self.cursor);
     }
 
     /// Moves the cursor to the text on screen nearest to the given fraction
@@ -217,11 +251,7 @@ impl Editor {
         let v = self.view.viewport();
         let x = self.cursor_world().map_or(v.center().x, |r| r.center().x);
         let w = Vec2::new(x, v.max.y - v.height() * fy);
-        let candidates = (0..self.view.pages.len()).filter_map(|page| {
-            let r = self.view.page_rect(page);
-            if r.max.y < v.min.y || r.min.y > v.max.y {
-                return None;
-            }
+        let candidates = (0..self.view.pages.len()).filter(|&page| self.view.shows(page)).filter_map(|page| {
             // Page y grows downwards, world y upwards.
             let (top, bottom) = (self.view.to_page(page, v.max).y, self.view.to_page(page, v.min).y);
             let p = self.text.nearest_in(page, self.view.to_page(page, w), top, bottom)?;
@@ -330,13 +360,67 @@ impl Editor {
     }
 
     fn search(&mut self, needle: &str, forward: bool) {
-        match self.text.search(self.cursor, needle, forward) {
+        let found = self.text.search(self.cursor, needle, forward);
+        self.go_to_match(needle, found);
+    }
+
+    /// Ends a search at the match found.
+    fn go_to_match(&mut self, needle: &str, found: Option<(Pos, Pos)>) {
+        self.matches_shown = true;
+        self.changed();
+        match found {
             Some((a, _)) => {
                 self.cursor = a;
                 self.message = format!("/{needle}");
             }
             None => self.message = format!("pattern not found: {needle}"),
         }
+    }
+
+    /// Shows the first match of the search being typed, as Vim's
+    /// 'incsearch' does, scrolling to it from where the view was.
+    fn preview_search(&mut self) {
+        let Mode::Search { forward } = self.mode else { return };
+        self.restore_view();
+        self.preview = self.text.search(self.line_from, &self.line, forward);
+        self.show_preview();
+    }
+
+    /// Moves the match shown to the next or previous one, as ^G and ^T do
+    /// in Vim; typing on searches from there.
+    fn step_preview(&mut self, next: bool) {
+        let (Mode::Search { forward }, Some((a, _))) = (self.mode, self.preview) else { return };
+        let Some(m) = self.text.search(a, &self.line, next) else { return };
+        // From the glyph before it as the search goes, around the ends,
+        // so that typing on finds it again while it still matches.
+        let t = &self.text;
+        let before = if forward {
+            t.prev(m.0).map(|(p, _)| p).or_else(|| t.last_until(usize::MAX))
+        } else {
+            t.next(m.0).map(|(p, _)| p).or_else(|| t.first_from(0))
+        };
+        self.line_from = before.unwrap_or(m.0);
+        self.preview = Some(m);
+        self.show_preview();
+    }
+
+    /// Puts the view back where it was when the command line opened,
+    /// kept on the document should the window have changed size since.
+    fn restore_view(&mut self) {
+        self.view.center = self.line_view;
+        self.view.scroll(Vec2::ZERO);
+    }
+
+    fn show_preview(&mut self) {
+        if let Some((a, _)) = self.preview {
+            self.scroll_to(a);
+        }
+    }
+
+    /// Hides the matches of the search until the next one.
+    fn hide_matches(&mut self) {
+        self.matches_shown = false;
+        self.changed();
     }
 
     /// Adds a typed digit to the count; `0` alone is a motion.
@@ -385,6 +469,8 @@ impl Editor {
                 self.keep_cursor_on_screen();
             }
             Key::Ctrl('g') => self.message = self.info(),
+            // As Neovim maps it by default.
+            Key::Ctrl('l') => self.hide_matches(),
             Key::Esc => {}
             _ => {}
         }
@@ -717,6 +803,7 @@ impl Editor {
             Mode::Command | Mode::Search { .. } => {
                 let text = text.trim_end_matches('\n');
                 self.line.extend(text.chars().filter_map(|c| if c == '\n' { Some(' ') } else { blank(c) }));
+                self.preview_search();
             }
             Mode::Normal | Mode::Visual { .. } => {
                 // Like a key that no command takes, it ends one begun.
@@ -754,6 +841,8 @@ impl Editor {
     fn start_line(&mut self, mode: Mode) {
         self.line.clear();
         self.mode = mode;
+        self.line_view = self.view.center;
+        self.line_from = self.cursor;
     }
 
     fn line_key(&mut self, k: Key, fx: &mut Vec<Effect>) {
@@ -762,8 +851,14 @@ impl Editor {
             Key::Backspace if self.line.is_empty() => self.leave_line(),
             Key::Backspace => {
                 self.line.pop();
+                // As in Vim, a search erased starts again from the cursor.
+                if self.line.is_empty() {
+                    self.line_from = self.cursor;
+                }
+                self.preview_search();
             }
             Key::Enter => {
+                let preview = self.preview.take();
                 let line = std::mem::take(&mut self.line);
                 let over_help = std::mem::take(&mut self.over_help);
                 let mode = std::mem::replace(&mut self.mode, Mode::Normal);
@@ -780,13 +875,21 @@ impl Editor {
                             line
                         };
                         self.last_search = Some((needle.clone(), forward));
-                        self.search(&needle, forward);
+                        // To the match shown as it was typed, wherever ^G
+                        // or ^T moved it; with nothing typed, none is
+                        // shown, and the last search runs from the cursor.
+                        let found = preview.or_else(|| self.text.search(self.cursor, &needle, forward));
+                        self.go_to_match(&needle, found);
                         self.follow_cursor();
                     }
                     _ => {}
                 }
             }
-            Key::Char(c) => self.line.push(c),
+            Key::Char(c) => {
+                self.line.push(c);
+                self.preview_search();
+            }
+            Key::Ctrl(c @ ('g' | 't')) => self.step_preview(c == 'g'),
             _ => {}
         }
         self.changed();
@@ -794,6 +897,10 @@ impl Editor {
 
     /// Leaves the command line for where it was opened.
     fn leave_line(&mut self) {
+        if let Mode::Search { .. } = self.mode {
+            self.restore_view();
+            self.preview = None;
+        }
         self.mode = if std::mem::take(&mut self.over_help) { Mode::Help } else { Mode::Normal };
     }
 
@@ -879,7 +986,8 @@ impl Editor {
                 Ok(z) => self.zoom(z / 100.0 / self.view.zoom),
                 Err(_) => self.message = format!("zoom: {:.0}%", self.view.zoom * 100.0),
             },
-            "noh" | "nohlsearch" => {}
+            // Any abbreviation down to :noh, as in Vim.
+            n if n.len() >= 3 && "nohlsearch".starts_with(n) => self.hide_matches(),
             "h" | "help" => {
                 self.mode = Mode::Help;
                 self.help_scroll = 0;
@@ -911,6 +1019,26 @@ impl Editor {
                     }
                 }
                 AnnotKind::Note { at, text, size } => note_shapes(&mut out, a.page, *at, text, *size, a.color),
+            }
+        }
+        // A search being typed shows its matches instead.
+        let needle = match self.mode {
+            Mode::Search { .. } if !self.line.is_empty() => Some(&self.line),
+            _ if self.matches_shown => self.last_search.as_ref().map(|(s, _)| s),
+            _ => None,
+        };
+        if let Some(needle) = needle {
+            let at_cursor = |&(a, b): &(Pos, Pos)| a <= self.cursor && self.cursor <= b;
+            let current = self.preview.or_else(|| self.text.matches(self.cursor.page, needle).into_iter().find(at_cursor));
+            // Over highlights, under notes, which hide the text below them.
+            for page in (0..self.view.pages.len()).filter(|&p| self.view.shows(p)) {
+                for m @ (a, b) in self.text.matches(page, needle) {
+                    let fill = if Some(m) == current { CURRENT_MATCH_FILL } else { MATCH_FILL };
+                    for (page, quad) in self.text.line_quads(a, b) {
+                        out.push(Shape::Quad { page, quad, color: fill, z: 1.5 });
+                        out.push(Shape::Outline { page, quad, color: MATCH, z: 1.5 });
+                    }
+                }
             }
         }
         if let Some((page, at)) = self.insert {
@@ -1108,6 +1236,225 @@ mod tests {
         assert_eq!(e.cursor, Pos { page: 1, idx: 22 });
         let fx = keys(&mut e, "ggvjy");
         assert_eq!(fx, vec![Effect::Yank("alpha beta gamma d".into())]);
+    }
+
+    /// The page of each outline drawn, in page order.
+    fn outlined(e: &Editor) -> Vec<usize> {
+        let mut pages: Vec<usize> =
+            e.shapes().iter().filter_map(|s| if let Shape::Outline { page, .. } = s { Some(*page) } else { None }).collect();
+        pages.sort_unstable();
+        pages
+    }
+
+    /// The page of each quad filled as the current match.
+    fn current_match(e: &Editor) -> Vec<usize> {
+        let filled = |s: &Shape| match s {
+            Shape::Quad { page, color, .. } if *color == CURRENT_MATCH_FILL => Some(*page),
+            _ => None,
+        };
+        e.shapes().iter().filter_map(filled).collect()
+    }
+
+    #[test]
+    fn matches_on_screen_are_outlined() {
+        let mut e = editor();
+        assert!(outlined(&e).is_empty());
+        // Page 1 is below the screen.
+        keys(&mut e, "/a\n");
+        assert_eq!(outlined(&e), [0; 6]);
+        // Until another search is typed after / or ?.
+        keys(&mut e, "/");
+        assert_eq!(outlined(&e), [0; 6]);
+        keys(&mut e, "\x1b:noh\n");
+        assert!(outlined(&e).is_empty());
+        // Until the next search, as in Vim.
+        keys(&mut e, "N");
+        assert_eq!(outlined(&e), [0; 6]);
+        keys(&mut e, "J");
+        assert_eq!(outlined(&e), [1; 6]);
+        // One outline for each line a match is on.
+        keys(&mut e, "/gamma delta\n");
+        assert_eq!(outlined(&e), [1; 2]);
+        e.key(Key::Ctrl('l'));
+        assert!(outlined(&e).is_empty());
+        // n wraps around to the match on page 0.
+        keys(&mut e, "n");
+        assert_eq!(outlined(&e), [0; 2]);
+        // Every page on screen, not only the cursor's.
+        keys(&mut e, ":zoom 25\n");
+        assert_eq!(outlined(&e), [0, 0, 1, 1]);
+    }
+
+    #[test]
+    fn the_match_at_the_cursor_stands_out() {
+        let mut e = editor();
+        keys(&mut e, "/gamma delta\n");
+        assert_eq!(current_match(&e), [0; 2]);
+        // On any glyph of it, on either line.
+        keys(&mut e, "e");
+        assert_eq!(current_match(&e), [0; 2]);
+        keys(&mut e, "w");
+        assert_eq!(current_match(&e), [0; 2]);
+        keys(&mut e, "e");
+        assert_eq!(current_match(&e), [0; 2]);
+        // Off it, it is outlined as the others.
+        keys(&mut e, "w");
+        assert!(current_match(&e).is_empty());
+        assert_eq!(outlined(&e), [0; 2]);
+    }
+
+    #[test]
+    fn searches_go_only_to_the_matches_shown() {
+        // Not to the second ".." of "...", which is not outlined, as in Vim.
+        let mut e = editor_with(&[("a ... aaaa", 50.0, 100.0)]);
+        // The cursor and whether the current match is filled from it.
+        let current = |e: &Editor| {
+            let filled = e.shapes().iter().find_map(|s| match s {
+                Shape::Quad { quad, color, .. } if *color == CURRENT_MATCH_FILL => Some(quad.ul),
+                _ => None,
+            });
+            (e.cursor.idx, filled.is_some() && filled == e.text.glyph(e.cursor).map(|g| g.quad.ul))
+        };
+        keys(&mut e, "/..\n");
+        assert_eq!(current(&e), (2, true));
+        keys(&mut e, "n");
+        assert_eq!(current(&e), (2, true));
+        keys(&mut e, "/aa\nn");
+        assert_eq!(current(&e), (8, true));
+        // So with ^G while typing.
+        keys(&mut e, "0/aa");
+        e.key(Key::Ctrl('g'));
+        assert_eq!(e.preview.map(|(a, _)| a.idx), Some(8));
+    }
+
+    #[test]
+    fn searches_show_their_match_as_they_are_typed() {
+        let mut e = editor();
+        let (cursor, center) = (e.cursor, e.view.center);
+        // From the cursor on the first "alpha", the next is on page 1,
+        // below the screen.
+        keys(&mut e, "/alph");
+        assert_eq!((e.cursor, current_match(&e)), (cursor, vec![1]));
+        assert_ne!(e.view.center, center);
+        // The view goes back without a match, as without a search.
+        keys(&mut e, "x");
+        assert_eq!((e.view.center, outlined(&e)), (center, vec![]));
+        e.key(Key::Backspace);
+        assert_eq!(current_match(&e), [1]);
+        for _ in 0..4 {
+            e.key(Key::Backspace);
+        }
+        assert_eq!((e.mode, e.view.center), (Mode::Search { forward: true }, center));
+        // And when the search is not taken, with nothing shown as before.
+        keys(&mut e, "alph\x1b");
+        assert_eq!((e.cursor, e.view.center, outlined(&e)), (cursor, center, vec![]));
+        // Enter goes to the match shown.
+        keys(&mut e, "/alph\n");
+        assert_eq!(e.cursor, Pos { page: 1, idx: 0 });
+        // A search left fills the match at the cursor again, not the one
+        // typed.
+        keys(&mut e, "?gamma\x1b");
+        assert_eq!(current_match(&e), [1]);
+    }
+
+    #[test]
+    fn searches_typed_take_the_text_read_meanwhile() {
+        let mut e = editor_pages(&[true, false, true]);
+        keys(&mut e, "/alph");
+        assert_eq!(current_match(&e), [2]);
+        // As when the text of page 1 is read after the search is typed,
+        // soon after the document opens.
+        e.set_text(1, sample_text());
+        assert_eq!(current_match(&e), [1]);
+        keys(&mut e, "\n");
+        assert_eq!(e.cursor, Pos { page: 1, idx: 0 });
+    }
+
+    #[test]
+    fn ctrl_g_and_ctrl_t_move_the_match_shown() {
+        let mut e = editor();
+        let shown = |e: &Editor| e.preview.map(|(a, _)| (a.page, a.idx));
+        // The a's of "alpha beta gamma" after the cursor are at 4, 9, 12 and 15.
+        keys(&mut e, "/a");
+        assert_eq!(shown(&e), Some((0, 4)));
+        e.key(Key::Ctrl('g'));
+        e.key(Key::Ctrl('g'));
+        assert_eq!(shown(&e), Some((0, 12)));
+        // Typing on searches from there, not from the cursor.
+        keys(&mut e, " ");
+        assert_eq!(shown(&e), Some((0, 15)));
+        e.key(Key::Ctrl('t'));
+        assert_eq!(shown(&e), Some((0, 9)));
+        // Enter goes to the match shown.
+        keys(&mut e, "\n");
+        assert_eq!(e.cursor, Pos { page: 0, idx: 9 });
+        // So with ?, from the end of "delta".
+        keys(&mut e, "/delta\ne?a");
+        assert_eq!(shown(&e), Some((0, 15)));
+        e.key(Key::Ctrl('t'));
+        keys(&mut e, " ");
+        assert_eq!(shown(&e), Some((0, 9)));
+        // And from a match at the start of the document.
+        keys(&mut e, "\x1bgg/alpha");
+        assert_eq!(shown(&e), Some((1, 0)));
+        e.key(Key::Ctrl('g'));
+        // The view follows it, back from page 1.
+        let at = e.glyph_world(Pos { page: 0, idx: 0 }).unwrap().center();
+        assert!(e.view.viewport().contains(at));
+        keys(&mut e, " ");
+        assert_eq!(shown(&e), Some((0, 0)));
+        // So with ?, from a match at the end of the document: typing on
+        // loses it, and erasing what was typed finds it again.
+        keys(&mut e, "\x1bG?n");
+        e.key(Key::Ctrl('t'));
+        assert_eq!(shown(&e), Some((1, 28)));
+        keys(&mut e, "x");
+        e.key(Key::Backspace);
+        assert_eq!(shown(&e), Some((1, 28)));
+    }
+
+    #[test]
+    fn views_put_back_after_a_resize_stay_on_the_document() {
+        let mut e = editor();
+        keys(&mut e, "/alph");
+        // The window grows taller as the search is typed; the app keeps
+        // the view on the document by scrolling it by nothing.
+        e.view.size = Vec2::new(624.0, 800.0);
+        e.view.scroll(Vec2::ZERO);
+        // Back where it was without a match, and when the search is left,
+        // but still on the document, which scrolling by nothing keeps it on.
+        for k in [Key::Char('x'), Key::Esc] {
+            e.key(k);
+            let center = e.view.center;
+            e.view.scroll(Vec2::ZERO);
+            assert_eq!(e.view.center, center, "{k:?}");
+        }
+    }
+
+    #[test]
+    fn a_search_erased_starts_again_from_the_cursor() {
+        let mut e = editor();
+        keys(&mut e, "/a");
+        e.key(Key::Ctrl('g'));
+        e.key(Key::Ctrl('g'));
+        assert_eq!(e.preview.map(|(a, _)| a), Some(Pos { page: 0, idx: 12 }));
+        // As in Vim, the next one typed searches from the cursor, not from
+        // the match ^G moved to.
+        e.key(Key::Backspace);
+        keys(&mut e, "a\n");
+        assert_eq!(e.cursor, Pos { page: 0, idx: 4 });
+    }
+
+    #[test]
+    fn noh_takes_abbreviations() {
+        let mut e = editor();
+        for cmd in ["noh", "nohl", "nohls", "nohlsearch"] {
+            keys(&mut e, &format!("/a\n:{cmd}\n"));
+            assert!(outlined(&e).is_empty(), "{cmd}");
+        }
+        // In Vim, :no is :noremap.
+        keys(&mut e, "/a\n:no\n");
+        assert!(e.message.starts_with("not a command"), "{:?}", e.message);
     }
 
     #[test]

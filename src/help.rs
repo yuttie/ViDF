@@ -42,7 +42,12 @@ pub const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Searching",
-        keys: &[("/ ?", "search forward, backward"), ("n N", "repeat the search, the other way")],
+        keys: &[
+            ("/ ?", "search forward, backward"),
+            ("n N", "repeat the search, the other way"),
+            ("^G ^T", "next, previous match while typing"),
+            (":noh ^L", "hide the matches until the next search"),
+        ],
     },
     Section {
         title: "Annotating",
