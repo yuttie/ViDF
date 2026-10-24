@@ -158,7 +158,9 @@ fn draw_help(ed: &mut Editor, painter: &egui::Painter, area: egui::Rect) {
     };
     text(left, 0, help::TITLE, HELP_HEADING);
     let hint = if rows > visible { help::HINT_SCROLL } else { help::HINT };
-    let hint_x = (left + width - hint.len() as f32 * char_w).max(left + (help::TITLE.len() + 4) as f32 * char_w);
+    // Flush with the columns, or with the margin when they are cut off.
+    let right = (left + width).min(inner.right());
+    let hint_x = (right - hint.len() as f32 * char_w).max(left + (help::TITLE.len() + 4) as f32 * char_w);
     text(hint_x, 0, hint, STATUS_TEXT);
     text(left, 1, help::NOTE, STATUS_TEXT);
     let key_w = help::key_width() as f32 * char_w;
@@ -450,6 +452,23 @@ mod tests {
                 }
                 // A large window shows everything at once.
                 assert_eq!(end == 0, w >= 1280.0, "{at}: {end}");
+            }
+        }
+    }
+
+    #[test]
+    fn help_says_how_to_close_in_narrow_windows() {
+        // Narrower than a column, the entries are cut off, but the hint
+        // moves in to stay on screen, without running into the title.
+        let ctx = egui::Context::default();
+        for w in [400.0, 300.0] {
+            let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(w, 500.0));
+            let texts = help_texts(&ctx, area, 1.0, &mut 0);
+            let at = |s: &str| texts.iter().find(|t| t.1 == s).unwrap().0;
+            let (title, hint) = (at(help::TITLE), at(help::HINT_SCROLL));
+            assert!(!title.intersects(hint), "{w}: {title:?} {hint:?}");
+            if w == 400.0 {
+                assert!(area.shrink(HELP_MARGIN - 0.5).contains_rect(hint), "{w}: {hint:?}");
             }
         }
     }
