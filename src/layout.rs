@@ -154,26 +154,28 @@ impl Layout {
                 *w = largest.x;
             }
         }
-        let gaps = |n: usize| n.saturating_sub(1) as f32 * gap;
-        let width = widths.iter().sum::<f32>() + gaps(n);
-        let mut lefts = Vec::with_capacity(n);
-        let mut x = -width / 2.0;
-        for w in &widths {
-            lefts.push(x);
-            x += w + gap;
+        // Where columns and rows are and the size of them all come from
+        // the same sums, in f64, so that past thousands of pages the last
+        // still ends where the size does.
+        let mut middles = Vec::with_capacity(n);
+        let mut x = 0.0;
+        for &w in &widths {
+            middles.push(x + f64::from(w) / 2.0);
+            x += f64::from(w + gap);
         }
+        let width = (x - f64::from(gap)).max(0.0);
         let mut at = vec![None; sizes.len()];
         let mut y = 0.0;
         for row in &self.rows {
             for (c, cell) in row.iter().enumerate() {
                 if let Some(p) = *cell {
-                    at[p] = Some(Vec2::new(lefts[c] + widths[c] / 2.0, y));
+                    at[p] = Some(Vec2::new((middles[c] - width / 2.0) as f32, y as f32));
                 }
             }
             let height = row.iter().map(|c| size(c).y).fold(0.0, f32::max);
-            y += if row.iter().all(Option::is_none) { largest.y } else { height } + gap;
+            y += f64::from(if row.iter().all(Option::is_none) { largest.y } else { height } + gap);
         }
-        (at, Vec2::new(width, y - if self.rows.is_empty() { 0.0 } else { gap }))
+        (at, Vec2::new(width as f32, (y - f64::from(gap)).max(0.0) as f32))
     }
 }
 
@@ -195,6 +197,18 @@ mod tests {
         let (at, size) = Layout::horizontal(2).place(&sizes, 10.0);
         assert_eq!(at, vec![Some(Vec2::new(-205.0, 0.0)), Some(Vec2::new(305.0, 0.0))]);
         assert_eq!(size, Vec2::new(1010.0, 800.0));
+    }
+
+    #[test]
+    fn long_rows_end_where_their_width_does() {
+        // Summed apart in f32, the last of 10000 A4 pages ended 713 points
+        // short of the right edge.
+        let sizes = vec![Vec2::new(595.276, 841.89); 10_000];
+        let (at, size) = Layout::horizontal(sizes.len()).place(&sizes, 12.0);
+        let edge = |p: usize, side: f32| at[p].unwrap().x + side * sizes[p].x / 2.0;
+        assert!((edge(0, -1.0) + size.x / 2.0).abs() < 1.0, "{} {}", edge(0, -1.0), size.x);
+        assert!((edge(9999, 1.0) - size.x / 2.0).abs() < 1.0, "{} {}", edge(9999, 1.0), size.x);
+        assert!((1..sizes.len()).all(|p| (edge(p, -1.0) - edge(p - 1, 1.0) - 12.0).abs() < 1.0));
     }
 
     #[test]
