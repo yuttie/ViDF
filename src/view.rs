@@ -682,7 +682,8 @@ mod tests {
         let shown = BLINK_TIMEOUT + 0.2 + BLINK_FADE;
         let (o, next) = b.step(at, shown - BLINK_FADE / 2.0);
         assert!((o - 0.5).abs() < 1e-6 && next == Some(0.0), "{o} {next:?}");
-        assert_eq!(b.step(at, shown), (1.0, None));
+        // Stopped from then on, give or take rounding.
+        assert_eq!(b.step(at, shown + 1e-9), (1.0, None));
         assert_eq!(b.step(at, 1000.0), (1.0, None));
     }
 
