@@ -461,9 +461,10 @@ impl Viewer {
         }
         let vp = view.viewport();
         // Render one screen ahead, as far as a glide may draw, and free
-        // textures more than two screens away.
+        // textures more than two screens above or below, but half a screen
+        // beside those rendered ahead, as pages side by side are many.
         let near = Rect::from_center_size(vp.center(), vp.size() * 3.0);
-        let far = Rect::from_center_size(vp.center(), vp.size() * 5.0);
+        let far = Rect::from_center_size(vp.center(), vp.size() * Vec2::new(4.0, 5.0));
         let mut wanted = Vec::new();
         for (page, pt) in self.pages.iter_mut().enumerate() {
             let r = view.page_rect(page);
@@ -1186,6 +1187,26 @@ mod tests {
             pages[group].sort();
         }
         assert_eq!(pages, [4, 3, 5, 1, 7, 0, 2, 6, 8]);
+    }
+
+    #[test]
+    fn textures_are_kept_further_above_and_below_than_beside() {
+        use crate::layout::Layout;
+        let ctx = egui::Context::default();
+        let tex = ctx.load_texture("page", egui::ColorImage::filled([1, 1], Color32::WHITE), TextureOptions::LINEAR);
+        // At 50%, pages are 306 pixels apart across and 406 down, and the
+        // screen 800 by 600.
+        for (layout, kept, freed) in [(Layout::horizontal(13), 10, 11), (Layout::vertical(13), 9, 10)] {
+            let mut v = viewer();
+            let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+            v.ed.open(vec![page; 13], Vec::new(), Vec2::new(800.0, 600.0));
+            v.pages = (0..13).map(|_| PageTexture { shown: Some((tex.clone(), 0.5)), requested: None }).collect();
+            v.ed.view.set_layout(layout);
+            v.ed.view.set_zoom(0.5);
+            v.ed.view.center = v.ed.view.page_rect(5).center();
+            v.request_renders(1.0);
+            assert!(v.pages[kept].shown.is_some() && v.pages[freed].shown.is_none(), "{kept} {freed}");
+        }
     }
 
     #[test]
