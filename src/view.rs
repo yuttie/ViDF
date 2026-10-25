@@ -249,11 +249,13 @@ impl Glide {
         self.trail.unwrap_or(drawn)
     }
 
-    /// Whether the viewport drawn is not yet the view's.
+    /// Whether the viewport drawn is not yet the view's, or was blurred
+    /// as it landed, so that a sharp frame follows.
     pub fn moving(&self, view: &View) -> bool {
-        self.shown.is_some_and(|(off, scale, center, zoom, _)| {
-            off != Vec2::ZERO || scale != 1.0 || center != view.center || zoom != view.zoom
-        })
+        self.trail.is_some()
+            || self.shown.is_some_and(|(off, scale, center, zoom, _)| {
+                off != Vec2::ZERO || scale != 1.0 || center != view.center || zoom != view.zoom
+            })
     }
 }
 
@@ -266,6 +268,8 @@ pub struct CursorTrail {
     /// and the cursor's corners and the zoom and size of the view it was
     /// drawn for; none while no cursor is shown.
     shown: Option<([Vec2; 4], [Vec2; 4], f32, Vec2)>,
+    /// Whether a trail was drawn this frame.
+    trailed: bool,
 }
 
 impl CursorTrail {
@@ -278,6 +282,7 @@ impl CursorTrail {
     pub fn step(&mut self, view: &View, cursor: Option<[Vec2; 4]>, dt: f32) -> Option<[Vec2; 4]> {
         let Some(to) = cursor else {
             self.shown = None;
+            self.trailed = false;
             return None;
         };
         let from = match self.shown {
@@ -291,12 +296,14 @@ impl CursorTrail {
             off = [Vec2::ZERO; 4];
         }
         self.shown = Some((off, to, view.zoom, view.size));
-        (from != [Vec2::ZERO; 4]).then(|| std::array::from_fn(|i| to[i] + from[i]))
+        self.trailed = from != [Vec2::ZERO; 4];
+        self.trailed.then(|| std::array::from_fn(|i| to[i] + from[i]))
     }
 
-    /// Whether a trail is left behind `cursor`.
+    /// Whether a trail is left behind `cursor`, or was drawn as it went
+    /// into the cursor, so that a frame without it follows.
     pub fn moving(&self, cursor: Option<[Vec2; 4]>) -> bool {
-        self.shown.is_some_and(|(off, at, ..)| off != [Vec2::ZERO; 4] || Some(at) != cursor)
+        self.trailed || self.shown.is_some_and(|(off, at, ..)| off != [Vec2::ZERO; 4] || Some(at) != cursor)
     }
 }
 
@@ -364,6 +371,23 @@ mod tests {
         for _ in 0..60 {
             g.step(&v, 0.016);
         }
+        assert!(!g.moving(&v));
+    }
+
+    #[test]
+    fn glide_landing_blurred_draws_once_more() {
+        // A frame so long that the glide lands in it is still blurred back
+        // to where it was, so another frame draws it sharp.
+        let mut v = view();
+        let mut g = Glide::default();
+        g.step(&v, 0.0);
+        v.scroll(Vec2::new(0.0, -100.0));
+        let d = g.step(&v, 0.3);
+        assert_eq!(d, Drawn::still(v.center));
+        assert_ne!(g.trail(d), d);
+        assert!(g.moving(&v));
+        let d = g.step(&v, 0.016);
+        assert_eq!(g.trail(d), d);
         assert!(!g.moving(&v));
     }
 
@@ -469,6 +493,18 @@ mod tests {
         }
         assert!(!g.moving(to));
         assert_eq!(g.step(&v, to, 0.016), None);
+    }
+
+    #[test]
+    fn cursor_trail_drawn_into_the_cursor_draws_once_more() {
+        let v = view();
+        let mut g = CursorTrail::default();
+        let (from, to) = (corners(&v, 50.0, 100.0), corners(&v, 50.0, 300.0));
+        g.step(&v, from, 0.0);
+        assert_eq!(g.step(&v, to, 0.3), from);
+        assert!(g.moving(to));
+        assert_eq!(g.step(&v, to, 0.016), None);
+        assert!(!g.moving(to));
     }
 
     #[test]
