@@ -1,11 +1,11 @@
-//! Page layout and the viewport over it.
+//! Pages placed by a layout, and the viewport over them.
 //!
-//! Pages are stacked vertically and centred on x = 0. World units are
-//! logical pixels: a page point maps to `zoom` world units, and world y
-//! grows upwards as in Bevy.
+//! The layout has its top edge at y = 0 and is centred on x = 0. World
+//! units are logical pixels: a page point maps to `zoom` world units,
+//! and world y grows upwards as in Bevy.
 
 use crate::geom::{Rect, Vec2};
-
+use crate::layout::Layout;
 use crate::pdf::PageInfo;
 
 const PAGE_GAP: f32 = 12.0;
@@ -19,11 +19,23 @@ const GLIDE_LANDS: f32 = 0.25;
 /// shutter open half the frame.
 const SHUTTER: f32 = 0.5;
 
+/// The corners of a quad, in world positions.
+type Corners = [Vec2; 4];
+
 #[derive(Default)]
 pub struct View {
     pub pages: Vec<PageInfo>,
-    /// Top of each page in points from the top of the document.
-    offsets: Vec<f32>,
+    layout: Layout,
+    /// The centre x and the top of each page in points from the middle
+    /// of the top edge of the layout, none for pages left out.
+    at: Vec<Option<Vec2>>,
+    /// The size of the layout, in points.
+    extent: Vec2,
+    /// The rows with pages laid out in them, top to bottom.
+    rows: Vec<Row>,
+    /// Bumped each time the pages are laid out, after which world
+    /// positions are of other places.
+    layouts: u64,
     pub zoom: f32,
     /// World position at the centre of the viewport.
     pub center: Vec2,
@@ -33,49 +45,134 @@ pub struct View {
 
 impl View {
     pub fn new(pages: Vec<PageInfo>, size: Vec2) -> Self {
-        let mut offsets = Vec::with_capacity(pages.len());
-        let mut y = 0.0;
-        for p in &pages {
-            offsets.push(y);
-            y += p.size.y + PAGE_GAP;
-        }
-        let mut v = View { pages, offsets, zoom: 1.0, center: Vec2::ZERO, size };
-        v.fit_width();
-        v.center.y = -v.size.y / 2.0 + PAGE_GAP * v.zoom;
+        let layout = Layout::vertical(pages.len());
+        let mut v = View { pages, zoom: 1.0, size, ..Default::default() };
+        v.set_layout(layout);
+        v.fit_layout_width();
+        // At the top left, as far in from the left as fitting the width
+        // leaves, so that the layout is centred across the screen.
+        v.center = Vec2::new(v.size.x / 2.0 - PAGE_GAP - v.extent.x * v.zoom / 2.0, PAGE_GAP * v.zoom - v.size.y / 2.0);
+        v.clamp();
         v
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    /// Lays the pages out by `layout`, at the same zoom and centre.
+    pub fn set_layout(&mut self, layout: Layout) {
+        let sizes: Vec<_> = self.pages.iter().map(|p| p.size).collect();
+        (self.at, self.extent) = layout.place(&sizes, PAGE_GAP);
+        self.rows = layout
+            .rows()
+            .filter_map(|pages| {
+                let pages: Vec<usize> = pages.collect();
+                let top = self.at(*pages.first()?).y;
+                let bottom = pages.iter().map(|&p| top + self.pages[p].size.y).fold(top, f32::max);
+                Some(Row { top, bottom, pages })
+            })
+            .collect();
+        self.layout = layout;
+        self.layouts += 1;
+        self.clamp();
     }
 
     pub fn is_empty(&self) -> bool {
         self.pages.is_empty()
     }
 
-    fn max_width(&self) -> f32 {
-        self.pages.iter().map(|p| p.size.x).fold(1.0, f32::max)
+    /// Whether `page` is in the layout rather than left out.
+    pub fn laid_out(&self, page: usize) -> bool {
+        self.at.get(page).is_some_and(Option::is_some)
+    }
+
+    /// The first page in the layout from `page` on, or the last before
+    /// it; `page` itself if none is.
+    pub fn nearest_laid_out(&self, page: usize) -> usize {
+        (page..self.pages.len()).chain((0..page).rev()).find(|&p| self.laid_out(p)).unwrap_or(page)
+    }
+
+    /// The page in the layout `n` on from `page`, back if `n` is negative,
+    /// as far as there are.
+    pub fn laid_out_from(&self, page: usize, n: isize) -> usize {
+        let (k, laid_out) = (n.unsigned_abs(), |p: &usize| self.laid_out(*p));
+        let found = if n < 0 {
+            (0..page).rev().filter(laid_out).take(k).last()
+        } else {
+            (page + 1..self.pages.len()).filter(laid_out).take(k).last()
+        };
+        found.unwrap_or(page)
+    }
+
+    /// Where a page is, at the top of the layout if it is left out, so
+    /// that what is on it should be drawn only if `laid_out`.
+    fn at(&self, page: usize) -> Vec2 {
+        self.at[page].unwrap_or_default()
     }
 
     pub fn to_world(&self, page: usize, p: Vec2) -> Vec2 {
         let info = &self.pages[page];
         let local = p - info.origin;
-        Vec2::new((local.x - info.size.x / 2.0) * self.zoom, -(self.offsets[page] + local.y) * self.zoom)
+        let at = self.at(page);
+        Vec2::new((at.x + local.x - info.size.x / 2.0) * self.zoom, -(at.y + local.y) * self.zoom)
     }
 
     /// The point of `page` at world position `w`, which may be off the page.
     pub fn to_page(&self, page: usize, w: Vec2) -> Vec2 {
         let info = &self.pages[page];
-        let local = Vec2::new(w.x / self.zoom + info.size.x / 2.0, -w.y / self.zoom - self.offsets[page]);
+        let at = self.at(page);
+        let local = Vec2::new(w.x / self.zoom - at.x + info.size.x / 2.0, -w.y / self.zoom - at.y);
         local + info.origin
     }
 
-    /// The page under world position `w` (the nearest one in gaps) and the
-    /// point on it.
+    /// The corners of `page` with the least and the most x and y, in
+    /// points from the middle of the top edge of the layout, y down.
+    fn bounds(&self, page: usize) -> (Vec2, Vec2) {
+        let (at, size) = (self.at(page), self.pages[page].size);
+        let min = Vec2::new(at.x - size.x / 2.0, at.y);
+        (min, min + size)
+    }
+
+    /// How far `page` is from `p`, in points from the middle of the top
+    /// edge of the layout, y down, squared.
+    fn away(&self, page: usize, p: Vec2) -> f32 {
+        let (min, max) = self.bounds(page);
+        (p - p.clamp(min, max)).length_squared()
+    }
+
+    /// The page laid out under world position `w` (the nearest one off
+    /// the pages, the first of those as near) and the point on it nearest
+    /// to `w`.
     pub fn from_world(&self, w: Vec2) -> Option<(usize, Vec2)> {
-        if self.is_empty() {
-            return None;
+        let p = Vec2::new(w.x, -w.y) / self.zoom;
+        // From the row at `p` out, and in each from the page at `p` out,
+        // until none further could be as near as the nearest yet.
+        let mut nearest: Option<(f32, usize)> = None;
+        let beyond = |d: f32, nearest: Option<(f32, usize)>| nearest.is_some_and(|(n, _)| d > n);
+        let row_away = |r: usize| (self.rows[r].top - p.y).max(p.y - self.rows[r].bottom).max(0.0);
+        for (r, dy) in outwards(self.rows.len(), self.rows.partition_point(|row| row.bottom < p.y), row_away) {
+            if beyond(dy * dy, nearest) {
+                break;
+            }
+            let pages = &self.rows[r].pages;
+            let page_away = |i: usize| {
+                let (min, max) = self.bounds(pages[i]);
+                (min.x - p.x).max(p.x - max.x).max(0.0)
+            };
+            for (i, dx) in outwards(pages.len(), pages.partition_point(|&q| self.bounds(q).1.x < p.x), page_away) {
+                if beyond(dx * dx + dy * dy, nearest) {
+                    break;
+                }
+                let found = (self.away(pages[i], p), pages[i]);
+                if nearest.is_none_or(|n| found < n) {
+                    nearest = Some(found);
+                }
+            }
         }
-        let y = -w.y / self.zoom;
-        let page = self.offsets.partition_point(|&o| o <= y).saturating_sub(1);
+        let page = nearest?.1;
         let info = &self.pages[page];
-        Some((page, self.to_page(page, w).min(info.origin + info.size)))
+        Some((page, self.to_page(page, w).clamp(info.origin, info.origin + info.size)))
     }
 
     pub fn page_rect(&self, page: usize) -> Rect {
@@ -93,27 +190,25 @@ impl View {
         Rect::from_center_size(self.center, self.size)
     }
 
-    /// Whether some of `page` is between the top and bottom of the
-    /// viewport.
+    /// Whether some of `page` is in the viewport; never if it is left out.
     pub fn shows(&self, page: usize) -> bool {
         let still = Drawn::still(self.center);
         self.shows_from(page, still, still)
     }
 
-    /// Whether some of `page` is between the top and bottom of the
-    /// viewport anywhere as it is drawn from `drawn` back to `trail`. In
-    /// between, the viewport reaches no further than at the two ends, as
-    /// its centre moves evenly and its height changes by the same factor
-    /// over each step of the way.
+    /// Whether some of `page` is in the viewport anywhere as it is drawn
+    /// from `drawn` back to `trail`. In between, the viewport reaches no
+    /// further than at the two ends, as its centre moves evenly and its
+    /// size changes by the same factor over each step of the way.
     pub fn shows_from(&self, page: usize, drawn: Drawn, trail: Drawn) -> bool {
-        self.shows_rect_from(self.page_rect(page), drawn, trail)
+        self.laid_out(page) && self.shows_rect_from(self.page_rect(page), drawn, trail)
     }
 
-    /// Whether some of `r`, in world units, is between the top and bottom
-    /// of the viewport anywhere as it is drawn from `drawn` back to `trail`.
+    /// Whether some of `r`, in world units, is in the viewport anywhere
+    /// as it is drawn from `drawn` back to `trail`.
     pub fn shows_rect_from(&self, r: Rect, drawn: Drawn, trail: Drawn) -> bool {
         let [a, b] = [drawn, trail].map(|d| Rect::from_center_size(d.center, self.size / d.scale));
-        r.max.y >= a.min.y.min(b.min.y) && r.min.y <= a.max.y.max(b.max.y)
+        r.max.cmpge(a.min.min(b.min)).all() && r.min.cmple(a.max.max(b.max)).all()
     }
 
     pub fn set_zoom(&mut self, zoom: f32) {
@@ -123,16 +218,46 @@ impl View {
         self.clamp();
     }
 
-    pub fn fit_width(&mut self) {
-        let z = (self.size.x - 2.0 * PAGE_GAP) / self.max_width();
-        self.set_zoom(z);
+    /// The zoom at which `width` points fit across the screen, and
+    /// `height` points down it if given.
+    fn zoom_to_fit(&self, width: f32, height: Option<f32>) -> f32 {
+        let room = self.size - 2.0 * PAGE_GAP;
+        let z = room.x / width.max(1.0);
+        height.map_or(z, |h| z.min(room.y / h.max(1.0)))
     }
 
+    /// Fits the width of `page`, centred across the screen; nothing for a
+    /// page left out, or none.
+    pub fn fit_width(&mut self, page: usize) {
+        if !self.laid_out(page) {
+            return;
+        }
+        self.set_zoom(self.zoom_to_fit(self.pages[page].size.x, None));
+        self.center.x = self.page_rect(page).center().x;
+        self.clamp();
+    }
+
+    /// Fits the width of the layout.
+    pub fn fit_layout_width(&mut self) {
+        self.set_zoom(self.zoom_to_fit(self.extent.x, None));
+    }
+
+    /// Fits all of `page` on screen; nothing for a page left out, or none.
     pub fn fit_page(&mut self, page: usize) {
+        if !self.laid_out(page) {
+            return;
+        }
         let info = self.pages[page];
-        let z = ((self.size.x - 2.0 * PAGE_GAP) / info.size.x).min((self.size.y - 2.0 * PAGE_GAP) / info.size.y);
-        self.set_zoom(z);
-        self.center.y = self.page_rect(page).center().y;
+        self.set_zoom(self.zoom_to_fit(info.size.x, Some(info.size.y)));
+        self.center = self.page_rect(page).center();
+        self.clamp();
+    }
+
+    /// Fits the whole layout on screen.
+    pub fn fit_layout(&mut self) {
+        self.set_zoom(self.zoom_to_fit(self.extent.x, Some(self.extent.y)));
+        self.center = Vec2::new(0.0, -self.extent.y * self.zoom / 2.0);
+        self.clamp();
     }
 
     pub fn scroll(&mut self, by: Vec2) {
@@ -142,15 +267,17 @@ impl View {
 
     /// Keeps some of the document on screen.
     fn clamp(&mut self) {
-        let Some(last) = self.pages.len().checked_sub(1) else { return };
-        let bottom = self.page_rect(last).min.y;
+        if self.is_empty() {
+            return;
+        }
+        let bottom = -self.extent.y * self.zoom;
         let half = self.size / 2.0;
         let gap = PAGE_GAP * self.zoom;
         let hi = gap - half.y;
         let lo = (bottom - gap + half.y).min(hi);
         self.center.y = self.center.y.clamp(lo, hi);
-        let w = self.max_width() * self.zoom / 2.0;
-        let slack = (w - half.x + PAGE_GAP * self.zoom).max(0.0);
+        let w = self.extent.x * self.zoom / 2.0;
+        let slack = (w - half.x + gap).max(0.0);
         self.center.x = self.center.x.clamp(-slack, slack);
     }
 
@@ -183,10 +310,57 @@ impl View {
         self.page_rect(page).max.y
     }
 
+    /// Puts the top of `page` at the top of the viewport, and scrolls
+    /// sideways as little as needed to show its width, or as much of it
+    /// as fits; nothing for a page left out, or none.
+    pub fn show_page(&mut self, page: usize) {
+        if !self.laid_out(page) {
+            return;
+        }
+        let r = self.page_rect(page);
+        // With the gap beside it, as much of that as fits.
+        let gap = (PAGE_GAP * self.zoom).min((self.size.x - r.width()) / 2.0).max(0.0);
+        let (lo, hi) = (r.min.x - gap, r.max.x + gap);
+        let view = self.viewport();
+        self.center.x += if hi - lo <= self.size.x {
+            (hi - view.max.x).max(0.0) + (lo - view.min.x).min(0.0)
+        } else {
+            // Wider than the viewport, the page fills it.
+            (lo - view.min.x).max(0.0) + (hi - view.max.x).min(0.0)
+        };
+        self.place(self.page_top(page), 0.0);
+    }
+
     /// The page nearest to the centre of the viewport.
     pub fn current_page(&self) -> usize {
         self.from_world(self.center).map_or(0, |(p, _)| p)
     }
+}
+
+/// A row of pages laid out: its top and bottom, in points from the top
+/// of the layout, and its pages, left to right.
+struct Row {
+    top: f32,
+    bottom: f32,
+    pages: Vec<usize>,
+}
+
+/// Spans `0..n`, one after another without overlapping, nearest to a
+/// point first, and how far each is as `away` gives it: out either way
+/// from `split`, the first not wholly before the point.
+fn outwards(n: usize, split: usize, away: impl Fn(usize) -> f32) -> impl Iterator<Item = (usize, f32)> {
+    let (mut before, mut after) = (split, split);
+    std::iter::from_fn(move || {
+        let back = before.checked_sub(1).map(|i| (i, away(i)));
+        let on = (after < n).then(|| (after, away(after)));
+        let next = match (back, on) {
+            (Some(b), Some(a)) if b.1 < a.1 => b,
+            (_, Some(a)) => a,
+            (b, None) => b?,
+        };
+        if next.0 < split { before -= 1 } else { after += 1 }
+        Some(next)
+    })
 }
 
 /// How the viewport is drawn: centred on a world position, at a scale
@@ -216,27 +390,27 @@ impl Drawn {
 #[derive(Default)]
 pub struct Glide {
     /// How far the centre drawn is from the view's, the scale drawn at,
-    /// and the centre, zoom and size of the view it was drawn for; none
-    /// before the first frame. The offset is kept apart from the centre,
-    /// which far down a long document is too coarse to hold it to a
-    /// quarter of a pixel.
-    shown: Option<(Vec2, f32, Vec2, f32, Vec2)>,
+    /// and the centre, zoom, size and layout of the view it was drawn
+    /// for; none before the first frame. The offset is kept apart from
+    /// the centre, which far down a long document is too coarse to hold
+    /// it to a quarter of a pixel.
+    shown: Option<(Vec2, f32, Vec2, f32, Vec2, u64)>,
     /// How the viewport was drawn as the shutter opened this frame.
     trail: Option<Drawn>,
 }
 
 impl Glide {
     /// Moves the viewport drawn `dt` seconds on towards `view` and returns
-    /// it. A change of size lands at once, as the centre drawn would mean
-    /// another place. A glide starts at most twice or half the zoom away,
-    /// and at most a screen away, less where drawn smaller, so that the
-    /// viewport drawn reaches at most a screen past the view's, as far as
-    /// pages are rendered ahead of it: every page it passes is rendered or
-    /// being rendered.
+    /// it. A change of size or layout lands at once, as the centre drawn
+    /// would mean another place. A glide starts at most twice or half the
+    /// zoom away, and at most a screen away, less where drawn smaller, so
+    /// that the viewport drawn reaches at most a screen past the view's,
+    /// as far as pages are rendered ahead of it: every page it passes is
+    /// rendered or being rendered.
     pub fn step(&mut self, view: &View, dt: f32) -> Drawn {
         let decay = (-dt / GLIDE_TIME).exp();
         let (from, off, scale) = match self.shown {
-            Some((off, scale, center, zoom, size)) if size == view.size => {
+            Some((off, scale, center, zoom, size, layouts)) if size == view.size && layouts == view.layouts => {
                 // The centre drawn, in world positions at the view's zoom.
                 let ratio = view.zoom / zoom;
                 let from_scale = (scale / ratio).clamp(0.5, 2.0);
@@ -251,7 +425,7 @@ impl Glide {
             }
             _ => ((Vec2::ZERO, 1.0), Vec2::ZERO, 1.0),
         };
-        self.shown = Some((off, scale, view.center, view.zoom, view.size));
+        self.shown = Some((off, scale, view.center, view.zoom, view.size, view.layouts));
         let drawn = Drawn { center: view.center + off, scale };
         let from = Drawn { center: view.center + from.0, scale: from.1 };
         self.trail = Some(drawn).filter(|&d| d != from).map(|d| d.lerp(from, SHUTTER));
@@ -268,9 +442,94 @@ impl Glide {
     /// as it landed, so that a sharp frame follows.
     pub fn moving(&self, view: &View) -> bool {
         self.trail.is_some()
-            || self.shown.is_some_and(|(off, scale, center, zoom, _)| {
+            || self.shown.is_some_and(|(off, scale, center, zoom, ..)| {
                 off != Vec2::ZERO || scale != 1.0 || center != view.center || zoom != view.zoom
             })
+    }
+}
+
+/// Where pages are drawn as they go to a new layout: each glides from
+/// where it was on screen to where it goes, as the viewport glides when
+/// scrolled, so that it is seen to move. Pages newly laid out are drawn
+/// where they go at once, and those left out are no longer drawn.
+#[derive(Default)]
+pub struct PageGlide {
+    /// How far each page is drawn from where the view puts it, in world
+    /// units, and how far it was as the shutter opened this frame; empty
+    /// while none moves.
+    off: Vec<Vec2>,
+    trail: Vec<Vec2>,
+    /// The layout of the view drawn last frame, where it put the pages,
+    /// the zoom and how the viewport was drawn; none before the first
+    /// frame.
+    shown: Option<(u64, Vec<Option<Vec2>>, f32, Drawn)>,
+}
+
+impl PageGlide {
+    /// Moves the pages drawn `dt` seconds on towards where `view` puts
+    /// them, with the viewport drawn as `drawn`. A new layout starts each
+    /// page where it was drawn last frame, at most a screen away, as a
+    /// glide of the viewport starts.
+    pub fn step(&mut self, view: &View, drawn: Drawn, dt: f32) {
+        // Where the top middle of a page at `at` is on screen.
+        let on_screen = |at: Vec2, zoom: f32, off: Vec2, d: Drawn| {
+            (Vec2::new(at.x, -at.y) * zoom + off - d.center) * d.scale
+        };
+        self.shown = match self.shown.take() {
+            Some((layouts, at, zoom, before)) if layouts != view.layouts => {
+                let off = (0..view.pages.len()).map(|page| match (at.get(page).copied().flatten(), view.at[page]) {
+                    (Some(was), Some(is)) => {
+                        let was = on_screen(was, zoom, self.offset(page, 0.0), before);
+                        ((was - on_screen(is, view.zoom, Vec2::ZERO, drawn)) / drawn.scale).clamp(-view.size, view.size)
+                    }
+                    _ => Vec2::ZERO,
+                });
+                self.off = off.collect();
+                Some((view.layouts, view.at.clone(), view.zoom, drawn))
+            }
+            Some((layouts, at, zoom, _)) => {
+                // In world units, which scale with the zoom.
+                self.off.iter_mut().for_each(|o| *o *= view.zoom / zoom);
+                Some((layouts, at, view.zoom, drawn))
+            }
+            None => Some((view.layouts, view.at.clone(), view.zoom, drawn)),
+        };
+        let from = std::mem::take(&mut self.off);
+        let decay = (-dt / GLIDE_TIME).exp();
+        if from.iter().any(|&f| (f * decay).abs().max_element() >= GLIDE_LANDS) {
+            self.off = from.iter().map(|&f| f * decay).collect();
+        }
+        // Blurred back the way it came, also as it lands.
+        self.trail = from.iter().enumerate().map(|(page, &f)| self.offset(page, 0.0).lerp(f, SHUTTER)).collect();
+        if self.trail.iter().all(|&t| t == Vec2::ZERO) {
+            self.trail.clear();
+        }
+    }
+
+    /// How far `page` is drawn from where the view puts it, in world units,
+    /// `t` of the way back along this frame's blur.
+    pub fn offset(&self, page: usize, t: f32) -> Vec2 {
+        let off = self.off.get(page).copied().unwrap_or_default();
+        off.lerp(self.trail.get(page).copied().unwrap_or(off), t)
+    }
+
+    /// How far a page moves at most along this frame's blur, in world units.
+    pub fn span(&self) -> f32 {
+        let moves = self.trail.iter().enumerate().map(|(page, &t)| (t - self.offset(page, 0.0)).length());
+        moves.fold(0.0, f32::max)
+    }
+
+    /// How far a page is drawn at most from where the view puts it, either
+    /// way, in world units.
+    pub fn reach(&self) -> f32 {
+        self.off.iter().chain(&self.trail).map(|o| o.abs().max_element()).fold(0.0, f32::max)
+    }
+
+    /// Whether a page is not yet where the view puts it, was blurred as it
+    /// landed, so that a sharp frame follows, or is yet to start for a new
+    /// layout.
+    pub fn moving(&self, view: &View) -> bool {
+        !self.off.is_empty() || !self.trail.is_empty() || self.shown.as_ref().is_some_and(|s| s.0 != view.layouts)
     }
 }
 
@@ -280,9 +539,9 @@ impl Glide {
 #[derive(Default)]
 pub struct CursorTrail {
     /// How far each corner of the end of the trail is from the cursor's,
-    /// and the cursor's corners and the zoom and size of the view it was
-    /// drawn for; none while no cursor is shown.
-    shown: Option<([Vec2; 4], [Vec2; 4], f32, Vec2)>,
+    /// and the cursor's corners and the zoom, size and layout of the view
+    /// it was drawn for; none while no cursor is shown.
+    shown: Option<(Corners, Corners, f32, Vec2, u64)>,
     /// Whether a trail was drawn this frame.
     trailed: bool,
 }
@@ -291,8 +550,8 @@ impl CursorTrail {
     /// Moves the end of the trail `dt` seconds on towards `cursor`, in
     /// world positions, and returns where it was drawn from this frame,
     /// so that the trail first reaches back to where the cursor was; none
-    /// once it is in the cursor. A cursor shown again, or a change of zoom
-    /// or size, leaves no trail, and a trail reaches at most a screen
+    /// once it is in the cursor. A cursor shown again, or a change of
+    /// zoom, size or layout, leaves no trail, and a trail reaches at most a screen
     /// back, as far as a glide of the view starts.
     pub fn step(&mut self, view: &View, cursor: Option<[Vec2; 4]>, dt: f32) -> Option<[Vec2; 4]> {
         let Some(to) = cursor else {
@@ -301,7 +560,7 @@ impl CursorTrail {
             return None;
         };
         let from = match self.shown {
-            Some((off, at, zoom, size)) if zoom == view.zoom && size == view.size => {
+            Some((off, at, zoom, size, layouts)) if zoom == view.zoom && size == view.size && layouts == view.layouts => {
                 std::array::from_fn(|i| (off[i] + (at[i] - to[i])).clamp(-view.size, view.size))
             }
             _ => [Vec2::ZERO; 4],
@@ -310,7 +569,7 @@ impl CursorTrail {
         if off.iter().all(|o| o.abs().max_element() < GLIDE_LANDS) {
             off = [Vec2::ZERO; 4];
         }
-        self.shown = Some((off, to, view.zoom, view.size));
+        self.shown = Some((off, to, view.zoom, view.size, view.layouts));
         self.trailed = from != [Vec2::ZERO; 4];
         self.trailed.then(|| std::array::from_fn(|i| to[i] + from[i]))
     }
@@ -406,6 +665,23 @@ mod tests {
         assert_eq!(v.current_page(), 0);
     }
 
+    /// As `view`, in a window three times as wide as a page and the gaps
+    /// beside it, so at a zoom of 3.
+    fn wide_view() -> View {
+        let page = PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+        View::new(vec![page; 3], Vec2::new(1824.0, 600.0))
+    }
+
+    #[test]
+    fn opens_with_the_page_centred_at_any_zoom() {
+        let v = wide_view();
+        assert!((v.zoom - 3.0).abs() < 1e-6);
+        let (page, view) = (v.page_rect(0), v.viewport());
+        assert!((page.min.x - view.min.x - PAGE_GAP).abs() < 1e-3, "{page:?} {view:?}");
+        assert!((view.max.x - page.max.x - PAGE_GAP).abs() < 1e-3, "{page:?} {view:?}");
+        assert!((view.max.y - v.page_top(0) - PAGE_GAP * v.zoom).abs() < 1e-3);
+    }
+
     #[test]
     fn world_round_trip() {
         let v = view();
@@ -414,6 +690,120 @@ mod tests {
         let (page, q) = v.from_world(w).unwrap();
         assert_eq!(page, 1);
         assert!((q - p).length() < 1e-3);
+    }
+
+    fn side_by_side() -> View {
+        let mut v = view();
+        v.set_layout(Layout::horizontal(3));
+        v.show_page(0);
+        v
+    }
+
+    #[test]
+    fn pages_side_by_side_are_found_where_they_are() {
+        let v = side_by_side();
+        assert_eq!(v.page_rect(1).min.x - v.page_rect(0).max.x, PAGE_GAP);
+        assert_eq!(v.page_top(2), v.page_top(0));
+        let p = Vec2::new(100.0, 300.0);
+        for page in 0..3 {
+            assert_eq!(v.from_world(v.to_world(page, p)).map(|(page, _)| page), Some(page));
+        }
+        // Off the pages, the nearest page, at its nearest point.
+        let below = v.to_world(2, Vec2::new(500.0, 900.0));
+        assert_eq!(v.from_world(below), Some((2, Vec2::new(500.0, 800.0))));
+    }
+
+    #[test]
+    fn the_page_found_is_the_nearest_laid_out() {
+        // Pages of mixed sizes and origins, in layouts with gaps and pages
+        // left out.
+        let page = |i: usize| PageInfo {
+            size: Vec2::new(300.0 + 97.0 * (i % 4) as f32, 400.0 + 131.0 * (i % 3) as f32),
+            origin: Vec2::new(10.0 * i as f32, -5.0 * i as f32),
+        };
+        let mut v = View::new((0..9).map(page).collect(), Vec2::new(624.0, 400.0));
+        let specs = ["1-9", "_ 9 | 1-3 _ 7 | | 8 _ 5", "4-2 6 | _ _ _ 1", "9-1"];
+        let specs = specs.map(|s| Layout::parse(s, 9).unwrap());
+        for layout in specs.into_iter().chain([Layout::columns(9, 4), Layout::vertical(9)]) {
+            v.set_layout(layout);
+            // On a grid around the layout, and between and at the corners of
+            // pages, where several may be as near.
+            let mut points = vec![];
+            for x in -30..=30 {
+                for y in -10..=50 {
+                    points.push(Vec2::new(x as f32 * 41.0 + 0.5, y as f32 * 59.0));
+                }
+            }
+            let laid_out: Vec<usize> = (0..9).filter(|&p| v.laid_out(p)).collect();
+            for &a in &laid_out {
+                let (min, max) = v.bounds(a);
+                points.extend([min, max, Vec2::new(min.x, max.y), Vec2::new(max.x, min.y)]);
+                for &b in &laid_out {
+                    let (c, d) = v.bounds(b);
+                    points.extend([(min + d) / 2.0, (max + c) / 2.0, (min + max + c + d) / 4.0]);
+                }
+            }
+            for p in points {
+                let nearest = laid_out.iter().copied().min_by(|&a, &b| v.away(a, p).total_cmp(&v.away(b, p)));
+                let w = Vec2::new(p.x, -p.y) * v.zoom;
+                assert_eq!(v.from_world(w).map(|(page, _)| page), nearest, "{p:?} in {:?}", v.layout().spec());
+            }
+        }
+    }
+
+    #[test]
+    fn scrolls_sideways_as_far_as_the_last_page() {
+        let mut v = side_by_side();
+        assert!(v.shows(0) && !v.shows(2));
+        v.scroll(Vec2::new(1e6, 0.0));
+        assert!(!v.shows(0) && v.shows(2));
+        assert!((v.viewport().max.x - (v.page_rect(2).max.x + PAGE_GAP)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn showing_a_page_brings_it_into_view() {
+        let mut v = side_by_side();
+        v.show_page(2);
+        assert!((v.viewport().max.x - (v.page_rect(2).max.x + PAGE_GAP)).abs() < 1e-3);
+        assert!((v.viewport().max.y - v.page_top(2)).abs() < 1e-3);
+        // Wider than the screen, it fills it from the side it comes in.
+        v.set_zoom(2.0);
+        v.show_page(0);
+        assert!((v.viewport().max.x - v.page_rect(0).max.x).abs() < 1e-3);
+        v.show_page(1);
+        assert!((v.viewport().min.x - v.page_rect(1).min.x).abs() < 1e-3);
+    }
+
+    #[test]
+    fn showing_a_page_that_fits_shows_all_of_it_at_any_zoom() {
+        // Only the gaps beside it at the zoom do not fit.
+        let mut v = wide_view();
+        v.set_layout(Layout::horizontal(3));
+        for page in [2, 0, 1] {
+            v.show_page(page);
+            let (r, view) = (v.page_rect(page), v.viewport());
+            assert!(r.min.x >= view.min.x && r.max.x <= view.max.x, "{page}: {r:?} {view:?}");
+        }
+    }
+
+    #[test]
+    fn fits_a_page_or_the_whole_layout() {
+        let mut v = side_by_side();
+        let fits = |v: &View, r: Rect| {
+            let view = v.viewport();
+            r.min.cmpge(view.min).all() && r.max.cmple(view.max).all()
+        };
+        let whole = |v: &View| Rect { min: v.page_rect(0).min, max: v.page_rect(2).max };
+        v.fit_width(1);
+        assert!((v.page_rect(1).width() - (v.size.x - 2.0 * PAGE_GAP)).abs() < 1e-3);
+        assert!((v.page_rect(1).center().x - v.center.x).abs() < 1e-3);
+        v.fit_layout_width();
+        assert!((whole(&v).width() - (v.size.x - 2.0 * PAGE_GAP)).abs() < 1e-3);
+        v.set_layout(Layout::columns(3, 2));
+        v.fit_page(2);
+        assert!(fits(&v, v.page_rect(2)) && !v.viewport().contains(v.page_rect(0).center()));
+        v.fit_layout();
+        assert!(fits(&v, whole(&v)) && fits(&v, v.page_rect(1)));
     }
 
     #[test]
@@ -548,20 +938,21 @@ mod tests {
 
     #[test]
     fn glide_draws_no_further_than_pages_are_rendered() {
-        // A screen past the view either way.
+        // A screen past the view either way, down and across.
         let mut v = view();
-        v.scroll(Vec2::new(0.0, -1000.0));
+        v.set_layout(Layout::horizontal(3));
+        v.scroll(Vec2::new(-1e6, 0.0));
         let mut g = Glide::default();
         g.step(&v, 0.0);
         v.set_zoom(2.0);
-        v.scroll(Vec2::new(0.0, -1e6));
-        let reach = |d: Drawn| (d.center.y - v.center.y).abs() + v.size.y / d.scale / 2.0;
+        v.scroll(Vec2::new(1e6, -1e6));
+        let reach = |d: Drawn| (d.center - v.center).abs() + v.size / d.scale / 2.0;
         // Drawn at half the zoom, it starts half a screen away.
         let d = g.step(&v, 0.0);
         assert_eq!(d.scale, 0.5);
-        assert!((reach(d) - 1.5 * v.size.y).abs() < 1e-2, "{}", reach(d));
+        assert!((reach(d) - 1.5 * v.size).abs().max_element() < 1e-2, "{}", reach(d));
         let d = g.step(&v, 0.016);
-        assert!(reach(d) < 1.5 * v.size.y && reach(g.trail(d)) < 1.5 * v.size.y);
+        assert!(reach(d).cmplt(1.5 * v.size).all() && reach(g.trail(d)).cmplt(1.5 * v.size).all());
     }
 
     #[test]
@@ -649,6 +1040,65 @@ mod tests {
         g.step(&v, corners(&v, 50.0, 100.0), 0.0);
         assert_eq!(g.step(&v, None, 0.016), None);
         assert_eq!(g.step(&v, corners(&v, 50.0, 300.0), 0.016), None);
+    }
+
+    #[test]
+    fn a_new_layout_lands_at_once() {
+        // World positions are of other places then, so neither the view nor
+        // the cursor goes there from where it was.
+        let mut v = view();
+        let (mut g, mut c) = (Glide::default(), CursorTrail::default());
+        g.step(&v, 0.0);
+        c.step(&v, corners(&v, 50.0, 100.0), 0.0);
+        v.set_layout(Layout::horizontal(3));
+        v.scroll(Vec2::new(300.0, -200.0));
+        let d = g.step(&v, 0.016);
+        assert_eq!((d, g.trail(d)), (Drawn::still(v.center), Drawn::still(v.center)));
+        assert!(!g.moving(&v));
+        assert_eq!(c.step(&v, corners(&v, 50.0, 300.0), 0.016), None);
+    }
+
+    #[test]
+    fn pages_glide_from_where_they_were_to_a_new_layout() {
+        let mut v = view();
+        let (mut g, mut pages, mut c) = (Glide::default(), PageGlide::default(), CursorTrail::default());
+        // A frame, as the app draws it.
+        let step = |g: &mut Glide, pages: &mut PageGlide, v: &View, dt: f32| {
+            let d = g.step(v, dt);
+            pages.step(v, d, dt);
+            assert_eq!(g.trail(d), d);
+            d
+        };
+        let on_screen = |v: &View, d: Drawn, pages: &PageGlide, page| v.page_rect(page).min + pages.offset(page, 0.0) - d.center;
+        let d = step(&mut g, &mut pages, &v, 0.0);
+        c.step(&v, corners(&v, 50.0, 100.0), 0.0);
+        let before = [0, 1, 2].map(|page| on_screen(&v, d, &pages, page));
+        // 0 1
+        // 2
+        v.set_layout(Layout::columns(3, 2));
+        v.scroll(Vec2::new(-100.0, 0.0));
+        // The view lands at once, and the cursor leaves no trail.
+        let d = step(&mut g, &mut pages, &v, 0.0);
+        assert_eq!(d, Drawn::still(v.center));
+        assert_eq!(c.step(&v, corners(&v, 50.0, 100.0), 0.0), None);
+        // Each page starts where it was, at most a screen away.
+        assert!((on_screen(&v, d, &pages, 0) - before[0]).length() < 1e-3);
+        for page in [1, 2] {
+            let off = (before[page] - (v.page_rect(page).min - d.center)).clamp(-v.size, v.size);
+            assert!((pages.offset(page, 0.0) - off).length() < 1e-3, "{page}");
+        }
+        assert_eq!(pages.offset(1, 0.0).y, -v.size.y);
+        // Then glides, blurred back the way it came, and lands.
+        let start = pages.offset(1, 0.0);
+        step(&mut g, &mut pages, &v, 0.016);
+        let (off, trail) = (pages.offset(1, 0.0), pages.offset(1, 1.0));
+        assert!(off.length() < start.length() && (trail - off.lerp(start, SHUTTER)).length() < 1e-3);
+        assert!(pages.moving(&v) && pages.span() > 0.0);
+        for _ in 0..60 {
+            step(&mut g, &mut pages, &v, 0.016);
+        }
+        assert!(!pages.moving(&v));
+        assert_eq!([0, 1, 2].map(|page| pages.offset(page, 1.0)), [Vec2::ZERO; 3]);
     }
 
     #[test]

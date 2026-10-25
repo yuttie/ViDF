@@ -114,10 +114,27 @@ fn class_of(c: char) -> Class {
 #[derive(Default)]
 pub struct DocText {
     pub pages: Vec<Option<PageText>>,
+    /// Pages left out of the layout, whose text is as if they had none.
+    /// Text reads on across pages without text, but not across these:
+    /// the text on either side is not shown as going on.
+    pub hidden: Vec<bool>,
 }
 
 impl DocText {
+    fn is_hidden(&self, page: usize) -> bool {
+        self.hidden.get(page) == Some(&true)
+    }
+
+    /// Whether a page from `a` to `b` is hidden, so that text between
+    /// them does not read on.
+    pub fn hidden_between(&self, a: Pos, b: Pos) -> bool {
+        (a.page.min(b.page)..=a.page.max(b.page)).any(|p| self.is_hidden(p))
+    }
+
     pub fn page(&self, page: usize) -> Option<&PageText> {
+        if self.is_hidden(page) {
+            return None;
+        }
         self.pages.get(page)?.as_ref().filter(|t| !t.glyphs.is_empty())
     }
 
@@ -144,14 +161,26 @@ impl DocText {
             .find_map(|i| self.page(i).map(|t| Pos { page: i, idx: t.glyphs.len() - 1 }))
     }
 
-    /// The next glyph and whether a line boundary was crossed to reach it.
+    /// The first glyph after `page` that its text reads on to, short of
+    /// a hidden page.
+    fn read_on(&self, page: usize) -> Option<Pos> {
+        self.first_from(page + 1).filter(|q| !(page + 1..q.page).any(|i| self.is_hidden(i)))
+    }
+
+    /// The last glyph before `page` whose text reads on to it.
+    fn read_back(&self, page: usize) -> Option<Pos> {
+        self.last_until(page.checked_sub(1)?).filter(|q| !(q.page + 1..page).any(|i| self.is_hidden(i)))
+    }
+
+    /// The next glyph and whether a line boundary was crossed to reach it,
+    /// none past the text that reads on.
     pub fn next(&self, p: Pos) -> Option<(Pos, bool)> {
         let t = self.page(p.page)?;
         if p.idx + 1 < t.glyphs.len() {
             let crossed = t.line_of[p.idx] != t.line_of[p.idx + 1];
             Some((Pos { idx: p.idx + 1, ..p }, crossed))
         } else {
-            self.first_from(p.page + 1).map(|q| (q, true))
+            self.read_on(p.page).map(|q| (q, true))
         }
     }
 
@@ -161,7 +190,7 @@ impl DocText {
             let crossed = t.line_of[p.idx] != t.line_of[p.idx - 1];
             Some((Pos { idx: p.idx - 1, ..p }, crossed))
         } else {
-            self.last_until(p.page.checked_sub(1)?).map(|q| (q, true))
+            self.read_back(p.page).map(|q| (q, true))
         }
     }
 
@@ -261,7 +290,7 @@ impl DocText {
         if li + 1 < t.lines.len() {
             self.closest_in_line(p.page, li + 1, x)
         } else {
-            self.first_from(p.page + 1).map_or(p, |q| self.closest_in_line(q.page, 0, x))
+            self.read_on(p.page).map_or(p, |q| self.closest_in_line(q.page, 0, x))
         }
     }
 
@@ -271,7 +300,7 @@ impl DocText {
         if li > 0 {
             self.closest_in_line(p.page, li - 1, x)
         } else {
-            match p.page.checked_sub(1).and_then(|pg| self.last_until(pg)) {
+            match self.read_back(p.page) {
                 Some(q) => {
                     let last = self.page(q.page).unwrap().lines.len() - 1;
                     self.closest_in_line(q.page, last, x)
@@ -327,18 +356,22 @@ impl DocText {
 
     /// The glyph nearest to point `at` on `page`, preferring the closest line.
     pub fn nearest(&self, page: usize, at: Vec2) -> Option<Pos> {
-        self.nearest_in(page, at, f32::MIN, f32::MAX)
+        self.nearest_in(page, at, Rect { min: Vec2::MIN, max: Vec2::MAX })
     }
 
-    /// Like `nearest`, among the lines whose middle is between `top` and
-    /// `bottom`.
-    pub fn nearest_in(&self, page: usize, at: Vec2, top: f32, bottom: f32) -> Option<Pos> {
+    /// Like `nearest`, among the glyphs whose centre is across `area`, on
+    /// the lines whose middle is down it.
+    pub fn nearest_in(&self, page: usize, at: Vec2, area: Rect) -> Option<Pos> {
         let t = self.page(page)?;
+        let across = |i: &usize| (area.min.x..=area.max.x).contains(&t.glyphs[*i].quad.center().x);
+        // Of the glyphs across `area`, if any.
         let extent = |l: &Line| {
-            let glyphs = &t.glyphs[l.start..l.end];
-            let top = glyphs.iter().map(|g| g.quad.bbox().min.y).fold(f32::MAX, f32::min);
-            let bot = glyphs.iter().map(|g| g.quad.bbox().max.y).fold(f32::MIN, f32::max);
-            (top, bot, glyphs[0].quad.bbox().min.x, glyphs[glyphs.len() - 1].quad.bbox().max.x)
+            let mut boxes = (l.start..l.end).filter(across).map(|i| t.glyphs[i].quad.bbox());
+            let first = boxes.next()?;
+            let (top, bot, last) = boxes.fold((first.min.y, first.max.y, first), |(top, bot, _), b| {
+                (top.min(b.min.y), bot.max(b.max.y), b)
+            });
+            Some((top, bot, first.min.x, last.max.x))
         };
         let dist = |(top, bot, l0, l1): (f32, f32, f32, f32)| {
             let dy = if at.y < top { top - at.y } else if at.y > bot { at.y - bot } else { 0.0 };
@@ -346,11 +379,14 @@ impl DocText {
             dy * 4.0 + dx
         };
         let line = (0..t.lines.len())
-            .map(|li| (li, extent(&t.lines[li])))
-            .filter(|(_, e)| (top..=bottom).contains(&((e.0 + e.1) / 2.0)))
+            .filter_map(|li| Some((li, extent(&t.lines[li])?)))
+            .filter(|(_, e)| (area.min.y..=area.max.y).contains(&((e.0 + e.1) / 2.0)))
             .min_by(|a, b| dist(a.1).total_cmp(&dist(b.1)))?
             .0;
-        Some(self.closest_in_line(page, line, at.x))
+        let l = &t.lines[line];
+        let dx = |i: &usize| (t.glyphs[*i].quad.center().x - at.x).abs();
+        let idx = (l.start..l.end).filter(across).min_by(|a, b| dx(a).total_cmp(&dx(b)))?;
+        Some(Pos { page, idx })
     }
 
     /// The glyph whose box contains `at` on `page`, the nearest one to its
@@ -536,7 +572,8 @@ mod tests {
     }
 
     fn doc() -> DocText {
-        DocText { pages: vec![Some(page(&["foo bar,baz", "qux quux", "next block"])), None, Some(page(&["second"]))] }
+        let pages = vec![Some(page(&["foo bar,baz", "qux quux", "next block"])), None, Some(page(&["second"]))];
+        DocText { pages, ..Default::default() }
     }
 
     fn p(page: usize, idx: usize) -> Pos {
@@ -562,6 +599,24 @@ mod tests {
         assert_eq!(d.word_fwd(last), p(2, 0));
         assert_eq!(d.char_back(p(2, 0)), last);
         assert_eq!(d.line_down(p(0, 20), 0.0), p(2, 0));
+    }
+
+    #[test]
+    fn stops_at_hidden_pages() {
+        let mut d = doc();
+        d.pages[1] = Some(page(&["hidden"]));
+        d.hidden = vec![false, true, false];
+        let last = d.last_until(0).unwrap();
+        assert_eq!(d.word_fwd(last), last);
+        assert_eq!(d.char_back(p(2, 0)), p(2, 0));
+        assert_eq!(d.line_down(last, 0.0), last);
+        assert_eq!(d.line_up(p(2, 3), 0.0), p(2, 3));
+        assert_eq!((d.block_fwd(last), d.block_back(p(2, 0))), (last, p(2, 0)));
+        assert!(d.hidden_between(p(0, 0), p(2, 0)) && !d.hidden_between(p(2, 0), p(2, 3)));
+        // Gone to, though, and searched past.
+        assert_eq!((d.first_from(1), d.last_until(1)), (Some(p(2, 0)), Some(last)));
+        assert_eq!(d.search(p(0, 0), "hidden", true), None);
+        assert_eq!(d.search(p(0, 0), "second", true), Some((p(2, 0), p(2, 5))));
     }
 
     #[test]
@@ -594,7 +649,7 @@ mod tests {
 
     #[test]
     fn search_joins_line_breaks() {
-        let d = DocText { pages: vec![Some(page(&["foo ", "bar con-", "tinuous state-of-the-", "art"]))] };
+        let d = DocText { pages: vec![Some(page(&["foo ", "bar con-", "tinuous state-of-the-", "art"]))], ..Default::default() };
         assert_eq!(d.search(p(0, 0), "foo bar", true), Some((p(0, 0), p(0, 6))));
         assert_eq!(d.search(p(0, 0), "continuous", true), Some((p(0, 8), p(0, 18))));
         assert_eq!(d.search(p(0, 0), "con- tinuous", true), None);
@@ -603,7 +658,7 @@ mod tests {
 
     #[test]
     fn matches_start_after_line_breaks() {
-        let d = DocText { pages: vec![Some(page(&["one of", "the end"]))] };
+        let d = DocText { pages: vec![Some(page(&["one of", "the end"]))], ..Default::default() };
         // On the next line, not on the "f" before the line break.
         assert_eq!(d.matches(0, " the"), [(p(0, 6), p(0, 8))]);
         assert_eq!(d.search(p(0, 0), " the", true), Some((p(0, 6), p(0, 8))));
@@ -613,7 +668,7 @@ mod tests {
 
     #[test]
     fn matches_do_not_overlap() {
-        let d = DocText { pages: vec![Some(page(&["a ... aaaa"]))] };
+        let d = DocText { pages: vec![Some(page(&["a ... aaaa"]))], ..Default::default() };
         assert_eq!(d.matches(0, ".."), [(p(0, 2), p(0, 3))]);
         assert_eq!(d.matches(0, "aa"), [(p(0, 6), p(0, 7)), (p(0, 8), p(0, 9))]);
         // Nor does the search go to one inside another, as in Vim.
@@ -632,7 +687,7 @@ mod tests {
         // "x²", as with a footnote marker at the end of a line.
         let mut t = PageText::default();
         t.push_line(0, [glyph('x', 0.0, 2.0, 10.0), glyph('2', 5.0, 0.0, 5.0)]);
-        let d = DocText { pages: vec![Some(t)] };
+        let d = DocText { pages: vec![Some(t)], ..Default::default() };
         let q = d.line_quads(p(0, 0), p(0, 1));
         assert_eq!(q[0].1, Quad { ul: v(0.0, 0.0), ur: v(10.0, 0.0), ll: v(0.0, 10.0), lr: v(10.0, 10.0) });
         // Text rotated to run down the page keeps its orientation.

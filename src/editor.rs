@@ -3,6 +3,7 @@
 use crate::geom::{Rect, Vec2};
 
 use crate::annot::{note_rect, swatch_by_key, swatch_by_name, Annot, AnnotKind, NOTE_SIZE, PALETTE};
+use crate::layout::Layout;
 use crate::pdf::PageInfo;
 use crate::text::{DocText, PageText, Pos, Quad};
 use crate::view::{Drawn, View};
@@ -77,6 +78,10 @@ pub struct Editor {
     /// Column kept by `j` and `k`, valid while the cursor stays where they
     /// left it.
     sticky_x: Option<(Pos, f32)>,
+    /// The page with no text that ^W last went to, which the cursor could
+    /// not, and the cursor then: the next ^W goes on from there while the
+    /// cursor stays and the page is shown.
+    beside: Option<(usize, Pos)>,
     anchor: Pos,
     pub mode: Mode,
     pending: String,
@@ -121,6 +126,7 @@ impl Default for Mode {
 impl Editor {
     pub fn open(&mut self, pages: Vec<PageInfo>, annots: Vec<Annot>, viewport: Vec2) {
         self.text.pages = vec![None; pages.len()];
+        self.text.hidden.clear();
         self.view = View::new(pages, viewport);
         self.saved = annots.clone();
         self.annots = annots;
@@ -132,13 +138,12 @@ impl Editor {
             *slot = Some(text);
         }
         // Put the cursor on the first text that is visible.
-        if !self.text.is_valid(self.cursor) {
-            let top = self.view.current_page();
-            if let Some(p) = self.text.first_from(top).or_else(|| self.text.first_from(0)) {
-                self.cursor = p;
-                self.anchor = p;
-                self.changed();
-            }
+        if !self.text.is_valid(self.cursor)
+            && let Some(p) = self.text_from(self.view.current_page())
+        {
+            self.cursor = p;
+            self.anchor = p;
+            self.changed();
         }
         // A search being typed may find a nearer match in the text read since.
         if let Mode::Search { forward } = self.mode
@@ -202,6 +207,9 @@ impl Editor {
     pub fn key(&mut self, k: Key) -> Vec<Effect> {
         let mut fx = Vec::new();
         let before = (self.cursor, self.mode, self.view.zoom);
+        // Where the view was, or for a search being typed, where it was as
+        // the search began.
+        let center = if matches!(self.mode, Mode::Search { .. }) { self.line_view } else { self.view.center };
         match self.mode {
             Mode::Normal => {
                 self.message.clear();
@@ -216,6 +224,16 @@ impl Editor {
             Mode::Help => {
                 self.message.clear();
                 self.help_key(k);
+            }
+        }
+        // A selection is of text that reads on, not across a hidden page.
+        if self.selecting().is_some() {
+            let (a, b) = self.selection();
+            if self.text.hidden_between(a, b) {
+                self.cursor = before.0;
+                self.message = "a page between is hidden".into();
+                self.view.center = center;
+                self.view.scroll(Vec2::ZERO);
             }
         }
         if (self.cursor, self.mode, self.view.zoom) != before {
@@ -255,15 +273,20 @@ impl Editor {
     /// figure, the cursor stays where it is.
     fn cursor_to_screen(&mut self, fy: f32) {
         let v = self.view.viewport();
-        let x = self.cursor_world().map_or(v.center().x, |r| r.center().x);
+        let x = self.cursor_world().map_or(v.center().x, |r| r.center().x).clamp(v.min.x, v.max.x);
         let w = Vec2::new(x, v.max.y - v.height() * fy);
         let candidates = (0..self.view.pages.len()).filter(|&page| self.view.shows(page)).filter_map(|page| {
-            // Page y grows downwards, world y upwards.
-            let (top, bottom) = (self.view.to_page(page, v.max).y, self.view.to_page(page, v.min).y);
-            let p = self.text.nearest_in(page, self.view.to_page(page, w), top, bottom)?;
-            Some(((self.glyph_world(p)?.center() - w).length(), p))
+            let area = Rect::from_corners(self.view.to_page(page, v.min), self.view.to_page(page, v.max));
+            let at = self.view.to_page(page, w);
+            // On the lines down the screen, across it if any are.
+            let down = Rect { min: Vec2::new(f32::MIN, area.min.y), max: Vec2::new(f32::MAX, area.max.y) };
+            let p = self.text.nearest_in(page, at, area).or_else(|| self.text.nearest_in(page, at, down))?;
+            let at = self.glyph_world(p)?.center();
+            Some(((!v.contains(at), (at - w).length()), p))
         });
-        if let Some((_, p)) = candidates.min_by(|a, b| a.0.total_cmp(&b.0)) {
+        // Text on screen first, as on pages beside one another the
+        // nearest on a page may be off the side of the screen.
+        if let Some((_, p)) = candidates.min_by(|a, b| a.0.0.cmp(&b.0.0).then(a.0.1.total_cmp(&b.0.1))) {
             self.cursor = p;
         }
     }
@@ -313,11 +336,10 @@ impl Editor {
                 None => t.last_until(usize::MAX).unwrap_or(c),
             },
             Key::Char('J') | Key::Char('K') => {
-                let cur = if t.is_valid(c) { c.page } else { self.view.current_page() };
-                let last = self.view.pages.len().saturating_sub(1);
-                let page = if k == Key::Char('J') { (cur + n).min(last) } else { cur.saturating_sub(n) };
+                let n = if k == Key::Char('J') { n as isize } else { -(n as isize) };
+                let page = self.view.laid_out_from(self.page(), n);
                 let p = self.goto_page(page);
-                self.view.place(self.view.page_top(page), 0.0);
+                self.view.show_page(page);
                 p
             }
             Key::Ctrl('d') | Key::Ctrl('u') | Key::Ctrl('f') | Key::Ctrl('b') | Key::PageDown | Key::PageUp => {
@@ -368,6 +390,14 @@ impl Editor {
         true
     }
 
+    /// The first glyph on `page` or after it, or once the text of those
+    /// is all read and there is none, the last before it.
+    fn text_from(&self, page: usize) -> Option<Pos> {
+        // From the end, which is read last.
+        let read = self.text.pages.get(page..).is_some_and(|after| after.iter().rev().all(Option::is_some));
+        self.text.first_from(page).or_else(|| self.text.last_until(page).filter(|_| read))
+    }
+
     /// The first glyph on `page` or after it.
     fn goto_page(&self, page: usize) -> Pos {
         self.text.first_from(page).or_else(|| self.text.last_until(page)).unwrap_or(self.cursor)
@@ -405,13 +435,15 @@ impl Editor {
     fn step_preview(&mut self, next: bool) {
         let (Mode::Search { forward }, Some((a, _))) = (self.mode, self.preview) else { return };
         let Some(m) = self.text.search(a, &self.line, next) else { return };
-        // From the glyph before it as the search goes, around the ends,
-        // so that typing on finds it again while it still matches.
+        // From the glyph before it as the search goes, past hidden pages
+        // and around the ends, so that typing on finds it again while it
+        // still matches.
         let t = &self.text;
         let before = if forward {
-            t.prev(m.0).map(|(p, _)| p).or_else(|| t.last_until(usize::MAX))
+            let back = || m.0.page.checked_sub(1).and_then(|p| t.last_until(p));
+            t.prev(m.0).map(|(p, _)| p).or_else(back).or_else(|| t.last_until(usize::MAX))
         } else {
-            t.next(m.0).map(|(p, _)| p).or_else(|| t.first_from(0))
+            t.next(m.0).map(|(p, _)| p).or_else(|| t.first_from(m.0.page + 1)).or_else(|| t.first_from(0))
         };
         self.line_from = before.unwrap_or(m.0);
         self.preview = Some(m);
@@ -466,6 +498,10 @@ impl Editor {
                 self.pending.push(c);
                 return;
             }
+            Key::Ctrl('w') => {
+                self.pending.push_str("^W");
+                return;
+            }
             Key::Char('v') => self.enter_visual(false),
             Key::Char('V') => self.enter_visual(true),
             Key::Char('i') | Key::Char('a') => self.start_insert(),
@@ -503,20 +539,38 @@ impl Editor {
                 let page = self.count.map_or(0, |c| c.saturating_sub(1));
                 self.count = None;
                 self.cursor = self.goto_page(page);
-                self.view.place(self.view.page_top(page.min(self.view.pages.len().saturating_sub(1))), 0.0);
+                self.view.show_page(self.view.nearest_laid_out(page.min(self.view.pages.len().saturating_sub(1))));
                 self.follow_cursor();
             }
             ("z", Key::Char('z')) => self.place_cursor(0.5),
             ("z", Key::Char('t')) | ("z", Key::Enter) => self.place_cursor(0.15),
             ("z", Key::Char('b')) => self.place_cursor(0.85),
             ("z", Key::Char('w')) => {
-                self.view.fit_width();
+                self.view.fit_width(self.page());
                 self.follow_cursor();
             }
-            ("z", Key::Char('p')) => {
-                let page = if self.text.is_valid(self.cursor) { self.cursor.page } else { self.view.current_page() };
-                self.view.fit_page(page);
+            ("z", Key::Char('W')) => {
+                self.view.fit_layout_width();
+                self.follow_cursor();
             }
+            ("z", Key::Char('p')) => self.view.fit_page(self.page()),
+            ("z", Key::Char('P')) => {
+                self.view.fit_layout();
+                self.follow_cursor();
+            }
+            ("z", Key::Char(c @ ('h' | 'l' | 'H' | 'L'))) => {
+                let by = match c {
+                    'h' | 'l' => 3.0 * 12.0 * self.view.zoom * n as f32,
+                    _ => self.view.size.x / 2.0,
+                };
+                self.view.scroll(Vec2::new(if c.eq_ignore_ascii_case(&'h') { -by } else { by }, 0.0));
+                self.keep_cursor_on_screen();
+            }
+            // As Vim goes to the window beside.
+            ("^W", Key::Char('h') | Key::Ctrl('h') | Key::Left) => self.to_page_beside(0, -(n as isize)),
+            ("^W", Key::Char('j') | Key::Ctrl('j') | Key::Down) => self.to_page_beside(n as isize, 0),
+            ("^W", Key::Char('k') | Key::Ctrl('k') | Key::Up) => self.to_page_beside(-(n as isize), 0),
+            ("^W", Key::Char('l') | Key::Ctrl('l') | Key::Right) => self.to_page_beside(0, n as isize),
             ("]", Key::Char('a')) => (0..n).for_each(|_| self.jump_annot(true)),
             ("[", Key::Char('a')) => (0..n).for_each(|_| self.jump_annot(false)),
             ("\"", Key::Char(c)) => match swatch_by_key(c) {
@@ -533,6 +587,41 @@ impl Editor {
         }
     }
 
+    /// Moves the cursor to the page `rows` down and `cols` right of its
+    /// own in the layout, to the text nearest to where it was on its page,
+    /// so that pages side by side compare. To a page with no text, only
+    /// the view goes, and the next ^W goes on from there; with the cursor
+    /// off screen, it goes from the page on screen.
+    fn to_page_beside(&mut self, rows: isize, cols: isize) {
+        let on_screen = self.cursor_world().is_some_and(|r| self.view.viewport().contains(r.center()));
+        let from = match self.beside {
+            Some((page, cursor)) if cursor == self.cursor && self.view.shows(page) => page,
+            _ if on_screen => self.cursor.page,
+            _ => self.view.current_page(),
+        };
+        let Some(page) = self.view.layout().beside(from, rows, cols) else { return };
+        // From the corner of each page, which need not be at 0, 0.
+        let origin = |page: usize| self.view.pages[page].origin;
+        let at = self.text.glyph(self.cursor).map(|g| g.quad.center() - origin(self.cursor.page) + origin(page));
+        let first = self.text.first_from(page).filter(|p| p.page == page);
+        match at.and_then(|at| self.text.nearest(page, at)).or(first) {
+            Some(p) => {
+                self.cursor = p;
+                self.follow_cursor();
+            }
+            None => {
+                self.view.show_page(page);
+                self.beside = Some((page, self.cursor));
+            }
+        }
+    }
+
+    /// The page of the cursor, or with no text to put it on yet, the
+    /// page on screen.
+    fn page(&self) -> usize {
+        if self.text.is_valid(self.cursor) { self.cursor.page } else { self.view.current_page() }
+    }
+
     fn place_cursor(&mut self, f: f32) {
         if let Some(r) = self.cursor_world() {
             self.view.place(r.center().y, f);
@@ -546,6 +635,8 @@ impl Editor {
             self.cursor_to_screen(0.05);
         } else if r.min.y < v.min.y {
             self.cursor_to_screen(0.95);
+        } else if r.max.x < v.min.x || r.min.x > v.max.x {
+            self.cursor_to_screen((v.max.y - r.center().y) / v.height());
         }
     }
 
@@ -609,6 +700,10 @@ impl Editor {
             Key::Char(c @ ('g' | 'z' | ']' | '[' | '"')) => {
                 // The count is for the key that completes it, as in `3gg`.
                 self.pending.push(c);
+                return;
+            }
+            Key::Ctrl('w') => {
+                self.pending.push_str("^W");
                 return;
             }
             Key::Char('a') | Key::Char('s') | Key::Enter => {
@@ -1004,6 +1099,7 @@ impl Editor {
                     self.message = names.join(", ");
                 }
             },
+            "layout" => self.set_layout(arg),
             "zoom" => match arg.trim_end_matches('%').parse::<f32>() {
                 Ok(z) => self.zoom(z / 100.0 / self.view.zoom),
                 Err(_) => self.message = format!("zoom: {:.0}%", self.view.zoom * 100.0),
@@ -1017,12 +1113,75 @@ impl Editor {
             _ => match name.parse::<usize>() {
                 Ok(page) => {
                     let page = page.saturating_sub(1).min(self.view.pages.len().saturating_sub(1));
+                    let page = self.view.nearest_laid_out(page);
                     self.cursor = self.goto_page(page);
-                    self.view.place(self.view.page_top(page), 0.0);
+                    self.view.show_page(page);
                     self.follow_cursor();
                 }
                 Err(_) => self.message = format!("not a command: {cmd}"),
             },
+        }
+    }
+
+    /// Lays the pages out by `spec`, a preset or as `Layout::parse` reads
+    /// it, keeping the cursor where it is on screen, or moving it to the
+    /// nearest page laid out; with no spec, says how they are laid out.
+    fn set_layout(&mut self, spec: &str) {
+        let n = self.view.pages.len();
+        let layout = match spec {
+            "" => {
+                self.message = format!("layout: {}", self.layout_name());
+                return;
+            }
+            "v" | "vertical" => Layout::vertical(n),
+            "h" | "horizontal" => Layout::horizontal(n),
+            // Also as `:layout` alone names them, as in `3 columns`.
+            _ => match spec.strip_suffix("columns").unwrap_or(spec).trim_end().parse().ok().filter(|&k| k > 0) {
+                Some(k) => Layout::columns(n, k),
+                None => match Layout::parse(spec, n) {
+                    Ok(layout) => layout,
+                    Err(e) => {
+                        self.message = format!("layout: {e}");
+                        return;
+                    }
+                },
+            },
+        };
+        let on_screen = self.cursor_world().map(|r| r.center() - self.view.center);
+        self.view.set_layout(layout);
+        self.text.hidden = (0..n).map(|p| !self.view.laid_out(p)).collect();
+        match on_screen.zip(self.cursor_world()) {
+            Some((off, r)) => {
+                self.view.center = r.center() - off;
+                self.view.scroll(Vec2::ZERO);
+            }
+            None if on_screen.is_some() => {
+                // To the page laid out next, and to the text from there once
+                // it is read, or with none after, to the text before.
+                let page = self.view.nearest_laid_out(self.cursor.page);
+                let text = if page < self.cursor.page { self.text.last_until(page) } else { self.text_from(page) };
+                if let Some(p) = text {
+                    self.cursor = p;
+                }
+                self.view.show_page(if self.text.is_valid(self.cursor) { self.cursor.page } else { page });
+            }
+            None => self.view.show_page(self.view.current_page()),
+        }
+        self.follow_cursor();
+    }
+
+    fn layout_name(&self) -> String {
+        let (n, layout) = (self.view.pages.len(), self.view.layout());
+        if *layout == Layout::vertical(n) {
+            "vertical".into()
+        } else if *layout == Layout::horizontal(n) {
+            "horizontal".into()
+        } else if *layout == Layout::columns(n, layout.column_count()) {
+            format!("{} columns", layout.column_count())
+        } else {
+            // A page alone as a range, as a number alone is of columns.
+            let spec = layout.spec();
+            if spec.parse::<usize>().is_ok() { format!("{spec}-{spec}") } else { spec }
         }
     }
 
@@ -1031,7 +1190,9 @@ impl Editor {
     pub fn shapes(&self, drawn: Drawn, trail: Drawn) -> Vec<Shape> {
         let mut out = Vec::new();
         // Only what is shown, as each is drawn as many times as it blurs.
-        let shows = |page: usize, r: Rect| self.view.shows_rect_from(self.view.rect_to_world(page, r), drawn, trail);
+        let shows = |page: usize, r: Rect| {
+            self.view.laid_out(page) && self.view.shows_rect_from(self.view.rect_to_world(page, r), drawn, trail)
+        };
         for (i, a) in self.annots.iter().enumerate() {
             if self.editing == Some(i) {
                 continue;
@@ -1098,7 +1259,7 @@ impl Editor {
             Mode::Insert => "-- INSERT -- (Esc to finish)".into(),
             Mode::Normal => String::new(),
         };
-        let page = if self.text.is_valid(self.cursor) { self.cursor.page } else { self.view.current_page() };
+        let page = self.page();
         let pending = format!("{}{}", self.count.map(|c| c.to_string()).unwrap_or_default(), self.pending);
         let right = format!(
             "{pending:>4}  {}  {}/{}  {:.0}%{}",
@@ -1205,6 +1366,277 @@ mod tests {
         assert_eq!(e.cursor, Pos { page: 1, idx: 0 });
         keys(&mut e, "gg");
         assert_eq!(e.cursor, Pos { page: 0, idx: 0 });
+    }
+
+    #[test]
+    fn layouts_keep_the_cursor_where_it_is_on_screen() {
+        let mut e = editor_pages(&[true, true, true]);
+        keys(&mut e, "J");
+        let on_screen = |e: &Editor| e.cursor_world().unwrap().center() - e.view.center;
+        let (cursor, at) = (e.cursor, on_screen(&e));
+        keys(&mut e, ":layout h\n");
+        assert_eq!((e.cursor, e.view.layout()), (cursor, &Layout::horizontal(3)));
+        assert!((on_screen(&e) - at).length() < 1e-3, "{:?} {at:?}", on_screen(&e));
+        keys(&mut e, ":layout\n");
+        assert_eq!(e.message, "layout: horizontal");
+        keys(&mut e, ":layout 2\n");
+        assert_eq!(e.view.layout(), &Layout::columns(3, 2));
+        keys(&mut e, ":layout\n");
+        assert_eq!(e.message, "layout: 2 columns");
+        keys(&mut e, ":layout x\n");
+        assert_eq!((e.view.layout(), e.message.as_str()), (&Layout::columns(3, 2), "layout: not a page: x"));
+        keys(&mut e, ":layout 3 | 1-2\n:layout\n");
+        assert_eq!(e.message, "layout: 3 | 1-2");
+        keys(&mut e, ":layout v\n");
+        assert_eq!(e.view.layout(), &Layout::vertical(3));
+    }
+
+    #[test]
+    fn layouts_written_read_back_as_they_are() {
+        let mut e = editor_pages(&[true; 4]);
+        for spec in ["3-3", "4 | 1-3", "_ 2 | 1", "2-1 4", "v", "h", "3"] {
+            keys(&mut e, &format!(":layout {spec}\n:layout\n"));
+            let (layout, written) = (e.view.layout().clone(), e.message.replace("layout: ", ""));
+            keys(&mut e, &format!(":layout v\n:layout {written}\n"));
+            assert_eq!(e.view.layout(), &layout, "{spec} written as {written}");
+        }
+    }
+
+    #[test]
+    fn scrolled_sideways_the_cursor_stays_on_screen_at_any_zoom() {
+        // A short line, and further down one across the page.
+        let long = "x".repeat(90);
+        let mut e = editor_with(&[("ab", 50.0, 100.0), (&long, 50.0, 150.0)]);
+        keys(&mut e, ":zoom 300\n");
+        for k in ["zL", "zL", "zl", "zH", "zh", "zH"] {
+            keys(&mut e, k);
+            assert!(e.view.viewport().contains(e.cursor_world().unwrap().center()), "{k}");
+        }
+    }
+
+    #[test]
+    fn pages_side_by_side_are_gone_to_and_scrolled_to() {
+        let mut e = editor_pages(&[true, true, true]);
+        keys(&mut e, ":layout h\n");
+        // Motions keep to the order of pages.
+        keys(&mut e, "G");
+        assert_eq!(e.cursor.page, 2);
+        assert!(e.view.shows(2) && !e.view.shows(0));
+        keys(&mut e, "2K");
+        assert!(e.view.shows(0) && !e.view.shows(2));
+        // Scrolled sideways, the cursor stays on screen.
+        keys(&mut e, "zLzLzL");
+        assert!(!e.view.shows(0));
+        assert!(e.view.viewport().contains(e.cursor_world().unwrap().center()));
+        let center = e.view.center;
+        keys(&mut e, "zh");
+        assert_eq!(e.view.center, center - Vec2::new(36.0, 0.0));
+    }
+
+    #[test]
+    fn pages_left_out_are_gone_past() {
+        let mut e = editor_pages(&[true, true, true, true]);
+        keys(&mut e, "J");
+        // The cursor on a page left out goes to the next one laid out.
+        keys(&mut e, ":layout 1 3-4\n");
+        assert_eq!(e.cursor, Pos { page: 2, idx: 0 });
+        assert!(!e.view.laid_out(1) && e.view.shows(2));
+        keys(&mut e, "K");
+        assert_eq!(e.cursor.page, 0);
+        keys(&mut e, "J");
+        assert_eq!(e.cursor.page, 2);
+        // Text does not read on across them.
+        keys(&mut e, "gg}}");
+        assert_eq!(e.cursor, e.text.last_until(0).unwrap());
+        keys(&mut e, "J");
+        keys(&mut e, "{{");
+        assert_eq!(e.cursor, Pos { page: 2, idx: 0 });
+        keys(&mut e, ":2\n");
+        assert_eq!(e.cursor, Pos { page: 2, idx: 0 });
+        keys(&mut e, "2gg");
+        assert_eq!(e.cursor, Pos { page: 2, idx: 0 });
+        // Or with none after it, the one before.
+        keys(&mut e, "G:layout 1-3\n");
+        assert_eq!(e.cursor.page, 2);
+        assert_eq!(e.cursor, e.text.last_until(2).unwrap());
+        keys(&mut e, "/alpha\n");
+        assert_eq!(e.cursor, Pos { page: 0, idx: 0 });
+        keys(&mut e, ":layout v\n");
+        assert!(e.view.laid_out(1) && e.text.is_valid(Pos { page: 1, idx: 0 }));
+    }
+
+    #[test]
+    fn layouts_hiding_the_cursor_wait_for_the_text_after_it() {
+        // As when :layout is typed before the text of the pages after the
+        // cursor is read.
+        let mut e = Editor::default();
+        let page = PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+        e.open(vec![page; 4], vec![], Vec2::new(624.0, 400.0));
+        e.set_text(0, sample_text());
+        e.set_text(1, sample_text());
+        keys(&mut e, "J:layout 1 | 3-\n");
+        assert!(e.view.shows(2) && !e.text.is_valid(e.cursor));
+        e.set_text(2, PageText::default());
+        e.set_text(3, sample_text());
+        assert_eq!(e.cursor, Pos { page: 3, idx: 0 });
+    }
+
+    #[test]
+    fn selections_stop_short_of_hidden_pages() {
+        let mut e = editor_pages(&[true, true, true, true]);
+        keys(&mut e, ":layout 1 3 | 4\nvJ");
+        let first = Pos { page: 0, idx: 0 };
+        assert_eq!((e.cursor, e.message.as_str()), (first, "a page between is hidden"));
+        e.key(Key::Ctrl('w'));
+        keys(&mut e, "l");
+        assert_eq!(e.cursor, first);
+        keys(&mut e, "/alpha\n");
+        assert_eq!(e.cursor, first);
+        keys(&mut e, "G");
+        assert_eq!(e.cursor, first);
+        // Across pages shown one after the other, it reads on.
+        let effects = keys(&mut e, "\x1bggJvJ$y");
+        let Some(Effect::Yank(text)) = effects.last() else { panic!("{effects:?}") };
+        assert_eq!(text, "alpha beta gamma delta epsilon alpha beta gamma");
+    }
+
+    #[test]
+    fn selections_refused_leave_the_view_where_it_was() {
+        let mut e = editor_pages(&[true, true, true, true]);
+        keys(&mut e, ":layout 1 3 | 4\nv");
+        let (first, center) = (e.cursor, e.view.center);
+        keys(&mut e, "J");
+        assert_eq!((e.cursor, e.view.center), (first, center));
+        // Where a search began, not where it showed the match.
+        keys(&mut e, "/alpha");
+        assert_ne!(e.view.center, center);
+        keys(&mut e, "\n");
+        assert_eq!((e.cursor, e.view.center), (first, center));
+        // Scrolled down to text on the page after the one hidden, it stays,
+        // rather than going back to the cursor.
+        for _ in 0..10 {
+            let y = e.view.center.y;
+            e.key(Key::Ctrl('d'));
+            assert!(e.view.center.y <= y, "{y} to {}", e.view.center.y);
+        }
+        assert_eq!((e.cursor, e.message.as_str()), (first, "a page between is hidden"));
+    }
+
+    #[test]
+    fn searches_typed_on_keep_to_a_match_after_a_hidden_page() {
+        let mut e = editor_pages(&[true, true, true]);
+        keys(&mut e, ":layout 1 3\n/alp");
+        assert_eq!(e.preview.map(|m| m.0), Some(Pos { page: 2, idx: 0 }));
+        e.key(Key::Ctrl('g'));
+        e.key(Key::Ctrl('t'));
+        keys(&mut e, "h");
+        assert_eq!(e.preview.map(|m| m.0), Some(Pos { page: 2, idx: 0 }));
+    }
+
+    #[test]
+    fn goes_to_the_page_beside_at_the_same_place() {
+        let mut e = editor_pages(&[true, true, true, true]);
+        let beside = |e: &mut Editor, k: char| {
+            e.key(Key::Ctrl('w'));
+            assert!(e.status().1.contains("^W"));
+            e.key(Key::Char(k));
+        };
+        keys(&mut e, ":layout 1 3 | 2 4\nw");
+        let at = e.cursor.idx;
+        for (k, page) in [('l', 2), ('j', 3), ('h', 1), ('k', 0), ('h', 0), ('k', 0)] {
+            beside(&mut e, k);
+            assert_eq!(e.cursor, Pos { page, idx: at }, "{k}");
+            assert!(e.view.viewport().contains(e.cursor_world().unwrap().center()));
+        }
+        // With a count, as far as there are pages.
+        keys(&mut e, "3");
+        beside(&mut e, 'j');
+        assert_eq!(e.cursor.page, 1);
+        keys(&mut e, "v");
+        beside(&mut e, 'l');
+        assert_eq!((e.mode, e.anchor.page, e.cursor.page), (Mode::Visual { line: false }, 1, 3));
+    }
+
+    #[test]
+    fn goes_beside_to_the_same_place_on_pages_from_other_corners() {
+        // As pages whose media boxes start elsewhere than at 0, 0 are.
+        let mut e = Editor::default();
+        let origins = [Vec2::ZERO, Vec2::new(100.0, 50.0)];
+        let pages = origins.map(|origin| PageInfo { size: Vec2::new(600.0, 800.0), origin });
+        e.open(pages.to_vec(), vec![], Vec2::new(624.0, 400.0));
+        for (page, origin) in origins.into_iter().enumerate() {
+            let mut text = sample_text();
+            for g in &mut text.glyphs {
+                let q = g.quad;
+                g.quad = Quad { ul: q.ul + origin, ur: q.ur + origin, ll: q.ll + origin, lr: q.lr + origin };
+            }
+            e.set_text(page, text);
+        }
+        keys(&mut e, ":layout h\nw");
+        e.key(Key::Ctrl('w'));
+        e.key(Key::Char('l'));
+        assert_eq!(e.cursor, Pos { page: 1, idx: 6 });
+    }
+
+    #[test]
+    fn goes_on_beside_a_page_with_no_text() {
+        // On screen alone at 100%, or with the others at 30%.
+        for zoom in [100, 30] {
+            let mut e = editor_pages(&[true, false, true]);
+            keys(&mut e, &format!(":layout h\n:zoom {zoom}\n"));
+            let beside = |e: &mut Editor, k: char| {
+                e.key(Key::Ctrl('w'));
+                e.key(Key::Char(k));
+                (e.cursor.page, (0..3).filter(|&p| e.view.shows(p)).collect::<Vec<_>>())
+            };
+            let (cursor, shown) = beside(&mut e, 'l');
+            assert_eq!(cursor, 0, "{zoom}");
+            assert!(shown.contains(&1), "{zoom}: {shown:?}");
+            assert_eq!(beside(&mut e, 'l').0, 2, "{zoom}");
+            beside(&mut e, 'h');
+            assert_eq!(beside(&mut e, 'h').0, 0, "{zoom}");
+        }
+    }
+
+    #[test]
+    fn fits_the_page_of_the_cursor_or_the_layout() {
+        let mut e = editor_pages(&[true, true, true]);
+        keys(&mut e, ":layout h\nJzw");
+        let (page, view) = (e.view.page_rect(1), e.view.viewport());
+        assert!(page.min.x > view.min.x && page.max.x < view.max.x);
+        keys(&mut e, "zP");
+        assert!((0..3).all(|p| e.view.viewport().contains(e.view.page_rect(p).center())));
+        keys(&mut e, "zp");
+        let (page, view) = (e.view.page_rect(1), e.view.viewport());
+        assert!(page.min.cmpgt(view.min).all() && page.max.cmplt(view.max).all());
+        keys(&mut e, "zW");
+        assert!(e.view.shows(0) && e.view.shows(2));
+    }
+
+    #[test]
+    fn a_document_of_no_pages_takes_any_key() {
+        let mut e = editor_pages(&[]);
+        for k in ["zw", "zp", "zW", "zP", "zh", "zL", "J", "K", "gg", "3gg", "G", "H", "w", "v", "\x1b", "/a\n"] {
+            keys(&mut e, k);
+        }
+        for k in [Key::Ctrl('d'), Key::Ctrl('e'), Key::Ctrl('w'), Key::Char('l')] {
+            e.key(k);
+        }
+        for spec in ["v", "h", "2", "-", "1", ""] {
+            keys(&mut e, &format!(":1\n:layout {spec}\n"));
+        }
+        assert_eq!(e.message, "layout: vertical");
+        keys(&mut e, ":layout -\n");
+        assert_eq!(e.message, "layout: no pages");
+    }
+
+    #[test]
+    fn fitting_a_layout_too_large_to_fit_keeps_the_cursor_on_screen() {
+        // 34 pages side by side are wider than the screen at 10%.
+        let mut e = editor_pages(&[true; 34]);
+        keys(&mut e, ":layout h\nzP");
+        assert_eq!(e.view.zoom, crate::view::MIN_ZOOM);
+        assert!(e.view.viewport().contains(e.cursor_world().unwrap().center()));
     }
 
     #[test]
@@ -1446,6 +1878,24 @@ mod tests {
         // typed.
         keys(&mut e, "?gamma\x1b");
         assert_eq!(current_match(&e), [1]);
+    }
+
+    #[test]
+    fn the_cursor_goes_to_the_text_on_screen_once_read() {
+        // As when the view is scrolled down from a first page with no text
+        // before the text after it is read.
+        for (text, at) in [(true, Pos { page: 2, idx: 0 }), (false, Pos { page: 1, idx: 28 })] {
+            let mut e = Editor::default();
+            let page = PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+            e.open(vec![page; 3], vec![], Vec2::new(624.0, 400.0));
+            e.view.place(e.view.page_top(2), 0.0);
+            e.set_text(0, PageText::default());
+            e.set_text(1, sample_text());
+            assert!(!e.text.is_valid(e.cursor));
+            // Or with none there, to the text before it.
+            e.set_text(2, if text { sample_text() } else { PageText::default() });
+            assert_eq!(e.cursor, at);
+        }
     }
 
     #[test]
