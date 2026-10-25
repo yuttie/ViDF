@@ -78,6 +78,10 @@ pub struct Editor {
     /// Column kept by `j` and `k`, valid while the cursor stays where they
     /// left it.
     sticky_x: Option<(Pos, f32)>,
+    /// The page with no text that ^W last went to, which the cursor could
+    /// not, and the cursor then: the next ^W goes on from there while the
+    /// cursor stays and the page is shown.
+    beside: Option<(usize, Pos)>,
     anchor: Pos,
     pub mode: Mode,
     pending: String,
@@ -570,9 +574,16 @@ impl Editor {
     /// Moves the cursor to the page `rows` down and `cols` right of its
     /// own in the layout, to the text nearest to where it was on its page,
     /// so that pages side by side compare. To a page with no text, only
-    /// the view goes.
+    /// the view goes, and the next ^W goes on from there; with the cursor
+    /// off screen, it goes from the page on screen.
     fn to_page_beside(&mut self, rows: isize, cols: isize) {
-        let Some(page) = self.view.layout().beside(self.page(), rows, cols) else { return };
+        let on_screen = self.cursor_world().is_some_and(|r| self.view.viewport().contains(r.center()));
+        let from = match self.beside {
+            Some((page, cursor)) if cursor == self.cursor && self.view.shows(page) => page,
+            _ if on_screen => self.cursor.page,
+            _ => self.view.current_page(),
+        };
+        let Some(page) = self.view.layout().beside(from, rows, cols) else { return };
         let at = self.text.glyph(self.cursor).map(|g| g.quad.center());
         let first = self.text.first_from(page).filter(|p| p.page == page);
         match at.and_then(|at| self.text.nearest(page, at)).or(first) {
@@ -580,7 +591,10 @@ impl Editor {
                 self.cursor = p;
                 self.follow_cursor();
             }
-            None => self.view.show_page(page),
+            None => {
+                self.view.show_page(page);
+                self.beside = Some((page, self.cursor));
+            }
         }
     }
 
@@ -1458,6 +1472,26 @@ mod tests {
         keys(&mut e, "v");
         beside(&mut e, 'l');
         assert_eq!((e.mode, e.anchor.page, e.cursor.page), (Mode::Visual { line: false }, 1, 3));
+    }
+
+    #[test]
+    fn goes_on_beside_a_page_with_no_text() {
+        // On screen alone at 100%, or with the others at 30%.
+        for zoom in [100, 30] {
+            let mut e = editor_pages(&[true, false, true]);
+            keys(&mut e, &format!(":layout h\n:zoom {zoom}\n"));
+            let beside = |e: &mut Editor, k: char| {
+                e.key(Key::Ctrl('w'));
+                e.key(Key::Char(k));
+                (e.cursor.page, (0..3).filter(|&p| e.view.shows(p)).collect::<Vec<_>>())
+            };
+            let (cursor, shown) = beside(&mut e, 'l');
+            assert_eq!(cursor, 0, "{zoom}");
+            assert!(shown.contains(&1), "{zoom}: {shown:?}");
+            assert_eq!(beside(&mut e, 'l').0, 2, "{zoom}");
+            beside(&mut e, 'h');
+            assert_eq!(beside(&mut e, 'h').0, 0, "{zoom}");
+        }
     }
 
     #[test]
