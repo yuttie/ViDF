@@ -254,7 +254,8 @@ impl View {
     /// as fits.
     pub fn show_page(&mut self, page: usize) {
         let r = self.page_rect(page);
-        let gap = PAGE_GAP * self.zoom;
+        // With the gap beside it, as much of that as fits.
+        let gap = (PAGE_GAP * self.zoom).min((self.size.x - r.width()) / 2.0).max(0.0);
         let (lo, hi) = (r.min.x - gap, r.max.x + gap);
         let view = self.viewport();
         self.center.x += if hi - lo <= self.size.x {
@@ -555,9 +556,21 @@ mod tests {
         // Wider than the screen, it fills it from the side it comes in.
         v.set_zoom(2.0);
         v.show_page(0);
-        assert!((v.viewport().max.x - (v.page_rect(0).max.x + PAGE_GAP * 2.0)).abs() < 1e-3);
+        assert!((v.viewport().max.x - v.page_rect(0).max.x).abs() < 1e-3);
         v.show_page(1);
-        assert!((v.viewport().min.x - (v.page_rect(1).min.x - PAGE_GAP * 2.0)).abs() < 1e-3);
+        assert!((v.viewport().min.x - v.page_rect(1).min.x).abs() < 1e-3);
+    }
+
+    #[test]
+    fn showing_a_page_that_fits_shows_all_of_it_at_any_zoom() {
+        // Only the gaps beside it at the zoom do not fit.
+        let mut v = wide_view();
+        v.set_layout(Layout::horizontal(3));
+        for page in [2, 0, 1] {
+            v.show_page(page);
+            let (r, view) = (v.page_rect(page), v.viewport());
+            assert!(r.min.x >= view.min.x && r.max.x <= view.max.x, "{page}: {r:?} {view:?}");
+        }
     }
 
     #[test]
