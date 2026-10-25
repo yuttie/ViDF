@@ -43,6 +43,17 @@ const HELP_KEYS: Color32 = Color32::from_rgb(128, 191, 255);
 const BLUR_STEP: f32 = 2.0;
 /// Most times pages are drawn in a frame to blur them.
 const MAX_BLUR_SAMPLES: usize = 32;
+/// Most times what is over the pages and the cursor are drawn in a frame
+/// to blur them. Each time is so faint that its opacity and colour round
+/// off in 8 bits: drawn 32 times, they show up to 23 levels of 255 off
+/// over grey, and the faint orange of matches as yellow, but at most 5
+/// levels off drawn 8 times.
+const MAX_OVERLAY_SAMPLES: usize = 8;
+/// Most times highlights are drawn in a frame to blur them. Each time
+/// multiplies by a root of the colour, which in 8 bits rounds back to what
+/// was there where that is dark: at 32 times, below 137 of 255 the tint of
+/// a 0.89 channel is lost, but at 4 times only below 17, at most 2 levels.
+const MAX_HIGHLIGHT_SAMPLES: usize = 4;
 /// Opacity of the cursor's streak next to it, to the cursor's own.
 const STREAK_OPACITY: f32 = 0.4;
 
@@ -457,9 +468,12 @@ impl Viewer {
             + (trail.scale / drawn.scale - 1.0).abs() * area.size().length() / 2.0;
         let count = |span: f32| ((span * ppp / BLUR_STEP).ceil() as usize).clamp(1, MAX_BLUR_SAMPLES);
         let samples = count(span);
-        // How the viewport is drawn each time.
-        let times: Vec<Drawn> = (0..samples).map(|k| drawn.lerp(trail, k as f32 / samples as f32)).collect();
-        for (k, &d) in times.iter().enumerate() {
+        // How the viewport is drawn each of `n` times along the blur.
+        let times = |n: usize| -> Vec<Drawn> { (0..n).map(|k| drawn.lerp(trail, k as f32 / n as f32)).collect() };
+        let page_times = times(samples);
+        let overlay_times = times(samples.min(MAX_OVERLAY_SAMPLES));
+        let highlight_times = times(samples.min(MAX_HIGHLIGHT_SAMPLES));
+        for (k, &d) in page_times.iter().enumerate() {
             // Each time over the ones before by 1/(k+1), so all weigh the same.
             let tint = Color32::WHITE.gamma_multiply(1.0 / (k + 1) as f32);
             let to_screen = screen(d);
@@ -491,10 +505,11 @@ impl Viewer {
         };
         shapes.sort_by(|a, b| z(a).total_cmp(&z(b)));
         // Highlights next to each other in drawing order are drawn at once.
-        let mut highlights = Highlights::times(samples as u32);
+        let mut highlights = Highlights::times(highlight_times.len() as u32);
         for shape in &shapes {
-            if !matches!(shape, Shape::Highlight { .. }) && !highlights.is_empty() {
-                let done = std::mem::replace(&mut highlights, Highlights::times(samples as u32));
+            let highlight = matches!(shape, Shape::Highlight { .. });
+            if !highlight && !highlights.is_empty() {
+                let done = std::mem::replace(&mut highlights, Highlights::times(highlight_times.len() as u32));
                 painter.add(done.shape(painter.clip_rect()));
             }
             // Text is laid out once, at the view's zoom, and scaled each time:
@@ -508,9 +523,10 @@ impl Viewer {
                 _ => None,
             };
             // Each shape is blurred with the pages.
+            let times = if highlight { &highlight_times } else { &overlay_times };
             for (k, &d) in times.iter().enumerate() {
                 let to_page = |page: usize, p: Vec2| screen(d)(view.to_world(page, p));
-                let fade = |[r, g, b, a]: [f32; 4]| color([r, g, b, blur_alpha(a, k, samples)]);
+                let fade = |[r, g, b, a]: [f32; 4]| color([r, g, b, blur_alpha(a, k, times.len())]);
                 match shape {
                     Shape::Highlight { page, quad, color, .. } => {
                         highlights.push([quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(*page, p)), *color);
@@ -531,7 +547,7 @@ impl Viewer {
                         let Some((galley, ink)) = &galley else { continue };
                         let pos = to_page(*page, *at);
                         let mut text = TextShape::new(pos, galley.clone(), *ink)
-                            .with_opacity_factor(blur_alpha(1.0, k, samples));
+                            .with_opacity_factor(blur_alpha(1.0, k, times.len()));
                         if d.scale != 1.0 {
                             // Scaled about where it starts.
                             text.transform(TSTransform::new(pos.to_vec2() * (1.0 - d.scale), d.scale));
@@ -553,8 +569,8 @@ impl Viewer {
             }
             // Each time so faint that where all cover it shows as it would once.
             let [r, g, b, a] = CURSOR;
-            let faint = color([r, g, b, 1.0 - (1.0 - a).powf(1.0 / samples as f32)]);
-            for &d in &times {
+            let faint = color([r, g, b, 1.0 - (1.0 - a).powf(1.0 / overlay_times.len() as f32)]);
+            for &d in &overlay_times {
                 let points = corners.map(screen(d)).to_vec();
                 painter.add(EShape::convex_polygon(points, faint, Stroke::NONE));
             }
@@ -806,10 +822,10 @@ mod tests {
         let drawn = |v: &Viewer| drawn_moving(v, 0.0);
         // The page, both highlights in one callback, then the note.
         assert_eq!(drawn(&v), "rhrrt");
-        // Blurred, each of them every 2 pixels of the 40 moved, the
-        // highlights still at once.
-        let times = |s: &str| s.repeat(20);
-        assert_eq!(drawn_moving(&v, 40.0), format!("{}h{}{}{}", times("r"), times("r"), times("r"), times("t")));
+        // Blurred, the page every 2 pixels of the 40 moved and what is over
+        // it 8 times, the highlights still at once.
+        let over = format!("{}{}{}", "r".repeat(8), "r".repeat(8), "t".repeat(8));
+        assert_eq!(drawn_moving(&v, 40.0), format!("{}h{over}", "r".repeat(20)));
         // Highlights drawn last are drawn too.
         v.ed.annots.remove(1);
         assert_eq!(drawn(&v), "rh");
