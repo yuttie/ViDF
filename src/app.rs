@@ -446,10 +446,11 @@ impl Viewer {
         for ev in events {
             let keys: Vec<Key> = match ev {
                 Event::Text(s) => s.chars().map(Key::Char).collect(),
-                // Composed, the text comes as keys, as if typed.
+                // Composed, the text comes as keys, as if typed, which
+                // gives no line breaks or other control characters.
                 Event::Ime(ImeEvent::Commit(s)) => {
                     self.ed.compose("");
-                    s.chars().map(Key::Char).collect()
+                    s.chars().filter(|c| !c.is_control()).map(Key::Char).collect()
                 }
                 Event::Ime(ImeEvent::Preedit { text, .. }) => {
                     self.blink.reset(ctx.input(|i| i.time));
@@ -989,6 +990,17 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         assert_eq!(frame_with(&mut v, vec![esc]), None);
+    }
+
+    #[test]
+    fn an_input_method_types_no_line_breaks() {
+        // Some commit one, which egui's own text fields drop too.
+        let mut v = viewer_on_a_glyph();
+        v.ed.key(Key::Char('/'));
+        let input = egui::RawInput { events: vec![Event::Ime(ImeEvent::Commit("日本\n".into()))], ..Default::default() };
+        let mut out = egui::Context::default().run_ui(input, |ui| v.keyboard(ui.ctx()));
+        out.textures_delta.clear();
+        assert_eq!(v.ed.status().0, "/日本");
     }
 
     #[test]
