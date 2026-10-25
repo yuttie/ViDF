@@ -1590,7 +1590,7 @@ mod tests {
         assert_eq!(refused(&mut e, ":zoom nan\n"), 1);
         assert_eq!(refused(&mut e, ":clear\n"), 1);
         assert_eq!(refused(&mut e, "\"g:color\n:zoom\n:layout\n"), 0);
-        assert_eq!(refused(&mut e, "veavey"), 0);
+        assert_eq!(refused(&mut e, "vesvey"), 0);
         // Deleted, and back.
         assert_eq!(refused(&mut e, "xu"), 0);
         let before = e.refused;
@@ -1925,7 +1925,7 @@ mod tests {
     #[test]
     fn highlight_undo_redo_clear() {
         let mut e = editor();
-        keys(&mut e, "\"gvea");
+        keys(&mut e, "\"gves");
         assert_eq!(e.annots.len(), 1);
         assert_eq!(e.annots[0].color, PALETTE[1].highlight);
         assert!(e.dirty());
@@ -1934,7 +1934,7 @@ mod tests {
         e.key(Key::Ctrl('r'));
         assert_eq!(e.annots.len(), 1);
         // A selection spanning pages yields one highlight per page.
-        keys(&mut e, "Gvggjea");
+        keys(&mut e, "Gvggjes");
         assert_eq!(e.annots.len(), 3);
         keys(&mut e, ":clear\n");
         assert!(e.annots.is_empty());
@@ -1962,7 +1962,7 @@ mod tests {
     #[test]
     fn recolor_at_cursor_and_in_selection() {
         let mut e = editor();
-        keys(&mut e, "vea\"rihi\x1b");
+        keys(&mut e, "ves\"rihi\x1b");
         assert_eq!(e.color, 3);
         // The note at the cursor, not the highlight under it, and the
         // color for new annotations stays.
@@ -2325,7 +2325,7 @@ mod tests {
     #[test]
     fn changes_made_while_writing_stay_unsaved() {
         let mut e = editor();
-        keys(&mut e, "vea");
+        keys(&mut e, "ves");
         assert_eq!(keys(&mut e, "ZZ"), vec![Effect::Save]);
         let written = e.annots.clone();
         keys(&mut e, "w\"rihi\x1b");
@@ -2349,7 +2349,7 @@ mod tests {
     fn window_close_guards_unsaved_changes() {
         let mut e = editor();
         assert!(e.may_close());
-        keys(&mut e, "vea");
+        keys(&mut e, "ves");
         assert!(!e.may_close());
         assert!(e.status().0.starts_with("unsaved annotations"));
     }
@@ -2358,7 +2358,7 @@ mod tests {
     fn annotation_jumps_land_on_the_annotation() {
         let mut e = editor_with(&[("alpha beta gamma", 50.0, 100.0), ("delta epsilon", 50.0, 112.0)]);
         // Highlight "beta", "gamma" and "delta", which starts a line.
-        keys(&mut e, "wveawveaj0vea");
+        keys(&mut e, "wveswvesj0ves");
         assert_eq!(e.annots.len(), 3);
         keys(&mut e, "gg]a");
         assert_eq!(e.cursor.idx, 6);
@@ -2377,7 +2377,7 @@ mod tests {
     #[test]
     fn annotation_jumps_follow_reading_order() {
         let mut e = editor_with(&[("left top", 50.0, 100.0), ("left lower", 50.0, 500.0), ("right top", 300.0, 100.0)]);
-        keys(&mut e, "/right\nvea/lower\nvea");
+        keys(&mut e, "/right\nves/lower\nves");
         keys(&mut e, "gg]a");
         assert_eq!(e.cursor.idx, 13);
         keys(&mut e, "]a");
@@ -2430,7 +2430,7 @@ mod tests {
     #[test]
     fn selections_extend_to_annotations() {
         let mut e = editor();
-        keys(&mut e, "wwvea");
+        keys(&mut e, "wwves");
         keys(&mut e, "ggv]a");
         assert_eq!((e.mode, e.anchor, e.cursor.idx), (Mode::Visual { line: false }, Pos { page: 0, idx: 0 }, 11));
     }
@@ -2558,7 +2558,7 @@ mod tests {
     fn pastes_never_run_as_keys() {
         let mut e = editor();
         // As keys, x would delete the highlight under the selection.
-        keys(&mut e, "veave");
+        keys(&mut e, "vesve");
         e.paste("xa");
         assert_eq!((e.mode, e.annots.len()), (Mode::Visual { line: false }, 1));
         // As keys, :q would close the overview; its command line takes text.
@@ -2632,7 +2632,7 @@ mod tests {
     #[test]
     fn help_scrolls_and_closes() {
         let mut e = editor();
-        keys(&mut e, "vea");
+        keys(&mut e, "ves");
         let cursor = e.cursor;
         keys(&mut e, ":help\n");
         assert_eq!(e.mode, Mode::Help);
@@ -2686,7 +2686,7 @@ mod tests {
     #[test]
     fn help_takes_commands() {
         let mut e = editor();
-        keys(&mut e, "vea:help\njj:2");
+        keys(&mut e, "ves:help\njj:2");
         // The command line opens over the overview, and Esc goes back to it.
         assert_eq!((e.mode, e.help_shown()), (Mode::Command, true));
         keys(&mut e, "\x1b");
@@ -2707,7 +2707,7 @@ mod tests {
     #[test]
     fn help_shows_messages() {
         let mut e = editor();
-        keys(&mut e, "vea:help\n");
+        keys(&mut e, "ves:help\n");
         // Closing the window is refused while the overview is open, and says why.
         assert!(!e.may_close());
         assert!(e.status().0.starts_with("unsaved annotations"), "{:?}", e.status());
@@ -2719,7 +2719,7 @@ mod tests {
     #[test]
     fn quit_guards_unsaved_changes() {
         let mut e = editor();
-        keys(&mut e, "vea");
+        keys(&mut e, "ves");
         assert!(keys(&mut e, ":q\n").is_empty());
         assert!(keys(&mut e, ":qa\n").is_empty());
         assert_eq!(keys(&mut e, ":q!\n"), vec![Effect::Quit]);

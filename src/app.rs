@@ -1172,7 +1172,7 @@ mod tests {
         // Closing the window, as the window manager asks, with an
         // annotation unsaved.
         v.ed.key(Key::Char('v'));
-        v.ed.key(Key::Char('a'));
+        v.ed.key(Key::Char('s'));
         assert!(!shakes(&mut v, 1.0, false));
         assert!(shakes(&mut v, 1.0, true));
         assert!(v.ed.status().0.starts_with("unsaved annotations"), "{:?}", v.ed.status());
