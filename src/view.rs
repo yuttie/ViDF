@@ -459,12 +459,14 @@ mod tests {
         v.scroll(Vec2::new(0.0, -300.0));
         let mut g = Glide::default();
         g.step(&v, 0.0);
-        let at = v.from_world(v.center);
+        let at = v.from_world(v.center).unwrap();
         v.set_zoom(1.5);
         let d = g.step(&v, 0.0);
         // Drawn as before, the same place at the centre.
         assert!((d.scale - 1.0 / 1.5).abs() < 1e-5);
-        assert_eq!(v.from_world(d.center).map(|a| a.0), at.map(|a| a.0));
+        let (page, point) = v.from_world(d.center).unwrap();
+        assert_eq!(page, at.0);
+        assert!((point - at.1).length() < 1e-2, "{point:?} {:?}", at.1);
         let d = g.step(&v, 0.016);
         assert!(d.scale > 1.0 / 1.5 && d.scale < 1.0);
         let trail = g.trail(d);
@@ -493,6 +495,26 @@ mod tests {
         assert!((reach(d) - 1.5 * v.size.y).abs() < 1e-2, "{}", reach(d));
         let d = g.step(&v, 0.016);
         assert!(reach(d) < 1.5 * v.size.y && reach(g.trail(d)) < 1.5 * v.size.y);
+    }
+
+    #[test]
+    fn glide_zoomed_on_the_way_keeps_the_pages_in_place() {
+        let mut v = view();
+        let mut g = Glide::default();
+        g.step(&v, 0.0);
+        v.scroll(Vec2::new(0.0, -100.0));
+        let d = g.step(&v, 0.016);
+        assert!(g.moving(&v));
+        // Points of the page, from the centre of the screen.
+        let on_screen = |v: &View, d: Drawn| {
+            [Vec2::new(100.0, 150.0), Vec2::new(500.0, 400.0)].map(|p| (v.to_world(0, p) - d.center) * d.scale)
+        };
+        let before = on_screen(&v, d);
+        v.set_zoom(1.5);
+        let after = on_screen(&v, g.step(&v, 0.0));
+        for (a, b) in before.iter().zip(&after) {
+            assert!((*a - *b).length() < 1e-2, "{before:?} {after:?}");
+        }
     }
 
     #[test]
