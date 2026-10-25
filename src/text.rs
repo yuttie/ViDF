@@ -487,7 +487,7 @@ impl DocText {
         self.hits_on(page, &needle)
     }
 
-    /// Matches of a lowercased, non-empty `needle` on `page`, each
+    /// Matches of a folded, non-empty `needle` on `page`, each
     /// starting after the end of the one before.
     fn hits_on(&self, page: usize, needle: &[char]) -> Vec<(Pos, Pos)> {
         let Some(t) = self.page(page) else { return vec![] };
@@ -509,7 +509,7 @@ impl DocText {
                     _ => {}
                 }
             }
-            chars.extend(g.c.to_lowercase().map(|c| Flat { c, glyph: i, optional: false, line_break: false }));
+            chars.extend(g.c.to_lowercase().map(|c| Flat { c: fold(c), glyph: i, optional: false, line_break: false }));
         }
         let mut hits: Vec<(Pos, Pos)> = Vec::new();
         for s in 0..chars.len() {
@@ -541,9 +541,19 @@ struct Flat {
     line_break: bool,
 }
 
-/// `needle` as it is matched: lowercase.
+/// `needle` as it is matched: lowercase and folded.
 fn folded(needle: &str) -> Vec<char> {
-    needle.to_lowercase().chars().collect()
+    needle.to_lowercase().chars().map(fold).collect()
+}
+
+/// Full-width letters, digits and signs as the ASCII ones, and the
+/// ideographic space as a space, so that a search finds either.
+fn fold(c: char) -> char {
+    match c {
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap(),
+        '\u{3000}' => ' ',
+        _ => c,
+    }
 }
 
 /// The end of a match of `needle` that continues at `chars[at]`.
@@ -688,6 +698,13 @@ mod tests {
         // Others still read a space there.
         assert_eq!(d.matches(0, "endnext"), []);
         assert_eq!(d.search(p(0, 0), "end next", true), Some((p(0, 16), p(0, 22))));
+    }
+
+    #[test]
+    fn full_width_letters_match_ascii_ones() {
+        let d = DocText { pages: vec![Some(page(&["ＰＤＦ　ビューア", "a PDF"]))], ..Default::default() };
+        assert_eq!(d.matches(0, "pdf"), [(p(0, 0), p(0, 2)), (p(0, 10), p(0, 12))]);
+        assert_eq!(d.matches(0, "ＰＤＦ ビ"), [(p(0, 0), p(0, 4))]);
     }
 
     #[test]
