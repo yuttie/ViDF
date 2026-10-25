@@ -322,6 +322,73 @@ impl CursorTrail {
     }
 }
 
+/// Seconds the cursor stays shown after a key or a move before it blinks,
+/// then is hidden, then shown, as with Vim's default 'guicursor'.
+const BLINK_WAIT: f64 = 0.7;
+const BLINK_OFF: f64 = 0.4;
+const BLINK_ON: f64 = 0.25;
+/// Seconds at the start of each time hidden or shown that the cursor
+/// fades out or in.
+const BLINK_FADE: f64 = 0.1;
+/// Seconds after a key or a move that the cursor stops blinking, once
+/// next shown in full, and stays shown, as GTK's, so that the viewer
+/// sleeps again.
+const BLINK_TIMEOUT: f64 = 10.0;
+
+/// When the cursor blinks, from the time of the last key or move.
+#[derive(Default)]
+pub struct Blink {
+    /// When it was last reset, and the cursor's corners then.
+    since: f64,
+    at: Option<[Vec2; 4]>,
+}
+
+impl Blink {
+    /// Shows the cursor from `now` on for a while, as after a key.
+    pub fn reset(&mut self, now: f64) {
+        self.since = now;
+    }
+
+    /// How opaque `cursor`, in world positions, is at `now`, from 0 to 1,
+    /// and in how many seconds that changes, if it does: 0 as it fades,
+    /// never while no cursor is shown. A cursor moved, or shown again,
+    /// starts over.
+    pub fn step(&mut self, cursor: Option<[Vec2; 4]>, now: f64) -> (f32, Option<f64>) {
+        if cursor != self.at {
+            self.at = cursor;
+            self.since = now;
+        }
+        if cursor.is_none() {
+            return (1.0, None);
+        }
+        let t = now - self.since - BLINK_WAIT;
+        if t < 0.0 {
+            return (1.0, Some(-t));
+        }
+        let cycle = BLINK_OFF + BLINK_ON;
+        // Ends once shown in full after the timeout, rather than hidden or
+        // fading.
+        let late = BLINK_TIMEOUT - BLINK_WAIT;
+        let stop = late + (BLINK_OFF + BLINK_FADE - late % cycle).max(0.0);
+        if t >= stop {
+            return (1.0, None);
+        }
+        let phase = t % cycle;
+        // Eased at both ends.
+        let ease = |x: f64| (x * x * (3.0 - 2.0 * x)) as f32;
+        let (opacity, next) = if phase < BLINK_FADE {
+            (1.0 - ease(phase / BLINK_FADE), 0.0)
+        } else if phase < BLINK_OFF {
+            (0.0, BLINK_OFF - phase)
+        } else if phase < BLINK_OFF + BLINK_FADE {
+            (ease((phase - BLINK_OFF) / BLINK_FADE), 0.0)
+        } else {
+            (1.0, cycle - phase)
+        };
+        (opacity, Some(next.min(stop - t)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,6 +649,109 @@ mod tests {
         g.step(&v, corners(&v, 50.0, 100.0), 0.0);
         assert_eq!(g.step(&v, None, 0.016), None);
         assert_eq!(g.step(&v, corners(&v, 50.0, 300.0), 0.016), None);
+    }
+
+    #[test]
+    fn cursor_fades_out_and_in_after_a_while() {
+        let v = view();
+        let at = corners(&v, 50.0, 100.0);
+        let mut b = Blink::default();
+        let mut close = |t: f64, opacity: f32, after: f64| {
+            let (o, next) = b.step(at, 1.0 + t);
+            assert!((o - opacity).abs() < 1e-6, "{o} not {opacity} at {t}");
+            assert!((next.unwrap() - after).abs() < 1e-9, "{next:?} not {after} at {t}");
+        };
+        close(0.0, 1.0, BLINK_WAIT);
+        // Repainted each frame as it fades, else when it next does. A
+        // quarter of the way into a fade, eased, it has gone 5/32 of it.
+        close(BLINK_WAIT + BLINK_FADE / 4.0, 1.0 - 5.0 / 32.0, 0.0);
+        close(BLINK_WAIT + BLINK_FADE + 0.05, 0.0, BLINK_OFF - BLINK_FADE - 0.05);
+        close(BLINK_WAIT + BLINK_OFF + BLINK_FADE / 4.0, 5.0 / 32.0, 0.0);
+        close(BLINK_WAIT + BLINK_OFF + BLINK_FADE + 0.05, 1.0, BLINK_ON - BLINK_FADE - 0.05);
+        close(BLINK_WAIT + BLINK_OFF + BLINK_ON + 0.2, 0.0, BLINK_OFF - 0.2);
+    }
+
+    #[test]
+    fn cursor_stops_blinking_once_shown_in_full() {
+        let v = view();
+        let at = corners(&v, 50.0, 100.0);
+        let mut b = Blink::default();
+        b.step(at, 0.0);
+        // Hidden at the timeout, it fades in once more before it stops.
+        let (o, next) = b.step(at, BLINK_TIMEOUT);
+        assert!(o == 0.0 && (next.unwrap() - 0.2).abs() < 1e-9, "{o} {next:?}");
+        let shown = BLINK_TIMEOUT + 0.2 + BLINK_FADE;
+        let (o, next) = b.step(at, shown - BLINK_FADE / 2.0);
+        assert!((o - 0.5).abs() < 1e-6 && next == Some(0.0), "{o} {next:?}");
+        // Stopped from then on, give or take rounding.
+        assert_eq!(b.step(at, shown + 1e-9), (1.0, None));
+        assert_eq!(b.step(at, 1000.0), (1.0, None));
+    }
+
+    #[test]
+    fn cursor_blink_never_jumps_and_wakes_only_to_fade() {
+        let v = view();
+        let at = corners(&v, 50.0, 100.0);
+        // Also 1e6 s, some 12 days, after the viewer started.
+        for start in [0.0, 1e6 + 0.123] {
+            let mut b = Blink::default();
+            b.step(at, start);
+            let dt = 1e-4;
+            let (mut last, mut fading, mut end) = (1.0, 0.0, None);
+            for i in 0..120_000 {
+                let t = i as f64 * dt;
+                let (o, next) = b.step(at, start + t);
+                // Eased, at most 1.5 times as steep as an even fade.
+                assert!((o - last).abs() <= (1.5 * dt / BLINK_FADE) as f32 + 1e-6, "{last} to {o} at {t}");
+                last = o;
+                let Some(n) = next else {
+                    assert_eq!(o, 1.0);
+                    end.get_or_insert(t);
+                    continue;
+                };
+                assert!(end.is_none() && n.is_finite() && n >= 0.0, "{n} at {t}");
+                // Unchanged until it says it changes.
+                let then = Blink { since: b.since, at }.step(at, start + t + n / 2.0).0;
+                assert!((then - o).abs() < 1e-6, "{o} to {then} at {t}");
+                if n == 0.0 {
+                    fading += dt;
+                }
+            }
+            // Fades in once more if hidden or fading at the timeout.
+            let end = end.unwrap();
+            assert!((BLINK_TIMEOUT..=BLINK_TIMEOUT + BLINK_OFF + BLINK_FADE).contains(&end), "{end}");
+            // Repainted each frame only as it fades.
+            let fades = 2.0 * ((end - BLINK_WAIT) / (BLINK_OFF + BLINK_ON)).ceil();
+            assert!(fading <= fades * (BLINK_FADE + dt), "{fading} s fading");
+        }
+    }
+
+    #[test]
+    fn cursor_blink_starts_over_on_a_key_or_a_move() {
+        let v = view();
+        let mut b = Blink::default();
+        let hidden = BLINK_WAIT + BLINK_FADE + 0.05;
+        b.step(corners(&v, 50.0, 100.0), 0.0);
+        assert_eq!(b.step(corners(&v, 50.0, 100.0), hidden).0, 0.0);
+        assert_eq!(b.step(corners(&v, 50.0, 300.0), hidden).0, 1.0);
+        b.reset(20.0);
+        assert_eq!(b.step(corners(&v, 50.0, 300.0), 20.0), (1.0, Some(BLINK_WAIT)));
+        // Shown again after it was hidden, as when Insert mode ends.
+        b.step(None, 30.0);
+        assert_eq!(b.step(corners(&v, 50.0, 300.0), 40.0), (1.0, Some(BLINK_WAIT)));
+    }
+
+    #[test]
+    fn cursor_hidden_asks_for_no_repaints() {
+        let v = view();
+        let mut b = Blink::default();
+        b.step(corners(&v, 50.0, 100.0), 0.0);
+        // Hidden as in Insert mode, where keys still reset it.
+        assert_eq!(b.step(None, 1.0), (1.0, None));
+        b.reset(2.0);
+        for t in [2.0, 2.0 + BLINK_WAIT + BLINK_FADE / 2.0, 2.0 + BLINK_WAIT + BLINK_FADE + 0.05] {
+            assert_eq!(b.step(None, t), (1.0, None));
+        }
     }
 
     #[test]

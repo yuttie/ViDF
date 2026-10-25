@@ -1,9 +1,11 @@
 //! egui front end: draws pages and overlays and feeds keys to the editor.
 //!
-//! egui only repaints on input, when the worker wakes it or while the
-//! view glides or the cursor's streak shrinks, so the viewer sleeps
-//! while nothing happens. Everything over the pages is painted
-//! immediately each frame straight from the editor state.
+//! egui only repaints on input, when the worker wakes it, while the
+//! view glides, the cursor's streak shrinks or the cursor fades in or
+//! out, and when it next starts to fade, so the viewer sleeps while
+//! nothing happens: the cursor blinks only for a while after a key or
+//! a move. Everything over the pages is painted immediately each frame
+//! straight from the editor state.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -17,7 +19,7 @@ use crate::editor::{CURSOR, Editor, Effect, Key, Shape};
 use crate::help::{self, Row};
 use crate::geom::{Rect, Vec2};
 use crate::multiply::{self, Highlights};
-use crate::view::{CursorTrail, Drawn, Glide};
+use crate::view::{Blink, CursorTrail, Drawn, Glide};
 use crate::worker::{self, Request, Response, Waker, Worker};
 
 // Compiles only if the egui-winit that ViDF depends on for the clipboard
@@ -72,6 +74,7 @@ struct Viewer {
     pages: Vec<PageTexture>,
     glide: Glide,
     cursor: CursorTrail,
+    blink: Blink,
     /// Set when the document cannot be opened; reported after the window closes.
     failure: Arc<Mutex<Option<String>>>,
     #[cfg(feature = "e2e")]
@@ -143,6 +146,7 @@ fn open(
                 pages: Vec::new(),
                 glide: Glide::default(),
                 cursor: CursorTrail::default(),
+                blink: Blink::default(),
                 failure: fail,
                 #[cfg(feature = "e2e")]
                 script: e2e::Script::from_env(),
@@ -374,6 +378,7 @@ impl Viewer {
     }
 
     fn press(&mut self, ctx: &egui::Context, k: Key) {
+        self.blink.reset(ctx.input(|i| i.time));
         let fx = self.ed.key(k);
         self.apply(ctx, fx);
     }
@@ -409,6 +414,8 @@ impl Viewer {
                 Event::Copy => vec![Key::Ctrl('c')],
                 Event::Cut => vec![Key::Ctrl('x')],
                 Event::Paste(text) => {
+                    // Typed as a key, it shows the cursor again as a key does.
+                    self.blink.reset(ctx.input(|i| i.time));
                     self.ed.paste(&text);
                     continue;
                 }
@@ -452,8 +459,8 @@ impl Viewer {
 
     /// Draws the pages and what is over them as seen as `drawn`, blurred
     /// from there back to `trail`, and over everything the cursor at its
-    /// corners, blurred with the pages, over the trail it leaves back to
-    /// the corners of its end.
+    /// corners, blurred with the pages and as opaque as it is shown, over
+    /// the trail it leaves back to the corners of its end.
     fn draw_pages(
         &self,
         painter: &egui::Painter,
@@ -461,7 +468,7 @@ impl Viewer {
         ppp: f32,
         drawn: Drawn,
         trail: Drawn,
-        cursor: Option<([Vec2; 4], Option<[Vec2; 4]>)>,
+        cursor: Option<([Vec2; 4], Option<[Vec2; 4]>, f32)>,
     ) {
         let view = &self.ed.view;
         let screen = |d: Drawn| {
@@ -584,7 +591,7 @@ impl Viewer {
         if !highlights.is_empty() {
             painter.add(highlights.shape(painter.clip_rect()));
         }
-        if let Some((corners, end)) = cursor {
+        if let Some((corners, end, shown)) = cursor {
             if let Some(end) = end {
                 let to_screen = screen(drawn);
                 let [r, g, b, a] = CURSOR;
@@ -593,7 +600,7 @@ impl Viewer {
             }
             // Each time so faint that where all cover it shows as it would once.
             let [r, g, b, a] = CURSOR;
-            let faint = color([r, g, b, 1.0 - (1.0 - a).powf(1.0 / overlay_times.len() as f32)]);
+            let faint = color([r, g, b, 1.0 - (1.0 - a * shown).powf(1.0 / overlay_times.len() as f32)]);
             for &d in &overlay_times {
                 let points = corners.map(screen(d)).to_vec();
                 painter.add(EShape::convex_polygon(points, faint, Stroke::NONE));
@@ -656,9 +663,16 @@ impl eframe::App for Viewer {
             let drawn = self.glide.step(&self.ed.view, dt);
             let corners = self.cursor_corners();
             let end = self.cursor.step(&self.ed.view, corners, dt);
-            let cursor = corners.map(|c| (c, end));
+            // The overview of keys all but hides the cursor, which stays shown
+            // under it rather than wake the viewer to blink unseen.
+            let seen = corners.filter(|_| !self.ed.help_shown());
+            let (shown, change) = self.blink.step(seen, ui.input(|i| i.time));
+            let cursor = corners.map(|c| (c, end, shown));
             if self.glide.moving(&self.ed.view) || self.cursor.moving(corners) {
                 ui.ctx().request_repaint();
+            } else if let Some(t) = change {
+                // Each frame as it fades.
+                ui.ctx().request_repaint_after_secs(t as f32);
             }
             let ppp = ui.ctx().pixels_per_point();
             self.draw_pages(&ui.painter_at(area), area, ppp, drawn, self.glide.trail(drawn), cursor);
@@ -800,10 +814,77 @@ mod tests {
             pages: vec![PageTexture::default()],
             glide: Glide::default(),
             cursor: CursorTrail::default(),
+            blink: Blink::default(),
             failure: Arc::default(),
             #[cfg(feature = "e2e")]
             script: None,
         }
+    }
+
+    /// A viewer as `viewer`, 800 by 600, with the cursor on the one glyph
+    /// of its page's text.
+    fn viewer_on_a_glyph() -> Viewer {
+        let mut v = viewer();
+        let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+        v.ed.open(vec![page], Vec::new(), Vec2::new(800.0, 600.0));
+        let p = |x, y| Vec2::new(x, y);
+        let quad = crate::text::Quad { ul: p(50.0, 100.0), ur: p(56.0, 100.0), ll: p(50.0, 110.0), lr: p(56.0, 110.0) };
+        let mut text = crate::text::PageText::default();
+        text.push_line(0, [crate::text::Glyph { c: 'a', quad }]);
+        v.ed.set_text(0, text);
+        v
+    }
+
+    #[test]
+    fn a_paste_shows_the_cursor_again_as_a_key_does() {
+        // egui hands over Ctrl+V as the text pasted, not as a key.
+        let mut v = viewer_on_a_glyph();
+        // On the command line, which takes a paste, while the cursor is
+        // hidden as it blinks.
+        v.ed.key(Key::Char(':'));
+        let corners = v.cursor_corners();
+        let hidden = (0..1000).map(|i| i as f64 / 100.0).find(|&t| v.blink.step(corners, t).0 == 0.0).unwrap();
+        let input = egui::RawInput { time: Some(hidden), events: vec![Event::Paste("1".into())], ..Default::default() };
+        let mut out = egui::Context::default().run_ui(input, |ui| v.keyboard(ui.ctx()));
+        out.textures_delta.clear();
+        assert_eq!(v.ed.status().0, ":1");
+        assert_eq!(v.blink.step(corners, hidden).0, 1.0);
+    }
+
+    #[test]
+    fn the_cursor_blinks_only_where_it_is_seen() {
+        use eframe::App;
+        let mut v = viewer_on_a_glyph();
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        // How long the viewer sleeps after a frame at `time`.
+        let mut sleeps = |v: &mut Viewer, time: f64| {
+            let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0 + STATUS_HEIGHT)));
+            let input = egui::RawInput { screen_rect, time: Some(time), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| v.ui(ui, &mut frame));
+            out.textures_delta.clear();
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        // Some way into a fade, from when the cursor is first shown.
+        let corners = v.cursor_corners();
+        let mut blink = Blink::default();
+        let into_fade = |t: &f64| (0.01..0.99).contains(&blink.step(corners, *t).0);
+        let fading = (0..1000).map(|i| i as f64 / 100.0).find(into_fade).unwrap();
+        // egui repaints at once after its first two frames.
+        for _ in 0..2 {
+            sleeps(&mut v, 0.0);
+        }
+        // Not under the overview of keys, however long after a key.
+        for k in ":help".chars().map(Key::Char).chain([Key::Enter]) {
+            v.press(&ctx, k);
+        }
+        for t in [0.0, fading, 20.0] {
+            assert_eq!(sleeps(&mut v, t), std::time::Duration::MAX, "{t}");
+        }
+        // Closed, it blinks again from then, each frame as it fades.
+        v.press(&ctx, Key::Char('q'));
+        sleeps(&mut v, 20.0);
+        assert_eq!(sleeps(&mut v, 20.0 + fading), std::time::Duration::ZERO);
     }
 
     #[test]
@@ -1087,6 +1168,9 @@ mod e2e {
         let cursor = v.cursor_corners();
         let Some(script) = &mut v.script else { return };
         ctx.request_repaint();
+        // Never blinks, so that a shot shows the cursor however long the
+        // keys take to settle.
+        v.blink.reset(ctx.input(|i| i.time));
         let settled = v.opened
             && v.ed.text.pages.iter().all(Option::is_some)
             && v.pages.iter().all(|p| p.requested.is_none())
