@@ -349,12 +349,16 @@ impl Blink {
     }
 
     /// How opaque `cursor`, in world positions, is at `now`, from 0 to 1,
-    /// and in how many seconds that changes, if it does: 0 as it fades.
-    /// A cursor moved, or shown again, starts over.
+    /// and in how many seconds that changes, if it does: 0 as it fades,
+    /// never while no cursor is shown. A cursor moved, or shown again,
+    /// starts over.
     pub fn step(&mut self, cursor: Option<[Vec2; 4]>, now: f64) -> (f32, Option<f64>) {
         if cursor != self.at {
             self.at = cursor;
             self.since = now;
+        }
+        if cursor.is_none() {
+            return (1.0, None);
         }
         let t = now - self.since - BLINK_WAIT;
         if t < 0.0 {
@@ -694,6 +698,19 @@ mod tests {
         // Shown again after it was hidden, as when Insert mode ends.
         b.step(None, 30.0);
         assert_eq!(b.step(corners(&v, 50.0, 300.0), 40.0), (1.0, Some(BLINK_WAIT)));
+    }
+
+    #[test]
+    fn cursor_hidden_asks_for_no_repaints() {
+        let v = view();
+        let mut b = Blink::default();
+        b.step(corners(&v, 50.0, 100.0), 0.0);
+        // Hidden as in Insert mode, where keys still reset it.
+        assert_eq!(b.step(None, 1.0), (1.0, None));
+        b.reset(2.0);
+        for t in [2.0, 2.0 + BLINK_WAIT + BLINK_FADE / 2.0, 2.0 + BLINK_WAIT + BLINK_FADE + 0.05] {
+            assert_eq!(b.step(None, t), (1.0, None));
+        }
     }
 
     #[test]
