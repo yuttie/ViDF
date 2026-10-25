@@ -393,8 +393,9 @@ impl Editor {
         if follow {
             self.follow_cursor();
         }
-        // Those that go to a place, as `0` and `G` do, are there already.
-        let to_place = matches!(k, Key::Char('0' | '^' | '$' | 'G' | 'H' | 'M' | 'L'));
+        // Those that go to a place, as `0`, `G` and `n` do, are there
+        // already.
+        let to_place = matches!(k, Key::Char('0' | '^' | '$' | 'G' | 'H' | 'M' | 'L' | 'n' | 'N'));
         if !to_place && (self.cursor, self.view.center, self.view.zoom) == before {
             self.refused += 1;
         }
@@ -419,7 +420,7 @@ impl Editor {
         self.go_to_match(needle, found);
     }
 
-    /// Ends a search at the match found.
+    /// Ends a search at the match found, or refused, with none.
     fn go_to_match(&mut self, needle: &str, found: Option<(Pos, Pos)>) {
         self.matches_shown = true;
         self.changed();
@@ -428,7 +429,10 @@ impl Editor {
                 self.cursor = a;
                 self.message = format!("/{needle}");
             }
-            None => self.message = format!("pattern not found: {needle}"),
+            None => {
+                self.message = format!("pattern not found: {needle}");
+                self.refused += 1;
+            }
         }
     }
 
@@ -1004,7 +1008,12 @@ impl Editor {
                         let needle = if line.is_empty() {
                             match &self.last_search {
                                 Some((s, _)) => s.clone(),
-                                None => return,
+                                // As with n.
+                                None => {
+                                    self.message = "no previous search".into();
+                                    self.refused += 1;
+                                    return;
+                                }
                             }
                         } else {
                             line
@@ -1385,21 +1394,36 @@ mod tests {
         assert_eq!(e.cursor, Pos { page: 0, idx: 0 });
     }
 
+    /// How many times the keys typed are refused.
+    fn refused(e: &mut Editor, s: &str) -> u64 {
+        let before = e.refused;
+        keys(e, s);
+        e.refused - before
+    }
+
     #[test]
     fn motions_going_nowhere_are_refused() {
         let mut e = editor();
-        let refused = |e: &mut Editor, s: &str| {
-            let before = e.refused;
-            keys(e, s);
-            e.refused - before
-        };
         assert_eq!(refused(&mut e, "h"), 1);
         assert_eq!(refused(&mut e, "l"), 0);
         // Already where they go.
         assert_eq!(refused(&mut e, "00gg"), 0);
         assert_eq!(refused(&mut e, "n]a"), 2);
-        assert_eq!(refused(&mut e, "/nowhere\nn"), 1);
+        assert_eq!(refused(&mut e, "/nowhere\nn"), 2);
         assert_eq!(refused(&mut e, "G$l"), 1);
+    }
+
+    #[test]
+    fn searches_are_refused_only_finding_nothing() {
+        let mut e = editor_pages(&[true]);
+        assert_eq!(refused(&mut e, "/\n"), 1);
+        assert_eq!(e.message, "no previous search");
+        // Around to the one match, at the cursor, and with the matches
+        // hidden, shown again.
+        assert_eq!(refused(&mut e, "/gamma\nn:noh\nN"), 0);
+        assert_eq!((e.cursor, e.matches_shown), (Pos { page: 0, idx: 11 }, true));
+        assert_eq!(refused(&mut e, "?nowhere\n?\n"), 2);
+        assert_eq!(e.message, "pattern not found: nowhere");
     }
 
     #[test]
