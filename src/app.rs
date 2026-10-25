@@ -1095,6 +1095,9 @@ mod e2e {
         let cursor = v.cursor_corners();
         let Some(script) = &mut v.script else { return };
         ctx.request_repaint();
+        // Never blinks, so that a shot shows the cursor however long the
+        // keys take to settle.
+        v.blink.reset(ctx.input(|i| i.time));
         let settled = v.opened
             && v.ed.text.pages.iter().all(Option::is_some)
             && v.pages.iter().all(|p| p.requested.is_none())
