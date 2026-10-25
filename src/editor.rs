@@ -1207,8 +1207,9 @@ impl Editor {
             },
             "layout" => self.set_layout(arg),
             "zoom" => match arg.trim_end_matches('%').parse::<f32>() {
-                Ok(z) => self.zoom(z / 100.0 / self.view.zoom),
-                Err(_) => {
+                // NaN parses too, but would panic laying the view out.
+                Ok(z) if !z.is_nan() => self.zoom(z / 100.0 / self.view.zoom),
+                _ => {
                     self.message = format!("zoom: {:.0}%", self.view.zoom * 100.0);
                     if !arg.is_empty() {
                         self.refused += 1;
@@ -1545,6 +1546,7 @@ mod tests {
         assert_eq!(refused(&mut e, ":nope\n"), 1);
         assert_eq!(refused(&mut e, ":color nope\n"), 1);
         assert_eq!(refused(&mut e, ":zoom nope\n"), 1);
+        assert_eq!(refused(&mut e, ":zoom nan\n"), 1);
         assert_eq!(refused(&mut e, ":clear\n"), 1);
         assert_eq!(refused(&mut e, "\"g:color\n:zoom\n:layout\n"), 0);
         assert_eq!(refused(&mut e, "veavey"), 0);
