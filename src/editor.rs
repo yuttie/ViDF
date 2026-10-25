@@ -560,7 +560,7 @@ impl Editor {
             return;
         }
         match k {
-            Key::Char(c @ ('g' | 'z' | ']' | '[' | '"' | 'd' | 'Z' | 'f' | 'F' | 't' | 'T')) => {
+            Key::Char(c @ ('g' | 'z' | ']' | '[' | '"' | 'c' | 'd' | 'Z' | 'f' | 'F' | 't' | 'T')) => {
                 self.pending.push(c);
                 return;
             }
@@ -648,6 +648,20 @@ impl Editor {
                 Some(i) => {
                     self.color = i;
                     self.message = format!("color: {}", PALETTE[i].name);
+                }
+                None => self.fail(format!("no color '{c}'")),
+            },
+            ("c", Key::Char(c)) => match swatch_by_key(c) {
+                Some(i) => {
+                    let hit = match self.selecting() {
+                        Some(_) => {
+                            let (a, b) = self.selection();
+                            self.mode = Mode::Normal;
+                            self.annots_touching(a, b)
+                        }
+                        None => self.annots_at(self.cursor).into_iter().take(1).collect(),
+                    };
+                    self.recolor(hit, i);
                 }
                 None => self.fail(format!("no color '{c}'")),
             },
@@ -776,7 +790,7 @@ impl Editor {
             Key::Char('o') => std::mem::swap(&mut self.anchor, &mut self.cursor),
             Key::Char('/') => self.start_line(Mode::Search { forward: true }),
             Key::Char('?') => self.start_line(Mode::Search { forward: false }),
-            Key::Char(c @ ('g' | 'z' | ']' | '[' | '"' | 'f' | 'F' | 't' | 'T')) => {
+            Key::Char(c @ ('g' | 'z' | ']' | '[' | '"' | 'c' | 'f' | 'F' | 't' | 'T')) => {
                 // The count is for the key that completes it, as in `3gg`.
                 self.pending.push(c);
                 return;
@@ -884,6 +898,29 @@ impl Editor {
         }
         self.message = format!("deleted {n} annotation{}", if n == 1 { "" } else { "s" });
         self.changed();
+    }
+
+    /// Gives annotations the swatch `i`: highlights its highlight, notes
+    /// its ink.
+    fn recolor(&mut self, idx: Vec<usize>, i: usize) {
+        if idx.is_empty() {
+            self.fail("no annotation here");
+            return;
+        }
+        let color = |a: &Annot| match a.kind {
+            AnnotKind::Highlight { .. } => PALETTE[i].highlight,
+            AnnotKind::Note { .. } => PALETTE[i].ink,
+        };
+        let n = idx.len();
+        // No step to undo when nothing changes.
+        if idx.iter().any(|&j| self.annots[j].color != color(&self.annots[j])) {
+            self.snapshot();
+            for j in idx {
+                self.annots[j].color = color(&self.annots[j]);
+            }
+            self.changed();
+        }
+        self.message = format!("{n} annotation{} {}", if n == 1 { "" } else { "s" }, PALETTE[i].name);
     }
 
     fn delete_at_cursor(&mut self) {
@@ -1542,6 +1579,8 @@ mod tests {
         let mut e = editor();
         assert_eq!(refused(&mut e, "\"q"), 1);
         assert_eq!(refused(&mut e, "x"), 1);
+        assert_eq!(refused(&mut e, "cg"), 1);
+        assert_eq!(refused(&mut e, "cq"), 1);
         assert_eq!(refused(&mut e, "u"), 1);
         assert_eq!(refused(&mut e, ":nope\n"), 1);
         assert_eq!(refused(&mut e, ":color nope\n"), 1);
@@ -1916,6 +1955,37 @@ mod tests {
         assert_eq!(e.cursor.idx, 6);
         keys(&mut e, "x");
         assert!(e.annots.is_empty());
+    }
+
+    #[test]
+    fn recolor_at_cursor_and_in_selection() {
+        let mut e = editor();
+        keys(&mut e, "vea\"rwihi\x1b");
+        assert_eq!(e.color, 3);
+        // The note at the cursor, not the highlight under it, and the
+        // color for new annotations stays.
+        keys(&mut e, "ggwcb");
+        assert_eq!(e.annots[1].color, PALETTE[2].ink);
+        assert_eq!(e.annots[0].color, PALETTE[0].highlight);
+        assert_eq!(e.color, 3);
+        keys(&mut e, "ggcg");
+        assert_eq!(e.annots[0].color, PALETTE[1].highlight);
+        keys(&mut e, "u");
+        assert_eq!(e.annots[0].color, PALETTE[0].highlight);
+        // A selection recolors every annotation it touches.
+        keys(&mut e, "vjco");
+        assert_eq!(e.mode, Mode::Normal);
+        assert_eq!(e.annots[0].color, PALETTE[5].highlight);
+        assert_eq!(e.annots[1].color, PALETTE[5].ink);
+        assert_eq!(e.message, "2 annotations orange");
+        // Nothing to undo when nothing changed.
+        let undo = e.undo.len();
+        keys(&mut e, "vjco");
+        assert_eq!(e.undo.len(), undo);
+        keys(&mut e, "Gcg");
+        assert_eq!(e.message, "no annotation here");
+        keys(&mut e, "ggcq");
+        assert_eq!(e.message, "no color 'q'");
     }
 
     #[test]
