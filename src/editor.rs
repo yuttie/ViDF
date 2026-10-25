@@ -665,6 +665,14 @@ impl Editor {
                 }
                 None => self.fail(format!("no color '{c}'")),
             },
+            // Only in a selection, and for this highlight alone, as c is.
+            ("a", Key::Char(c)) => match swatch_by_key(c) {
+                Some(i) => {
+                    self.highlight_selection(i);
+                    self.mode = Mode::Normal;
+                }
+                None => self.fail(format!("no color '{c}'")),
+            },
             (f @ ("f" | "F" | "t" | "T"), Key::Char(ch)) => {
                 let (forward, till) = (f == "f" || f == "t", f.eq_ignore_ascii_case("t"));
                 self.last_find = Some((ch, forward, till));
@@ -790,7 +798,7 @@ impl Editor {
             Key::Char('o') => std::mem::swap(&mut self.anchor, &mut self.cursor),
             Key::Char('/') => self.start_line(Mode::Search { forward: true }),
             Key::Char('?') => self.start_line(Mode::Search { forward: false }),
-            Key::Char(c @ ('g' | 'z' | ']' | '[' | '"' | 'c' | 'f' | 'F' | 't' | 'T')) => {
+            Key::Char(c @ ('g' | 'z' | ']' | '[' | '"' | 'c' | 'a' | 'f' | 'F' | 't' | 'T')) => {
                 // The count is for the key that completes it, as in `3gg`.
                 self.pending.push(c);
                 return;
@@ -799,8 +807,8 @@ impl Editor {
                 self.pending.push_str("^W");
                 return;
             }
-            Key::Char('a') | Key::Char('s') | Key::Enter => {
-                self.highlight_selection();
+            Key::Char('s') | Key::Enter => {
+                self.highlight_selection(self.color);
                 self.mode = Mode::Normal;
             }
             Key::Char('y') => {
@@ -821,14 +829,15 @@ impl Editor {
         self.count = None;
     }
 
-    fn highlight_selection(&mut self) {
+    /// Highlights the selection in the color at `swatch` in the palette.
+    fn highlight_selection(&mut self, swatch: usize) {
         let (a, b) = self.selection();
         let quads = self.text.line_quads(a, b);
         if quads.is_empty() {
             return;
         }
         self.snapshot();
-        let color = PALETTE[self.color].highlight;
+        let color = PALETTE[swatch].highlight;
         let mut page_annot: Option<Annot> = None;
         for (page, quad) in quads {
             match &mut page_annot {
@@ -1591,6 +1600,9 @@ mod tests {
         assert_eq!(refused(&mut e, ":clear\n"), 1);
         assert_eq!(refused(&mut e, "\"g:color\n:zoom\n:layout\n"), 0);
         assert_eq!(refused(&mut e, "vesvey"), 0);
+        assert_eq!(refused(&mut e, "veaa\x1b"), 1);
+        assert_eq!(refused(&mut e, "veax\x1b"), 1);
+        assert_eq!(refused(&mut e, "veag"), 0);
         // Deleted, and back.
         assert_eq!(refused(&mut e, "xu"), 0);
         let before = e.refused;
@@ -1936,9 +1948,41 @@ mod tests {
         // A selection spanning pages yields one highlight per page.
         keys(&mut e, "Gvggjes");
         assert_eq!(e.annots.len(), 3);
-        keys(&mut e, ":clear\n");
+        // a and a color key highlight in that color, leaving the color
+        // for new annotations as it was.
+        keys(&mut e, "ggveab");
+        assert_eq!(e.mode, Mode::Normal);
+        assert_eq!(e.annots.len(), 4);
+        assert_eq!(e.annots[3].color, PALETTE[2].highlight);
+        assert_eq!(e.color, 1);
+        keys(&mut e, "veax");
+        assert_eq!(e.message, "no color 'x'");
+        assert_eq!(e.annots.len(), 4);
+        // The selection stays, as after c and no color.
+        assert_eq!(e.mode, Mode::Visual { line: false });
+        // Esc drops a, as it does c, and the selection stays.
+        assert_eq!(refused(&mut e, "a\x1b"), 0);
+        assert_eq!((e.mode, e.pending.as_str()), (Mode::Visual { line: false }, ""));
+        keys(&mut e, "\x1b:clear\n");
         assert!(e.annots.is_empty());
         assert_eq!(keys(&mut e, ":w\n"), vec![Effect::Save]);
+    }
+
+    #[test]
+    fn selections_highlight_with_enter_and_in_lines() {
+        let mut e = editor();
+        // Enter, as s, in the current color.
+        keys(&mut e, "\"rwve\n");
+        assert_eq!((e.mode, e.annots.len()), (Mode::Normal, 1));
+        assert_eq!(e.annots[0].color, PALETTE[3].highlight);
+        // A selection of lines, whole, as with s, in the color after a;
+        // a count before a is for no key.
+        keys(&mut e, "Vs");
+        let line = e.annots[1].kind.clone();
+        keys(&mut e, "uV3ab");
+        assert_eq!((e.mode, e.count, e.annots.len()), (Mode::Normal, None, 2));
+        assert_eq!((&e.annots[1].kind, e.annots[1].color), (&line, PALETTE[2].highlight));
+        assert_ne!(e.annots[1].kind, e.annots[0].kind);
     }
 
     #[test]
