@@ -570,7 +570,7 @@ impl Editor {
             }
             Key::Char('v') => self.enter_visual(false),
             Key::Char('V') => self.enter_visual(true),
-            Key::Char('i') | Key::Char('a') => self.start_insert(),
+            Key::Char('i') => self.start_insert(),
             Key::Char('x') => self.delete_at_cursor(),
             Key::Char('u') => self.undo(),
             Key::Ctrl('r') => self.redo(),
@@ -1957,6 +1957,9 @@ mod tests {
         assert_eq!(e.cursor.idx, 6);
         keys(&mut e, "x");
         assert!(e.annots.is_empty());
+        // `a` is for highlighting only.
+        keys(&mut e, "a");
+        assert_eq!(e.mode, Mode::Normal);
     }
 
     #[test]
