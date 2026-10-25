@@ -19,7 +19,7 @@ use mupdf::color::AnnotationColor;
 use mupdf::pdf::{Intent, PdfAnnotationType, PdfDocument, PdfObject, PdfWriteOptions};
 use mupdf::{Buffer, Colorspace, Matrix, TextPageFlags};
 
-use crate::annot::{cjk, leader_end, note_rect, Annot, AnnotKind};
+use crate::annot::{cjk, leader_end, note_rect, wrap, Annot, AnnotKind};
 use crate::text::{Glyph, PageText, Quad};
 
 const BASE_KEY: &str = "ViDFBase";
@@ -161,9 +161,9 @@ fn load_annots(doc: &PdfDocument) -> Result<Vec<(Option<Base>, Annot)>, String> 
                     let da = a.default_appearance().map_err(err)?;
                     let size = da.as_ref().map_or(crate::annot::NOTE_SIZE, |d| d.size);
                     let color = from_annot_color(da.and_then(|d| d.color));
-                    let at = Vec2::new(r.x0, r.y0);
+                    let (at, width) = (Vec2::new(r.x0, r.y0), r.x1 - r.x0);
                     let anchor = callout_start(&obj, &p.ctm().map_err(err)?)?;
-                    out.push((base, Annot { page, color, kind: AnnotKind::Note { at, text, size, anchor } }));
+                    out.push((base, Annot { page, color, kind: AnnotKind::Note { at, width, text, size, anchor } }));
                 }
                 _ => {}
             }
@@ -381,12 +381,13 @@ fn with_annots(base: &[u8], annots: &[Annot]) -> Result<Vec<u8>, String> {
                 an.set_quad_points(quads.iter().map(to_mupdf_quad).collect::<Vec<_>>()).map_err(err)?;
                 an
             }
-            AnnotKind::Note { at, text, size, anchor } => {
+            AnnotKind::Note { at, width, text, size, anchor } => {
                 let mut an = page.create_annotation(PdfAnnotationType::FreeText).map_err(err)?;
-                let r = note_rect(*at, text, *size);
+                let r = note_rect(*at, *width, text, *size);
                 an.set_rect(mupdf::Rect::new(r.min.x, r.min.y, r.max.x, r.max.y)).map_err(err)?;
-                // MuPDF draws the appearance from this.
-                an.set_contents(&drawable(text)).map_err(err)?;
+                // MuPDF draws the appearance from this, wrapped as ViDF
+                // shows it: the lines fit, so MuPDF wraps none of them.
+                an.set_contents(&drawable(&wrap(text, *width, *size).join("\n"))).map_err(err)?;
                 an.set_default_appearance(NOTE_FONT, *size, Some(rgb(a.color))).map_err(err)?;
                 an.set_border_width(0.0).map_err(err)?;
                 // MuPDF adds a callout line from nowhere when the rect is set.
@@ -485,6 +486,7 @@ pub fn clear(path: &Path) -> Result<(usize, Option<String>), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::annot::natural_width;
     use crate::geom::Vec2;
 
     /// Path of a small sample PDF; set `VIDF_TEST_PDF` to override.
@@ -513,11 +515,13 @@ mod tests {
         Some((dir, path))
     }
 
+    /// A note just wide enough for `text`, in whole points, which read
+    /// back as they were written.
     fn note(text: &str) -> Annot {
         Annot {
             page: 0,
             color: [0.8, 0.1, 0.1],
-            kind: AnnotKind::Note { at: Vec2::new(50.0, 60.0), text: text.into(), size: 9.0, anchor: None },
+            kind: AnnotKind::Note { at: Vec2::new(50.0, 60.0), width: natural_width(text, 9.0).ceil(), text: text.into(), size: 9.0, anchor: None },
         }
     }
 
@@ -612,7 +616,8 @@ mod tests {
     fn notes_keep_a_line_to_their_anchor() {
         let base = classic_pdf(0);
         let anchor = Vec2::new(40.0, 180.0);
-        let kind = AnnotKind::Note { at: Vec2::new(200.0, 150.0), text: "why?".into(), size: 9.0, anchor: Some(anchor) };
+        let width = natural_width("why?", 9.0).ceil();
+        let kind = AnnotKind::Note { at: Vec2::new(200.0, 150.0), width, text: "why?".into(), size: 9.0, anchor: Some(anchor) };
         let annots = [Annot { page: 0, color: [0.8, 0.1, 0.1], kind }];
         let out = with_annots(&base, &annots).unwrap();
         let doc = PdfDocument::from_bytes(&out).unwrap();
@@ -622,7 +627,7 @@ mod tests {
         let scale = 4.0;
         let (w, _, px) = render(&doc, 0, scale, |p| p).unwrap();
         let at = |x: f32, y: f32| px[(y * scale) as usize * w as usize + (x * scale) as usize];
-        let rect = note_rect(Vec2::new(200.0, 150.0), "why?", 9.0);
+        let rect = note_rect(Vec2::new(200.0, 150.0), width, "why?", 9.0);
         let end = leader_end(rect, anchor);
         let mid = (anchor + end) / 2.0;
         let near = (-2..=2).flat_map(|dx| (-2..=2).map(move |dy| (dx as f32 / scale, dy as f32 / scale)));
@@ -642,6 +647,24 @@ mod tests {
                 panic!("{e}: from {:?} to {:?}", chunk[0], chunk[chunk.len() - 1]);
             }
         }
+    }
+
+    #[test]
+    fn notes_are_drawn_wrapped() {
+        let Some((dir, path)) = scratch("wrapped") else { return };
+        let mut opened = open(&path).unwrap();
+        let mut narrow = note("first line\nand the second");
+        if let AnnotKind::Note { width, .. } = &mut narrow.kind {
+            *width = natural_width("the second", 9.0).ceil();
+        }
+        save(&path, opened.base_len, &[narrow.clone()], &mut opened.stamp).unwrap();
+        let shown = shown_lines(&path);
+        for line in ["first line", "and the", "second"] {
+            assert!(shown.iter().any(|l| l == line), "{line:?} not drawn; got {:?}", &shown[shown.len() - 4..]);
+        }
+        // With the text as written.
+        assert_eq!(open(&path).unwrap().annots, [narrow]);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

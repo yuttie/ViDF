@@ -2,7 +2,7 @@
 
 use crate::geom::{Rect, Vec2};
 
-use crate::annot::{leader_end, note_rect, swatch_by_key, swatch_by_name, Annot, AnnotKind, CHAR_WIDTH, NOTE_PADDING, NOTE_SIZE, PALETTE};
+use crate::annot::{leader_end, natural_width, note_rect, wrap, swatch_by_key, swatch_by_name, Annot, AnnotKind, CHAR_WIDTH, NOTE_PADDING, NOTE_SIZE, PALETTE};
 use crate::layout::Layout;
 use crate::pdf::PageInfo;
 use crate::split::Split;
@@ -1148,12 +1148,12 @@ impl Editor {
             .filter(|(_, a)| a.page == p.page)
             .filter(|(_, a)| match &a.kind {
                 AnnotKind::Highlight { quads } => quads.iter().any(|q| q.bbox().contains(c)),
-                AnnotKind::Note { anchor: Some(_), at, text, size } => {
-                    self.annot_target(a) == Some(p) || note_rect(*at, text, *size).contains(c)
+                AnnotKind::Note { anchor: Some(_), at, width, text, size } => {
+                    self.annot_target(a) == Some(p) || note_rect(*at, *width, text, *size).contains(c)
                 }
-                AnnotKind::Note { anchor: None, at, text, size } => {
+                AnnotKind::Note { anchor: None, at, width, text, size } => {
                     // A note sits below the glyph it was attached to.
-                    let mut r = note_rect(*at, text, *size);
+                    let mut r = note_rect(*at, *width, text, *size);
                     r.min.y -= size * 1.5;
                     r.contains(c)
                 }
@@ -1311,7 +1311,7 @@ impl Editor {
     fn place_note(&self, about: Pos, text: &str, skip: Option<usize>) -> Option<(Vec2, Vec2)> {
         let b = self.text.glyph(about)?.quad.bbox();
         let anchor = Vec2::new(b.min.x, b.max.y);
-        let size = note_rect(Vec2::ZERO, text, NOTE_SIZE).size();
+        let size = note_rect(Vec2::ZERO, natural_width(text, NOTE_SIZE), text, NOTE_SIZE).size();
         let page = &self.view.pages[about.page];
         // Text set sideways, such as the identifier arXiv prints down the
         // margin, is not where the margin ends.
@@ -1334,7 +1334,7 @@ impl Editor {
         let others: Vec<Rect> = (self.annots.iter().enumerate())
             .filter(|&(i, a)| a.page == about.page && Some(i) != skip)
             .filter_map(|(_, a)| match &a.kind {
-                AnnotKind::Note { at, text, size, .. } => Some(note_rect(*at, text, *size)),
+                AnnotKind::Note { at, width, text, size, .. } => Some(note_rect(*at, *width, text, *size)),
                 AnnotKind::Highlight { .. } => None,
             })
             .collect();
@@ -1422,14 +1422,15 @@ impl Editor {
             Some(i) if text.is_empty() => self.delete_annots(vec![i]),
             Some(i) => {
                 self.snapshot();
-                if let AnnotKind::Note { text: t, at: a, anchor: n, .. } = &mut self.annots[i].kind {
-                    (*t, *a, *n) = (text, at, anchor);
+                if let AnnotKind::Note { text: t, at: a, width: w, anchor: n, .. } = &mut self.annots[i].kind {
+                    (*w, *t, *a, *n) = (natural_width(&text, NOTE_SIZE), text, at, anchor);
                 }
             }
             None if text.is_empty() => {}
             None => {
                 self.snapshot();
-                self.annots.push(Annot { page, color, kind: AnnotKind::Note { at, text, size: NOTE_SIZE, anchor } });
+                let width = natural_width(&text, NOTE_SIZE);
+                self.annots.push(Annot { page, color, kind: AnnotKind::Note { at, width, text, size: NOTE_SIZE, anchor } });
             }
         }
         self.changed();
@@ -1840,8 +1841,8 @@ impl Editor {
                     }
                 }
                 // A note may reach past the bottom of its page.
-                AnnotKind::Note { at, text, size, anchor } if shows(a.page, note_bounds(*at, text, *size, *anchor)) => {
-                    note_shapes(&mut out, a.page, *at, text, *size, *anchor, a.color)
+                AnnotKind::Note { at, width, text, size, anchor } if shows(a.page, note_bounds(*at, *width, text, *size, *anchor)) => {
+                    note_shapes(&mut out, a.page, *at, *width, text, *size, *anchor, a.color)
                 }
                 _ => {}
             }
@@ -1874,7 +1875,7 @@ impl Editor {
         if let Some((page, at, anchor)) = self.typed_note(&typed).filter(|&(page, ..)| view.laid_out(page)) {
             // A note edited keeps its own color.
             let color = self.editing.map_or(PALETTE[self.color].ink, |i| self.annots[i].color);
-            note_shapes(&mut out, page, at, &typed, NOTE_SIZE, anchor, color);
+            note_shapes(&mut out, page, at, natural_width(&typed, NOTE_SIZE), &typed, NOTE_SIZE, anchor, color);
         }
         if current && self.selecting().is_some() {
             let (a, b) = self.selection();
@@ -2009,13 +2010,14 @@ fn moved_into(r: Rect, bounds: Rect) -> Rect {
 }
 
 /// What a note covers, with the line to its anchor.
-fn note_bounds(at: Vec2, text: &str, size: f32, anchor: Option<Vec2>) -> Rect {
-    let r = note_rect(at, text, size);
+fn note_bounds(at: Vec2, width: f32, text: &str, size: f32, anchor: Option<Vec2>) -> Rect {
+    let r = note_rect(at, width, text, size);
     anchor.map_or(r, |a| Rect { min: r.min.min(a), max: r.max.max(a) })
 }
 
-fn note_shapes(out: &mut Vec<Shape>, page: usize, at: Vec2, text: &str, size: f32, anchor: Option<Vec2>, color: [f32; 3]) {
-    let rect = note_rect(at, text, size);
+#[allow(clippy::too_many_arguments)]
+fn note_shapes(out: &mut Vec<Shape>, page: usize, at: Vec2, width: f32, text: &str, size: f32, anchor: Option<Vec2>, color: [f32; 3]) {
+    let rect = note_rect(at, width, text, size);
     out.push(Shape::Rect { page, rect, color: NOTE_BACKGROUND, z: 2.0 });
     let [r, g, b] = color;
     if let Some(from) = anchor {
@@ -2024,7 +2026,7 @@ fn note_shapes(out: &mut Vec<Shape>, page: usize, at: Vec2, text: &str, size: f3
     let border = Rect::from_corners(rect.min, Vec2::new(rect.min.x + 1.0, rect.max.y));
     out.push(Shape::Rect { page, rect: border, color: [r, g, b, 1.0], z: 2.5 });
     let pad = Vec2::splat(crate::annot::NOTE_PADDING);
-    out.push(Shape::Text { page, at: at + pad, text: text.to_owned(), size, color, z: 3.0 });
+    out.push(Shape::Text { page, at: at + pad, text: wrap(text, width, size).join("\n"), size, color, z: 3.0 });
 }
 
 #[cfg(test)]
@@ -2806,7 +2808,7 @@ mod tests {
         // "beta" is nearer the left edge of the text, at 50pt.
         keys(&mut e, "wihi\x1b");
         let (at, anchor) = note_at(&e, 0);
-        let r = note_rect(at, "hi", NOTE_SIZE);
+        let r = note_rect(at, natural_width("hi", NOTE_SIZE), "hi", NOTE_SIZE);
         assert_eq!((r.max.x, at.y), (50.0 - NOTE_GAP, 100.0 - NOTE_PADDING));
         assert_eq!(anchor, Some(Vec2::new(86.0, 110.0)));
         // The end of the line is nearer the right edge, at 146pt.
@@ -2814,13 +2816,13 @@ mod tests {
         assert_eq!(note_at(&e, 1).0, Vec2::new(146.0 + NOTE_GAP, 100.0 - NOTE_PADDING));
         // Below the note already there, which it would cover.
         keys(&mut e, "jiho\x1b");
-        let above = note_rect(note_at(&e, 1).0, "ho", NOTE_SIZE);
+        let above = note_rect(note_at(&e, 1).0, natural_width("ho", NOTE_SIZE), "ho", NOTE_SIZE);
         assert_eq!(note_at(&e, 2).0, Vec2::new(146.0 + NOTE_GAP, above.max.y + NOTE_GAP));
         // No text is hidden.
         let t = e.text.page(0).unwrap();
         for i in 0..3 {
-            let AnnotKind::Note { at, text, size, .. } = &e.annots[i].kind else { panic!() };
-            assert!(!t.glyphs.iter().any(|g| note_rect(*at, text, *size).contains(g.quad.center())));
+            let AnnotKind::Note { at, width, text, size, .. } = &e.annots[i].kind else { panic!() };
+            assert!(!t.glyphs.iter().any(|g| note_rect(*at, *width, text, *size).contains(g.quad.center())));
         }
         // Each is found from its glyph, and drawn with a line to it.
         keys(&mut e, "ggw]a");
@@ -2845,7 +2847,7 @@ mod tests {
         }));
         e.set_text(0, t);
         keys(&mut e, "ihi\x1b");
-        let r = note_rect(note_at(&e, 0).0, "hi", NOTE_SIZE);
+        let r = note_rect(note_at(&e, 0).0, natural_width("hi", NOTE_SIZE), "hi", NOTE_SIZE);
         assert_eq!(r.max.x, 100.0 - NOTE_GAP);
     }
 
@@ -2860,7 +2862,7 @@ mod tests {
     fn notes_without_an_anchor_stay_where_they_are() {
         let mut e = editor();
         let at = Vec2::new(50.0, 111.0);
-        let kind = AnnotKind::Note { at, text: "hi".into(), size: NOTE_SIZE, anchor: None };
+        let kind = AnnotKind::Note { at, width: natural_width("hi", NOTE_SIZE), text: "hi".into(), size: NOTE_SIZE, anchor: None };
         e.annots = vec![Annot { page: 0, color: [0.0; 3], kind }];
         keys(&mut e, "i!\x1b");
         let AnnotKind::Note { text, .. } = &e.annots[0].kind else { panic!() };
@@ -3024,7 +3026,7 @@ mod tests {
         let quad = Quad { ul: v(50.0, 100.0), ur: v(90.0, 100.0), ll: v(50.0, 110.0), lr: v(90.0, 110.0) };
         let highlight = |page| Annot { page, color: [1.0, 0.9, 0.2], kind: AnnotKind::Highlight { quads: vec![quad] } };
         let note = |page, y| {
-            let kind = AnnotKind::Note { at: v(50.0, y), text: "a\nb\nc\nd\ne".into(), size: NOTE_SIZE, anchor: None };
+            let kind = AnnotKind::Note { at: v(50.0, y), width: 20.0, text: "a\nb\nc\nd\ne".into(), size: NOTE_SIZE, anchor: None };
             Annot { page, color: [0.0; 3], kind }
         };
         // The note on page 0 reaches past its bottom into page 1.

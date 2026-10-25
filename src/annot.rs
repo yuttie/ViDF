@@ -7,9 +7,10 @@ use crate::text::Quad;
 #[derive(Clone, Debug, PartialEq)]
 pub enum AnnotKind {
     Highlight { quads: Vec<Quad> },
-    /// Free text whose top-left corner is at `at`, with a line to
-    /// `anchor`, the point in the text it is about, if it has one.
-    Note { at: Vec2, text: String, size: f32, anchor: Option<Vec2> },
+    /// Free text in a box `width` wide whose top-left corner is at `at`,
+    /// wrapped to fit, with a line to `anchor`, the point in the text it
+    /// is about, if it has one.
+    Note { at: Vec2, width: f32, text: String, size: f32, anchor: Option<Vec2> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -64,12 +65,53 @@ fn line_width(line: &str) -> f32 {
     pdf.max(line.chars().count() as f32 * CHAR_WIDTH)
 }
 
-pub fn note_rect(at: Vec2, text: &str, size: f32) -> Rect {
-    let width = text.lines().map(line_width).fold(CHAR_WIDTH, f32::max);
-    let rows = text.lines().count().max(1) + usize::from(text.ends_with('\n'));
-    let w = width * size + 2.0 * NOTE_PADDING;
+/// Width of a note that holds `text` with no line wrapped.
+pub fn natural_width(text: &str, size: f32) -> f32 {
+    text.lines().map(line_width).fold(CHAR_WIDTH, f32::max) * size + 2.0 * NOTE_PADDING
+}
+
+/// The lines of `text` in a note `width` wide: broken at spaces, or in a
+/// word too long for a line, as Chinese and Japanese are written without
+/// spaces. A line holds a letter at least, however narrow the note.
+pub fn wrap(text: &str, width: f32, size: f32) -> Vec<String> {
+    // Leeway for widths read back from a PDF, written to a few digits.
+    let room = (width - 2.0 * NOTE_PADDING + 0.01) / size;
+    let fits = |s: &str| line_width(s) <= room;
+    let mut out = Vec::new();
+    for para in text.split('\n') {
+        let mut line = String::new();
+        for (i, word) in para.split(' ').enumerate() {
+            let joined = if i == 0 { word.to_owned() } else { format!("{line} {word}") };
+            if i == 0 || fits(&joined) {
+                line = joined;
+                if fits(&line) {
+                    continue;
+                }
+            } else {
+                out.push(std::mem::replace(&mut line, word.to_owned()));
+                if fits(&line) {
+                    continue;
+                }
+            }
+            // Too long for a line of its own: as many letters as fit.
+            let mut rest = std::mem::take(&mut line);
+            while !fits(&rest) && rest.chars().nth(1).is_some() {
+                let mut cut = rest.char_indices().skip(1).map(|(i, _)| i).take_while(|&i| fits(&rest[..i])).last();
+                let cut = cut.get_or_insert_with(|| rest.chars().next().map_or(0, char::len_utf8));
+                let tail = rest.split_off(*cut);
+                out.push(std::mem::replace(&mut rest, tail));
+            }
+            line = rest;
+        }
+        out.push(line);
+    }
+    out
+}
+
+pub fn note_rect(at: Vec2, width: f32, text: &str, size: f32) -> Rect {
+    let rows = wrap(text, width, size).len();
     let h = rows as f32 * size * LINE_HEIGHT + 2.0 * NOTE_PADDING;
-    Rect::from_corners(at, at + Vec2::new(w, h))
+    Rect::from_corners(at, at + Vec2::new(width, h))
 }
 
 /// The point on the edge of a note's `rect` nearest to its anchor, where
@@ -110,11 +152,33 @@ mod tests {
 
     #[test]
     fn note_rect_grows_with_text() {
-        let a = note_rect(Vec2::ZERO, "ab", 10.0);
-        let b = note_rect(Vec2::ZERO, "abcd\nx", 10.0);
+        let a = note_rect(Vec2::ZERO, natural_width("ab", 10.0), "ab", 10.0);
+        let b = note_rect(Vec2::ZERO, natural_width("abcd\nx", 10.0), "abcd\nx", 10.0);
         assert!(b.width() > a.width());
         assert!(b.height() > a.height());
         assert_eq!(a.min, Vec2::ZERO);
+        // Down only, in a note of a set width.
+        let c = note_rect(Vec2::ZERO, a.width(), "ab ab ab", 10.0);
+        assert_eq!(c.width(), a.width());
+        assert!(c.height() > b.height());
+    }
+
+    #[test]
+    fn notes_wrap_to_their_width() {
+        // Six letters wide, as letters count at most 0.6 of the size.
+        let width = 6.0 * 0.6 * 10.0 + 2.0 * NOTE_PADDING;
+        let lines = |text| wrap(text, width, 10.0);
+        assert_eq!(lines("ab cd ef gh"), ["ab cd", "ef gh"]);
+        assert_eq!(lines("ab\n\ncd"), ["ab", "", "cd"]);
+        assert_eq!(lines("ab "), ["ab "]);
+        assert_eq!(lines("abcdefghij kl"), ["abcdef", "ghij", "kl"]);
+        // Letters as wide as the size, three of them in six.
+        assert_eq!(lines("日本語の文章"), ["日本語", "の文章"]);
+        // A letter a line, where none fits.
+        assert_eq!(wrap("ab", 1.0, 10.0), ["a", "b"]);
+        // Text that holds on its lines keeps them.
+        let text = "WWW MMM\nsecond line";
+        assert_eq!(wrap(text, natural_width(text, 9.0), 9.0), ["WWW MMM", "second line"]);
     }
 
     #[test]
