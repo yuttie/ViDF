@@ -688,6 +688,44 @@ mod tests {
     }
 
     #[test]
+    fn cursor_blink_never_jumps_and_wakes_only_to_fade() {
+        let v = view();
+        let at = corners(&v, 50.0, 100.0);
+        // Also 1e6 s, some 12 days, after the viewer started.
+        for start in [0.0, 1e6 + 0.123] {
+            let mut b = Blink::default();
+            b.step(at, start);
+            let dt = 1e-4;
+            let (mut last, mut fading, mut end) = (1.0, 0.0, None);
+            for i in 0..120_000 {
+                let t = i as f64 * dt;
+                let (o, next) = b.step(at, start + t);
+                // Eased, at most 1.5 times as steep as an even fade.
+                assert!((o - last).abs() <= (1.5 * dt / BLINK_FADE) as f32 + 1e-6, "{last} to {o} at {t}");
+                last = o;
+                let Some(n) = next else {
+                    assert_eq!(o, 1.0);
+                    end.get_or_insert(t);
+                    continue;
+                };
+                assert!(end.is_none() && n.is_finite() && n >= 0.0, "{n} at {t}");
+                // Unchanged until it says it changes.
+                let then = Blink { since: b.since, at }.step(at, start + t + n / 2.0).0;
+                assert!((then - o).abs() < 1e-6, "{o} to {then} at {t}");
+                if n == 0.0 {
+                    fading += dt;
+                }
+            }
+            // Fades in once more if hidden or fading at the timeout.
+            let end = end.unwrap();
+            assert!((BLINK_TIMEOUT..=BLINK_TIMEOUT + BLINK_OFF + BLINK_FADE).contains(&end), "{end}");
+            // Repainted each frame only as it fades.
+            let fades = 2.0 * ((end - BLINK_WAIT) / (BLINK_OFF + BLINK_ON)).ceil();
+            assert!(fading <= fades * (BLINK_FADE + dt), "{fading} s fading");
+        }
+    }
+
+    #[test]
     fn cursor_blink_starts_over_on_a_key_or_a_move() {
         let v = view();
         let mut b = Blink::default();
