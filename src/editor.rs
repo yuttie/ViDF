@@ -208,6 +208,9 @@ impl Editor {
     pub fn key(&mut self, k: Key) -> Vec<Effect> {
         let mut fx = Vec::new();
         let before = (self.cursor, self.mode, self.view.zoom);
+        // Where the view was, or for a search being typed, where it was as
+        // the search began.
+        let center = if matches!(self.mode, Mode::Search { .. }) { self.line_view } else { self.view.center };
         match self.mode {
             Mode::Normal => {
                 self.message.clear();
@@ -230,7 +233,8 @@ impl Editor {
             if self.text.hidden_between(a, b) {
                 self.cursor = before.0;
                 self.message = "a page between is hidden".into();
-                self.follow_cursor();
+                self.view.center = center;
+                self.view.scroll(Vec2::ZERO);
             }
         }
         if (self.cursor, self.mode, self.view.zoom) != before {
@@ -1439,6 +1443,28 @@ mod tests {
         let effects = keys(&mut e, "\x1bggJvJ$y");
         let Some(Effect::Yank(text)) = effects.last() else { panic!("{effects:?}") };
         assert_eq!(text, "alpha beta gamma delta epsilon alpha beta gamma");
+    }
+
+    #[test]
+    fn selections_refused_leave_the_view_where_it_was() {
+        let mut e = editor_pages(&[true, true, true, true]);
+        keys(&mut e, ":layout 1 3 | 4\nv");
+        let (first, center) = (e.cursor, e.view.center);
+        keys(&mut e, "J");
+        assert_eq!((e.cursor, e.view.center), (first, center));
+        // Where a search began, not where it showed the match.
+        keys(&mut e, "/alpha");
+        assert_ne!(e.view.center, center);
+        keys(&mut e, "\n");
+        assert_eq!((e.cursor, e.view.center), (first, center));
+        // Scrolled down to text on the page after the one hidden, it stays,
+        // rather than going back to the cursor.
+        for _ in 0..10 {
+            let y = e.view.center.y;
+            e.key(Key::Ctrl('d'));
+            assert!(e.view.center.y <= y, "{y} to {}", e.view.center.y);
+        }
+        assert_eq!((e.cursor, e.message.as_str()), (first, "a page between is hidden"));
     }
 
     #[test]
