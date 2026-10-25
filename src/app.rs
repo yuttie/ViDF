@@ -455,7 +455,7 @@ impl Viewer {
                 Event::Ime(ImeEvent::Preedit { text, .. }) => {
                     // Composed on, it shows the cursor again as a key does,
                     // but not each time some input methods send it again.
-                    if self.ed.line_preedit().is_some_and(|p| p != text) {
+                    if self.ed.status_preedit().is_some_and(|p| p != text) {
                         self.blink.reset(ctx.input(|i| i.time));
                     }
                     self.ed.compose(&text);
@@ -694,10 +694,11 @@ impl Viewer {
         painter.rect_filled(rect, 0.0, STATUS_BACKGROUND);
         let mid = rect.left_center() + egui::vec2(8.0, 0.0);
         let shown = painter.text(mid, Align2::LEFT_CENTER, left.clone(), font.clone(), STATUS_TEXT);
-        // Only on the command line, as elsewhere keys are commands, which
-        // an input method would take. What it composes is underlined, and
-        // what it offers goes below the status, by it.
-        if let Some(preedit) = self.ed.line_preedit() {
+        // Only on the command line and for the letter f, F, t or T waits
+        // for, as elsewhere keys are commands, which an input method would
+        // take. What it composes is underlined, and what it offers goes
+        // below the status, by it.
+        if let Some(preedit) = self.ed.status_preedit() {
             let typed = left[..left.len() - preedit.len()].to_owned();
             let start = shown.left() + painter.layout_no_wrap(typed, font.clone(), STATUS_TEXT).rect.width();
             if !preedit.is_empty() {
@@ -938,13 +939,23 @@ mod tests {
     /// A viewer as `viewer`, 800 by 600, with the cursor on the one glyph
     /// of its page's text.
     fn viewer_on_a_glyph() -> Viewer {
+        viewer_on_a_line("a")
+    }
+
+    /// A viewer as `viewer`, 800 by 600, with the cursor on the first glyph
+    /// of `line`, its page's text, in glyphs 6pt wide.
+    fn viewer_on_a_line(line: &str) -> Viewer {
         let mut v = viewer();
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
         v.ed.open(vec![page], Vec::new(), Vec2::new(800.0, 600.0));
         let p = |x, y| Vec2::new(x, y);
-        let quad = crate::text::Quad { ul: p(50.0, 100.0), ur: p(56.0, 100.0), ll: p(50.0, 110.0), lr: p(56.0, 110.0) };
+        let glyph = |(i, c)| {
+            let (l, r) = (50.0 + 6.0 * i as f32, 56.0 + 6.0 * i as f32);
+            let quad = crate::text::Quad { ul: p(l, 100.0), ur: p(r, 100.0), ll: p(l, 110.0), lr: p(r, 110.0) };
+            crate::text::Glyph { c, quad }
+        };
         let mut text = crate::text::PageText::default();
-        text.push_line(0, [crate::text::Glyph { c: 'a', quad }]);
+        text.push_line(0, line.chars().enumerate().map(glyph));
         v.ed.set_text(0, text);
         v
     }
@@ -966,7 +977,7 @@ mod tests {
     }
 
     #[test]
-    fn an_input_method_composes_the_command_line_only() {
+    fn an_input_method_composes_the_command_line() {
         use eframe::App;
         let mut v = viewer_on_a_glyph();
         let ctx = egui::Context::default();
@@ -1001,6 +1012,32 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         assert_eq!(frame_with(&mut v, vec![esc]), None);
+    }
+
+    #[test]
+    fn an_input_method_composes_the_letter_to_find() {
+        use eframe::App;
+        let mut v = viewer_on_a_line("前提");
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        // What the viewer asks of the input method after a frame given `events`.
+        let mut frame_with = |v: &mut Viewer, events: Vec<Event>| {
+            let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0 + STATUS_HEIGHT)));
+            let input = egui::RawInput { screen_rect, events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| v.ui(ui, &mut frame));
+            out.textures_delta.clear();
+            out.platform_output.ime
+        };
+        // As f waits for it, what is composed goes at the left of the
+        // status, and what it offers below, by it.
+        let asked = frame_with(&mut v, vec![Event::Text("f".into())]).unwrap();
+        let preedit = Event::Ime(ImeEvent::Preedit { text: "てい".into(), active_range_chars: None });
+        let ime = frame_with(&mut v, vec![preedit]).unwrap();
+        assert_eq!((ime.cursor_rect, ime.rect.bottom()), (asked.cursor_rect, 600.0 + STATUS_HEIGHT));
+        assert_eq!(v.ed.status().0, "てい");
+        // Composed, it is the letter, and keys are commands again.
+        assert_eq!(frame_with(&mut v, vec![Event::Ime(ImeEvent::Commit("提".into()))]), None);
+        assert_eq!((v.ed.cursor.idx, v.ed.status().0.as_str()), (1, ""));
     }
 
     #[test]
