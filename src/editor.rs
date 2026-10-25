@@ -1476,6 +1476,23 @@ mod tests {
     }
 
     #[test]
+    fn a_document_of_no_pages_takes_any_key() {
+        let mut e = editor_pages(&[]);
+        for k in ["zw", "zp", "zW", "zP", "zh", "zL", "J", "K", "gg", "3gg", "G", "H", "w", "v", "\x1b", "/a\n"] {
+            keys(&mut e, k);
+        }
+        for k in [Key::Ctrl('d'), Key::Ctrl('e'), Key::Ctrl('w'), Key::Char('l')] {
+            e.key(k);
+        }
+        for spec in ["v", "h", "2", "-", "1", ""] {
+            keys(&mut e, &format!(":1\n:layout {spec}\n"));
+        }
+        assert_eq!(e.message, "layout: vertical");
+        keys(&mut e, ":layout -\n");
+        assert_eq!(e.message, "layout: no pages");
+    }
+
+    #[test]
     fn selections_go_to_the_page_counted() {
         let mut e = editor_pages(&[true, true, true]);
         keys(&mut e, "v3gg");

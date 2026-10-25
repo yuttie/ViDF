@@ -180,8 +180,12 @@ impl View {
         height.map_or(z, |h| z.min(room.y / h.max(1.0)))
     }
 
-    /// Fits the width of `page`, centred across the screen.
+    /// Fits the width of `page`, centred across the screen; nothing for a
+    /// page left out, or none.
     pub fn fit_width(&mut self, page: usize) {
+        if !self.laid_out(page) {
+            return;
+        }
         self.set_zoom(self.zoom_to_fit(self.pages[page].size.x, None));
         self.center.x = self.page_rect(page).center().x;
         self.clamp();
@@ -192,7 +196,11 @@ impl View {
         self.set_zoom(self.zoom_to_fit(self.extent.x, None));
     }
 
+    /// Fits all of `page` on screen; nothing for a page left out, or none.
     pub fn fit_page(&mut self, page: usize) {
+        if !self.laid_out(page) {
+            return;
+        }
         let info = self.pages[page];
         self.set_zoom(self.zoom_to_fit(info.size.x, Some(info.size.y)));
         self.center = self.page_rect(page).center();
@@ -258,8 +266,11 @@ impl View {
 
     /// Puts the top of `page` at the top of the viewport, and scrolls
     /// sideways as little as needed to show its width, or as much of it
-    /// as fits.
+    /// as fits; nothing for a page left out, or none.
     pub fn show_page(&mut self, page: usize) {
+        if !self.laid_out(page) {
+            return;
+        }
         let r = self.page_rect(page);
         // With the gap beside it, as much of that as fits.
         let gap = (PAGE_GAP * self.zoom).min((self.size.x - r.width()) / 2.0).max(0.0);
