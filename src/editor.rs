@@ -584,7 +584,9 @@ impl Editor {
             _ => self.view.current_page(),
         };
         let Some(page) = self.view.layout().beside(from, rows, cols) else { return };
-        let at = self.text.glyph(self.cursor).map(|g| g.quad.center());
+        // From the corner of each page, which need not be at 0, 0.
+        let origin = |page: usize| self.view.pages[page].origin;
+        let at = self.text.glyph(self.cursor).map(|g| g.quad.center() - origin(self.cursor.page) + origin(page));
         let first = self.text.first_from(page).filter(|p| p.page == page);
         match at.and_then(|at| self.text.nearest(page, at)).or(first) {
             Some(p) => {
@@ -1472,6 +1474,27 @@ mod tests {
         keys(&mut e, "v");
         beside(&mut e, 'l');
         assert_eq!((e.mode, e.anchor.page, e.cursor.page), (Mode::Visual { line: false }, 1, 3));
+    }
+
+    #[test]
+    fn goes_beside_to_the_same_place_on_pages_from_other_corners() {
+        // As pages whose media boxes start elsewhere than at 0, 0 are.
+        let mut e = Editor::default();
+        let origins = [Vec2::ZERO, Vec2::new(100.0, 50.0)];
+        let pages = origins.map(|origin| PageInfo { size: Vec2::new(600.0, 800.0), origin });
+        e.open(pages.to_vec(), vec![], Vec2::new(624.0, 400.0));
+        for (page, origin) in origins.into_iter().enumerate() {
+            let mut text = sample_text();
+            for g in &mut text.glyphs {
+                let q = g.quad;
+                g.quad = Quad { ul: q.ul + origin, ur: q.ur + origin, ll: q.ll + origin, lr: q.lr + origin };
+            }
+            e.set_text(page, text);
+        }
+        keys(&mut e, ":layout h\nw");
+        e.key(Key::Ctrl('w'));
+        e.key(Key::Char('l'));
+        assert_eq!(e.cursor, Pos { page: 1, idx: 6 });
     }
 
     #[test]
