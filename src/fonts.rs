@@ -29,9 +29,9 @@ impl Metrics {
     }
 }
 
-/// Fonts of the system, each moved down onto the baseline of the first
-/// font of its family. egui centres a font for other letters on the row
-/// the first font sets: one with a large line gap, as some for Chinese
+/// Fonts of the system, each moved up or down onto the baseline of the
+/// first font of its family. egui centres a font for other letters on the
+/// row the first font sets: one with a large line gap, as some for Chinese
 /// and Japanese have, would ride high above the rest of a line.
 pub struct Aligned<P = SystemFontProvider> {
     fonts: P,
