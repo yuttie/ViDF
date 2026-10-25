@@ -593,7 +593,9 @@ impl eframe::App for Viewer {
                 self.ed.view.size = size;
                 self.ed.view.scroll(Vec2::ZERO);
             }
-            let dt = ui.input(|i| i.stable_dt);
+            // At most 0.1 s, as egui suggests, so that after a stalled frame
+            // a glide goes on rather than landing at once.
+            let dt = ui.input(|i| i.stable_dt).min(0.1);
             let drawn = self.glide.step(&self.ed.view, dt);
             let corners = self.cursor_corners();
             let end = self.cursor.step(&self.ed.view, corners, dt);
