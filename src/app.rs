@@ -460,11 +460,11 @@ impl Viewer {
         let vp = view.viewport();
         // Render one screen ahead, as far as a glide may draw, and free
         // textures more than two screens away.
-        let near = Rect::from_center_size(vp.center(), vp.size() * Vec2::new(1.0, 3.0));
-        let far = Rect::from_center_size(vp.center(), vp.size() * Vec2::new(1.0, 5.0));
+        let near = Rect::from_center_size(vp.center(), vp.size() * 3.0);
+        let far = Rect::from_center_size(vp.center(), vp.size() * 5.0);
         for (page, pt) in self.pages.iter_mut().enumerate() {
             let r = view.page_rect(page);
-            let overlaps = |a: Rect| r.max.y >= a.min.y && r.min.y <= a.max.y;
+            let overlaps = |a: Rect| r.max.cmpge(a.min).all() && r.min.cmple(a.max).all();
             if overlaps(near) {
                 let info = &view.pages[page];
                 let scale = (view.zoom * dpr).min(MAX_TEXTURE / info.size.max_element());
