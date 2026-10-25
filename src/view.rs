@@ -39,7 +39,7 @@ impl View {
         let layout = Layout::vertical(pages.len());
         let mut v = View { pages, zoom: 1.0, size, ..Default::default() };
         v.set_layout(layout);
-        v.fit_width();
+        v.fit_layout_width();
         // At the top left.
         v.center = (v.size / 2.0 - PAGE_GAP * v.zoom) * Vec2::new(1.0, -1.0) - Vec2::new(v.extent.x * v.zoom / 2.0, 0.0);
         v.clamp();
@@ -133,16 +133,29 @@ impl View {
         self.clamp();
     }
 
+    /// The zoom at which `width` points fit across the screen, and
+    /// `height` points down it if given.
+    fn zoom_to_fit(&self, width: f32, height: Option<f32>) -> f32 {
+        let room = self.size - 2.0 * PAGE_GAP;
+        let z = room.x / width.max(1.0);
+        height.map_or(z, |h| z.min(room.y / h.max(1.0)))
+    }
+
+    /// Fits the width of `page`, centred across the screen.
+    pub fn fit_width(&mut self, page: usize) {
+        self.set_zoom(self.zoom_to_fit(self.pages[page].size.x, None));
+        self.center.x = self.page_rect(page).center().x;
+        self.clamp();
+    }
+
     /// Fits the width of the layout.
-    pub fn fit_width(&mut self) {
-        let z = (self.size.x - 2.0 * PAGE_GAP) / self.extent.x.max(1.0);
-        self.set_zoom(z);
+    pub fn fit_layout_width(&mut self) {
+        self.set_zoom(self.zoom_to_fit(self.extent.x, None));
     }
 
     pub fn fit_page(&mut self, page: usize) {
         let info = self.pages[page];
-        let z = ((self.size.x - 2.0 * PAGE_GAP) / info.size.x).min((self.size.y - 2.0 * PAGE_GAP) / info.size.y);
-        self.set_zoom(z);
+        self.set_zoom(self.zoom_to_fit(info.size.x, Some(info.size.y)));
         self.center = self.page_rect(page).center();
         self.clamp();
     }

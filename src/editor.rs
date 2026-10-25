@@ -514,13 +514,10 @@ impl Editor {
             ("z", Key::Char('t')) | ("z", Key::Enter) => self.place_cursor(0.15),
             ("z", Key::Char('b')) => self.place_cursor(0.85),
             ("z", Key::Char('w')) => {
-                self.view.fit_width();
+                self.view.fit_width(self.page());
                 self.follow_cursor();
             }
-            ("z", Key::Char('p')) => {
-                let page = if self.text.is_valid(self.cursor) { self.cursor.page } else { self.view.current_page() };
-                self.view.fit_page(page);
-            }
+            ("z", Key::Char('p')) => self.view.fit_page(self.page()),
             ("z", Key::Char(c @ ('h' | 'l' | 'H' | 'L'))) => {
                 let by = match c {
                     'h' | 'l' => 3.0 * 12.0 * self.view.zoom * n as f32,
@@ -543,6 +540,12 @@ impl Editor {
             ("Z", Key::Char('Q')) => fx.push(Effect::Quit),
             _ => {}
         }
+    }
+
+    /// The page of the cursor, or with no text to put it on yet, the
+    /// page on screen.
+    fn page(&self) -> usize {
+        if self.text.is_valid(self.cursor) { self.cursor.page } else { self.view.current_page() }
     }
 
     fn place_cursor(&mut self, f: f32) {
@@ -1145,7 +1148,7 @@ impl Editor {
             Mode::Insert => "-- INSERT -- (Esc to finish)".into(),
             Mode::Normal => String::new(),
         };
-        let page = if self.text.is_valid(self.cursor) { self.cursor.page } else { self.view.current_page() };
+        let page = self.page();
         let pending = format!("{}{}", self.count.map(|c| c.to_string()).unwrap_or_default(), self.pending);
         let right = format!(
             "{pending:>4}  {}  {}/{}  {:.0}%{}",
