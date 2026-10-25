@@ -938,20 +938,21 @@ mod tests {
 
     #[test]
     fn glide_draws_no_further_than_pages_are_rendered() {
-        // A screen past the view either way.
+        // A screen past the view either way, down and across.
         let mut v = view();
-        v.scroll(Vec2::new(0.0, -1000.0));
+        v.set_layout(Layout::horizontal(3));
+        v.scroll(Vec2::new(-1e6, 0.0));
         let mut g = Glide::default();
         g.step(&v, 0.0);
         v.set_zoom(2.0);
-        v.scroll(Vec2::new(0.0, -1e6));
-        let reach = |d: Drawn| (d.center.y - v.center.y).abs() + v.size.y / d.scale / 2.0;
+        v.scroll(Vec2::new(1e6, -1e6));
+        let reach = |d: Drawn| (d.center - v.center).abs() + v.size / d.scale / 2.0;
         // Drawn at half the zoom, it starts half a screen away.
         let d = g.step(&v, 0.0);
         assert_eq!(d.scale, 0.5);
-        assert!((reach(d) - 1.5 * v.size.y).abs() < 1e-2, "{}", reach(d));
+        assert!((reach(d) - 1.5 * v.size).abs().max_element() < 1e-2, "{}", reach(d));
         let d = g.step(&v, 0.016);
-        assert!(reach(d) < 1.5 * v.size.y && reach(g.trail(d)) < 1.5 * v.size.y);
+        assert!(reach(d).cmplt(1.5 * v.size).all() && reach(g.trail(d)).cmplt(1.5 * v.size).all());
     }
 
     #[test]
