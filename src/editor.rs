@@ -584,13 +584,13 @@ impl Editor {
     }
 
     fn visual(&mut self, k: Key, fx: &mut Vec<Effect>) {
-        if self.count_digit(k) {
-            return;
-        }
         if !self.pending.is_empty() {
             let p = std::mem::take(&mut self.pending);
             self.prefixed(&p, k, fx);
             self.count = None;
+            return;
+        }
+        if self.count_digit(k) {
             return;
         }
         if self.motion(k) || self.view_key(k) {
@@ -1658,6 +1658,18 @@ mod tests {
         keys(&mut e, "wwvea");
         keys(&mut e, "ggv]a");
         assert_eq!((e.mode, e.anchor, e.cursor.idx), (Mode::Visual { line: false }, Pos { page: 0, idx: 0 }, 11));
+    }
+
+    #[test]
+    fn digits_end_a_prefix() {
+        // As in Vim, g2 is no command, so gg then goes to the first page.
+        for start in ["G", "Gv"] {
+            let mut e = editor_pages(&[true, true, true]);
+            keys(&mut e, start);
+            let mode = e.mode;
+            keys(&mut e, "g2gg");
+            assert_eq!((e.cursor, e.mode, e.pending.as_str()), (Pos { page: 0, idx: 0 }, mode, ""), "{start}");
+        }
     }
 
     #[test]
