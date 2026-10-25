@@ -164,14 +164,12 @@ impl DocText {
     /// The first glyph after `page` that its text reads on to, short of
     /// a hidden page.
     fn read_on(&self, page: usize) -> Option<Pos> {
-        let next = (page + 1..self.pages.len()).take_while(|&i| !self.is_hidden(i)).last()?;
-        self.first_from(page + 1).filter(|q| q.page <= next)
+        self.first_from(page + 1).filter(|q| !(page + 1..q.page).any(|i| self.is_hidden(i)))
     }
 
     /// The last glyph before `page` whose text reads on to it.
     fn read_back(&self, page: usize) -> Option<Pos> {
-        let prev = (0..page).rev().take_while(|&i| !self.is_hidden(i)).last()?;
-        self.last_until(page.checked_sub(1)?).filter(|q| q.page >= prev)
+        self.last_until(page.checked_sub(1)?).filter(|q| !(q.page + 1..page).any(|i| self.is_hidden(i)))
     }
 
     /// The next glyph and whether a line boundary was crossed to reach it,
