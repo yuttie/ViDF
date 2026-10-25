@@ -464,6 +464,7 @@ impl Viewer {
         // textures more than two screens away.
         let near = Rect::from_center_size(vp.center(), vp.size() * 3.0);
         let far = Rect::from_center_size(vp.center(), vp.size() * 5.0);
+        let mut wanted = Vec::new();
         for (page, pt) in self.pages.iter_mut().enumerate() {
             let r = view.page_rect(page);
             let overlaps = |a: Rect| view.laid_out(page) && r.max.cmpge(a.min).all() && r.min.cmple(a.max).all();
@@ -472,8 +473,8 @@ impl Viewer {
                 let scale = (view.zoom * dpr).min(MAX_TEXTURE / info.size.max_element());
                 let close = |s: Option<f32>| s.is_some_and(|s| (s / scale - 1.0).abs() < 0.01);
                 if !close(pt.shown.as_ref().map(|s| s.1)) && !close(pt.requested) {
-                    let _ = self.worker.tx.send(Request::Render { page, scale });
-                    pt.requested = Some(scale);
+                    let away = (r.min - vp.center()).max(vp.center() - r.max).max(Vec2::ZERO).length();
+                    wanted.push((away, page, scale));
                 }
             } else if !overlaps(far) {
                 pt.shown = None;
@@ -481,6 +482,13 @@ impl Viewer {
                     let _ = self.worker.tx.send(Request::Cancel { page });
                 }
             }
+        }
+        // Nearest to the middle of the screen first, as in a grid many pages
+        // are near it, and the worker renders them in turn.
+        wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (_, page, scale) in wanted {
+            let _ = self.worker.tx.send(Request::Render { page, scale });
+            self.pages[page].requested = Some(scale);
         }
     }
 
@@ -1149,6 +1157,35 @@ mod tests {
         }
         // Then where they go, sharp.
         assert_eq!(frame(&mut v, 0.016), placed(&v));
+    }
+
+    #[test]
+    fn pages_nearest_the_middle_of_the_screen_are_rendered_first() {
+        let mut v = viewer();
+        let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+        v.ed.open(vec![page; 9], Vec::new(), Vec2::new(800.0, 600.0));
+        v.pages = (0..9).map(|_| PageTexture::default()).collect();
+        let (tx, rx) = std::sync::mpsc::channel();
+        v.worker.tx = tx;
+        // 0 1 2
+        // 3 4 5
+        // 6 7 8
+        v.ed.key(Key::Char(':'));
+        for k in "layout 3".chars().map(Key::Char).chain([Key::Enter]) {
+            v.ed.key(k);
+        }
+        v.ed.view.center = v.ed.view.page_rect(4).center();
+        v.request_renders(1.0);
+        let rendered = rx.try_iter().filter_map(|r| match r {
+            Request::Render { page, .. } => Some(page),
+            _ => None,
+        });
+        // The middle, then beside it, above and below, and the corners.
+        let mut pages: Vec<usize> = rendered.collect();
+        for group in [1..3, 3..5, 5..9] {
+            pages[group].sort();
+        }
+        assert_eq!(pages, [4, 3, 5, 1, 7, 0, 2, 6, 8]);
     }
 
     #[test]
