@@ -115,8 +115,9 @@ pub struct Editor {
     line_back: Mode,
     /// Bumped whenever what is drawn over the pages changes.
     pub generation: u64,
-    /// Bumped whenever a motion is refused, where Vim would ring the
-    /// bell: it goes nowhere, or would select across a hidden page.
+    /// Bumped once for each key refused as a motion, where Vim would
+    /// ring the bell: it goes nowhere, or would select across a hidden
+    /// page.
     pub refused: u64,
 }
 
@@ -210,6 +211,7 @@ impl Editor {
     pub fn key(&mut self, k: Key) -> Vec<Effect> {
         let mut fx = Vec::new();
         let before = (self.cursor, self.mode, self.view.zoom);
+        let refused = self.refused;
         // Where the view was, or for a search being typed, where it was as
         // the search began.
         let center = if matches!(self.mode, Mode::Search { .. }) { self.line_view } else { self.view.center };
@@ -240,6 +242,8 @@ impl Editor {
                 self.refused += 1;
             }
         }
+        // Once for the key, as when each of `3]a` finds no annotation.
+        self.refused = self.refused.min(refused + 1);
         if (self.cursor, self.mode, self.view.zoom) != before {
             self.changed();
         }
@@ -1421,6 +1425,8 @@ mod tests {
         // Already where they go.
         assert_eq!(refused(&mut e, "00gg"), 0);
         assert_eq!(refused(&mut e, "n]a"), 2);
+        // Once, not for each of the count.
+        assert_eq!(refused(&mut e, "3]a"), 1);
         assert_eq!(refused(&mut e, "/nowhere\nn"), 2);
         assert_eq!(refused(&mut e, "G$l"), 1);
     }
