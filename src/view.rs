@@ -96,14 +96,19 @@ impl View {
     /// Whether some of `page` is between the top and bottom of the
     /// viewport.
     pub fn shows(&self, page: usize) -> bool {
-        self.shows_from(page, Drawn::still(self.center))
+        let still = Drawn::still(self.center);
+        self.shows_from(page, still, still)
     }
 
     /// Whether some of `page` is between the top and bottom of the
-    /// viewport when drawn as `drawn`.
-    pub fn shows_from(&self, page: usize, drawn: Drawn) -> bool {
-        let (r, v) = (self.page_rect(page), Rect::from_center_size(drawn.center, self.size / drawn.scale));
-        r.max.y >= v.min.y && r.min.y <= v.max.y
+    /// viewport anywhere as it is drawn from `drawn` back to `trail`. In
+    /// between, the viewport reaches no further than at the two ends, as
+    /// its centre moves evenly and its height changes by the same factor
+    /// over each step of the way.
+    pub fn shows_from(&self, page: usize, drawn: Drawn, trail: Drawn) -> bool {
+        let r = self.page_rect(page);
+        let [a, b] = [drawn, trail].map(|d| Rect::from_center_size(d.center, self.size / d.scale));
+        r.max.y >= a.min.y.min(b.min.y) && r.min.y <= a.max.y.max(b.max.y)
     }
 
     pub fn set_zoom(&mut self, zoom: f32) {

@@ -519,7 +519,7 @@ impl Viewer {
                 painter.add(bare);
             }
         }
-        let mut shapes = self.ed.shapes(drawn);
+        let mut shapes = self.ed.shapes(drawn, trail);
         let z = |s: &Shape| match s {
             Shape::Highlight { z, .. }
             | Shape::Quad { z, .. }
