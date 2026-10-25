@@ -22,6 +22,8 @@ pub const SECTIONS: &[Section] = &[
             ("h j k l", "left, down, up, right; also arrow keys"),
             ("w b e", "next word, word start, word end"),
             ("0 $", "start, end of the line"),
+            ("f t", "to, till a letter on the line; F T back"),
+            ("; ,", "repeat f F t T, the other way"),
             ("{ }", "previous, next block of text"),
             ("gg G", "start, end of the PDF; with a count, page N"),
             ("J K", "next, previous page"),

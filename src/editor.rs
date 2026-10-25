@@ -96,6 +96,9 @@ pub struct Editor {
     pub color: usize,
     pub message: String,
     last_search: Option<(String, bool)>,
+    /// The letter `f`, `F`, `t` or `T` looked for last, whether forward and
+    /// whether till, for `;` and `,` to repeat; as in Vim, also one not found.
+    last_find: Option<(char, bool, bool)>,
     /// Whether the matches of the last search are shown; `:noh` and ^L
     /// hide them until the next search.
     matches_shown: bool,
@@ -390,6 +393,16 @@ impl Editor {
                 follow = false;
                 self.cursor
             }
+            Key::Char(';') | Key::Char(',') => {
+                match self.last_find {
+                    Some((ch, fwd, till)) => self.find_char(ch, fwd == (k == Key::Char(';')), till, true),
+                    None => {
+                        self.count = None;
+                        self.refused += 1;
+                    }
+                }
+                return true;
+            }
             Key::Char('n') | Key::Char('N') => {
                 let Some((needle, fwd)) = self.last_search.clone() else {
                     self.message = "no previous search".into();
@@ -418,6 +431,19 @@ impl Editor {
             self.refused += 1;
         }
         true
+    }
+
+    /// Goes to the letter `ch` on the line, as `f`, `F`, `t` and `T` do,
+    /// or refused, with none there.
+    fn find_char(&mut self, ch: char, forward: bool, till: bool, again: bool) {
+        let n = self.count.take().unwrap_or(1);
+        match self.text.find_in_line(self.cursor, ch, forward, till, again, n) {
+            Some(p) => {
+                self.cursor = p;
+                self.follow_cursor();
+            }
+            None => self.refused += 1,
+        }
     }
 
     /// The first glyph on `page` or after it, or once the text of those
@@ -527,7 +553,7 @@ impl Editor {
             return;
         }
         match k {
-            Key::Char(c @ ('g' | 'z' | ']' | '[' | '"' | 'd' | 'Z')) => {
+            Key::Char(c @ ('g' | 'z' | ']' | '[' | '"' | 'd' | 'Z' | 'f' | 'F' | 't' | 'T')) => {
                 self.pending.push(c);
                 return;
             }
@@ -618,6 +644,11 @@ impl Editor {
                 }
                 None => self.message = format!("no color '{c}'"),
             },
+            (f @ ("f" | "F" | "t" | "T"), Key::Char(ch)) => {
+                let (forward, till) = (f == "f" || f == "t", f.eq_ignore_ascii_case("t"));
+                self.last_find = Some((ch, forward, till));
+                self.find_char(ch, forward, till, false);
+            }
             ("d", Key::Char('d')) => self.delete_at_cursor(),
             ("Z", Key::Char('Z')) => self.write_quit(fx),
             ("Z", Key::Char('Q')) => fx.push(Effect::Quit),
@@ -738,7 +769,7 @@ impl Editor {
             Key::Char('o') => std::mem::swap(&mut self.anchor, &mut self.cursor),
             Key::Char('/') => self.start_line(Mode::Search { forward: true }),
             Key::Char('?') => self.start_line(Mode::Search { forward: false }),
-            Key::Char(c @ ('g' | 'z' | ']' | '[' | '"')) => {
+            Key::Char(c @ ('g' | 'z' | ']' | '[' | '"' | 'f' | 'F' | 't' | 'T')) => {
                 // The count is for the key that completes it, as in `3gg`.
                 self.pending.push(c);
                 return;
@@ -1451,6 +1482,42 @@ mod tests {
         assert_eq!(refused(&mut e, "3]a"), 1);
         assert_eq!(refused(&mut e, "/nowhere\nn"), 2);
         assert_eq!(refused(&mut e, "G$l"), 1);
+    }
+
+    #[test]
+    fn finds_letters_on_the_line() {
+        // "alpha beta gamma": a at 4, 9, 12 and 15.
+        let mut e = editor();
+        let at = |e: &mut Editor, s: &str| {
+            keys(e, s);
+            e.cursor.idx
+        };
+        assert_eq!(at(&mut e, "fa"), 4);
+        assert_eq!(at(&mut e, ";"), 9);
+        assert_eq!(at(&mut e, ","), 4);
+        assert_eq!(at(&mut e, "2ta"), 11);
+        // Past the one next to it, as Vim's ; is, but not with a count.
+        assert_eq!(at(&mut e, ";"), 14);
+        assert_eq!(at(&mut e, "3h2;"), 14);
+        assert_eq!(at(&mut e, "Fb"), 6);
+        assert_eq!(at(&mut e, "Tl"), 2);
+        assert_eq!(at(&mut e, ","), 2);
+        // Each refused once, the count and all, going nowhere.
+        assert_eq!(refused(&mut e, "fd5fa"), 2);
+        assert_eq!(refused(&mut e, "Fa;"), 1);
+        assert_eq!(e.cursor.idx, 0);
+        // Taken as the letter, not a key of its own, and in a selection.
+        keys(&mut e, "0vf ");
+        assert_eq!((e.mode, e.cursor.idx), (Mode::Visual { line: false }, 5));
+        assert_eq!(refused(&mut editor(), ";"), 1);
+    }
+
+    #[test]
+    fn repeats_the_letter_looked_for_last_found_or_not() {
+        // "alpha beta gamma": a at 4, 9, 12 and 15.
+        let mut e = editor();
+        assert_eq!(refused(&mut e, "fafq;"), 2);
+        assert_eq!(e.cursor.idx, 4);
     }
 
     #[test]
