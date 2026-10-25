@@ -1,8 +1,8 @@
 //! egui front end: draws pages and overlays and feeds keys to the editor.
 //!
-//! egui only repaints on input, when the worker wakes it or while the
-//! view glides or the cursor's streak shrinks, so the viewer sleeps
-//! while nothing happens. Everything over the pages is painted
+//! egui only repaints on input, when the worker wakes it, while the
+//! view glides or the cursor's streak shrinks, or as the cursor blinks
+//! for a while after a key, so the viewer sleeps while nothing happens. Everything over the pages is painted
 //! immediately each frame straight from the editor state.
 
 use std::path::PathBuf;
@@ -17,7 +17,7 @@ use crate::editor::{CURSOR, Editor, Effect, Key, Shape};
 use crate::help::{self, Row};
 use crate::geom::{Rect, Vec2};
 use crate::multiply::{self, Highlights};
-use crate::view::{CursorTrail, Drawn, Glide};
+use crate::view::{Blink, CursorTrail, Drawn, Glide};
 use crate::worker::{self, Request, Response, Waker, Worker};
 
 // Compiles only if the egui-winit that ViDF depends on for the clipboard
@@ -72,6 +72,7 @@ struct Viewer {
     pages: Vec<PageTexture>,
     glide: Glide,
     cursor: CursorTrail,
+    blink: Blink,
     /// Set when the document cannot be opened; reported after the window closes.
     failure: Arc<Mutex<Option<String>>>,
     #[cfg(feature = "e2e")]
@@ -143,6 +144,7 @@ fn open(
                 pages: Vec::new(),
                 glide: Glide::default(),
                 cursor: CursorTrail::default(),
+                blink: Blink::default(),
                 failure: fail,
                 #[cfg(feature = "e2e")]
                 script: e2e::Script::from_env(),
@@ -374,6 +376,7 @@ impl Viewer {
     }
 
     fn press(&mut self, ctx: &egui::Context, k: Key) {
+        self.blink.reset(ctx.input(|i| i.time));
         let fx = self.ed.key(k);
         self.apply(ctx, fx);
     }
@@ -656,9 +659,12 @@ impl eframe::App for Viewer {
             let drawn = self.glide.step(&self.ed.view, dt);
             let corners = self.cursor_corners();
             let end = self.cursor.step(&self.ed.view, corners, dt);
-            let cursor = corners.map(|c| (c, end));
+            let (shown, change) = self.blink.step(corners, ui.input(|i| i.time));
+            let cursor = corners.filter(|_| shown).map(|c| (c, end));
             if self.glide.moving(&self.ed.view) || self.cursor.moving(corners) {
                 ui.ctx().request_repaint();
+            } else if let Some(t) = change {
+                ui.ctx().request_repaint_after_secs(t as f32);
             }
             let ppp = ui.ctx().pixels_per_point();
             self.draw_pages(&ui.painter_at(area), area, ppp, drawn, self.glide.trail(drawn), cursor);
@@ -800,6 +806,7 @@ mod tests {
             pages: vec![PageTexture::default()],
             glide: Glide::default(),
             cursor: CursorTrail::default(),
+            blink: Blink::default(),
             failure: Arc::default(),
             #[cfg(feature = "e2e")]
             script: None,

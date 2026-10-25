@@ -322,6 +322,51 @@ impl CursorTrail {
     }
 }
 
+/// Seconds the cursor stays shown after a key or a move before it blinks,
+/// then is hidden, then shown, as with Vim's default 'guicursor'.
+const BLINK_WAIT: f64 = 0.7;
+const BLINK_OFF: f64 = 0.4;
+const BLINK_ON: f64 = 0.25;
+/// Seconds after a key or a move that the cursor stops blinking and stays
+/// shown, as GTK's, so that the viewer sleeps again.
+const BLINK_TIMEOUT: f64 = 10.0;
+
+/// When the cursor blinks, from the time of the last key or move.
+#[derive(Default)]
+pub struct Blink {
+    /// When it was last reset, and the cursor's corners then.
+    since: f64,
+    at: Option<[Vec2; 4]>,
+}
+
+impl Blink {
+    /// Shows the cursor from `now` on for a while, as after a key.
+    pub fn reset(&mut self, now: f64) {
+        self.since = now;
+    }
+
+    /// Whether `cursor`, in world positions, is shown at `now`, and in
+    /// how many seconds that changes, if it does. A cursor moved, or
+    /// shown again, starts over.
+    pub fn step(&mut self, cursor: Option<[Vec2; 4]>, now: f64) -> (bool, Option<f64>) {
+        if cursor != self.at {
+            self.at = cursor;
+            self.since = now;
+        }
+        let t = now - self.since;
+        if t >= BLINK_TIMEOUT {
+            return (true, None);
+        }
+        if t < BLINK_WAIT {
+            return (true, Some(BLINK_WAIT - t));
+        }
+        let phase = (t - BLINK_WAIT) % (BLINK_OFF + BLINK_ON);
+        let (shown, next) = if phase < BLINK_OFF { (false, BLINK_OFF - phase) } else { (true, BLINK_OFF + BLINK_ON - phase) };
+        // Shown at the end for good, rather than hidden or briefly shown.
+        (shown, Some(next.min(BLINK_TIMEOUT - t)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,6 +627,41 @@ mod tests {
         g.step(&v, corners(&v, 50.0, 100.0), 0.0);
         assert_eq!(g.step(&v, None, 0.016), None);
         assert_eq!(g.step(&v, corners(&v, 50.0, 300.0), 0.016), None);
+    }
+
+    #[test]
+    fn cursor_blinks_after_a_while_and_then_stays() {
+        let v = view();
+        let at = corners(&v, 50.0, 100.0);
+        let mut b = Blink::default();
+        let close = |(shown, next): (bool, Option<f64>), want: bool, after: f64| {
+            assert_eq!(shown, want);
+            assert!((next.unwrap() - after).abs() < 1e-9, "{next:?} not {after}");
+        };
+        close(b.step(at, 1.0), true, BLINK_WAIT);
+        close(b.step(at, 1.0 + BLINK_WAIT), false, BLINK_OFF);
+        close(b.step(at, 1.0 + BLINK_WAIT + BLINK_OFF), true, BLINK_ON);
+        close(b.step(at, 1.0 + BLINK_WAIT + BLINK_OFF + BLINK_ON + 0.1), false, BLINK_OFF - 0.1);
+        // Ends shown, when it was due to be hidden.
+        let end = 1.0 + BLINK_TIMEOUT;
+        let (_, next) = b.step(at, end - 0.01);
+        assert!(next.unwrap() <= 0.01 + 1e-9);
+        assert_eq!(b.step(at, end), (true, None));
+        assert_eq!(b.step(at, end + 100.0), (true, None));
+    }
+
+    #[test]
+    fn cursor_blink_starts_over_on_a_key_or_a_move() {
+        let v = view();
+        let mut b = Blink::default();
+        b.step(corners(&v, 50.0, 100.0), 0.0);
+        assert!(!b.step(corners(&v, 50.0, 100.0), BLINK_WAIT).0);
+        assert!(b.step(corners(&v, 50.0, 300.0), BLINK_WAIT).0);
+        b.reset(20.0);
+        assert_eq!(b.step(corners(&v, 50.0, 300.0), 20.0), (true, Some(BLINK_WAIT)));
+        // Shown again after it was hidden, as when Insert mode ends.
+        b.step(None, 30.0);
+        assert_eq!(b.step(corners(&v, 50.0, 300.0), 40.0), (true, Some(BLINK_WAIT)));
     }
 
     #[test]
