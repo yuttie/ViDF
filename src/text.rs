@@ -500,13 +500,11 @@ impl DocText {
                 match chars.last_mut() {
                     // Either hyphenated ("con-tinuous") or a real hyphen ("state-of-the-art").
                     Some(last) if prev == '-' => last.optional = true,
-                    // Chinese, Japanese and Korean run on to the next line,
-                    // but a search may have a space there.
-                    Some(_) if cjk(prev) || cjk(g.c) => {
-                        chars.push(Flat { c: ' ', glyph: i - 1, optional: true, line_break: true })
-                    }
                     Some(_) if !prev.is_whitespace() && !g.c.is_whitespace() => {
-                        chars.push(Flat { c: ' ', glyph: i - 1, optional: false, line_break: true })
+                        // Chinese, Japanese and Korean run on to the next line,
+                        // but a search may have a space there.
+                        let optional = cjk(prev) || cjk(g.c);
+                        chars.push(Flat { c: ' ', glyph: i - 1, optional, line_break: true })
                     }
                     _ => {}
                 }
@@ -703,6 +701,14 @@ mod tests {
         assert_eq!(d.search(p(0, 0), "end next", true), Some((p(0, 16), p(0, 22))));
         // Either side of the line break will do.
         assert_eq!(d.matches(0, "pdfを開くpdf"), [(p(0, 23), p(0, 31))]);
+    }
+
+    #[test]
+    fn spaces_at_line_breaks_are_not_doubled() {
+        // MuPDF gives a full-width space, such as one starting a paragraph, as a space.
+        let d = DocText { pages: vec![Some(page(&["前提 ", "として", "前提", " として"]))], ..Default::default() };
+        assert_eq!(d.matches(0, "前提 として"), [(p(0, 0), p(0, 5)), (p(0, 6), p(0, 11))]);
+        assert_eq!(d.matches(0, "前提  として"), []);
     }
 
     #[test]
