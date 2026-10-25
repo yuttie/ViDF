@@ -273,11 +273,12 @@ impl DocText {
 
     /// Vim `f`, or `F` back: the `n`th `c` on the line after `p`, found
     /// by its ASCII letter if full-width. As `t` and `T`, `till` stops
-    /// next to it, and `again`, as `;` repeating them, skips one there.
+    /// next to it, and `again`, as `;` repeating them, skips one there,
+    /// as Vim does but for a count, which goes on past it anyway.
     pub fn find_in_line(&self, p: Pos, c: char, forward: bool, till: bool, again: bool, n: usize) -> Option<Pos> {
         let t = self.page(p.page)?;
         let l = t.line(p.idx);
-        let skip = usize::from(till && again);
+        let skip = usize::from(till && again && n == 1);
         let found = |i: &usize| fold(t.glyphs[*i].c) == fold(c);
         let idx = if forward {
             let i = (p.idx + 1 + skip..l.end).filter(found).nth(n.checked_sub(1)?)?;
@@ -692,6 +693,9 @@ mod tests {
         assert_eq!(f(p(0, 6), 'a', false, true, false, 1), Some(p(0, 6)));
         assert_eq!(f(p(0, 6), 'a', false, true, true, 1), None);
         assert_eq!(f(p(0, 6), 'b', false, true, true, 1), Some(p(0, 5)));
+        // With a count, the one next to it counts, as in Vim.
+        assert_eq!(f(p(0, 4), 'a', true, true, true, 2), Some(p(0, 8)));
+        assert_eq!(f(p(0, 10), 'a', false, true, true, 2), Some(p(0, 6)));
         // Case matters, as in Vim; full width does not.
         assert_eq!(f(p(0, 0), 'B', true, false, false, 1), None);
         let d = DocText { pages: vec![Some(page(&["前提（ＰＤＦ）"]))], ..Default::default() };

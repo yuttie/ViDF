@@ -1496,8 +1496,9 @@ mod tests {
         assert_eq!(at(&mut e, ";"), 9);
         assert_eq!(at(&mut e, ","), 4);
         assert_eq!(at(&mut e, "2ta"), 11);
-        // Past the one next to it, as Vim's ; is.
+        // Past the one next to it, as Vim's ; is, but not with a count.
         assert_eq!(at(&mut e, ";"), 14);
+        assert_eq!(at(&mut e, "3h2;"), 14);
         assert_eq!(at(&mut e, "Fb"), 6);
         assert_eq!(at(&mut e, "Tl"), 2);
         assert_eq!(at(&mut e, ","), 2);
