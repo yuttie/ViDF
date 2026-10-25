@@ -461,7 +461,8 @@ impl Viewer {
         for k in 0..samples {
             // Each time over the ones before by 1/(k+1), so all weigh the same.
             let tint = Color32::WHITE.gamma_multiply(1.0 / (k + 1) as f32);
-            let to_screen = screen(sample(k));
+            let d = sample(k);
+            let to_screen = screen(d);
             for (page, pt) in self.pages.iter().enumerate() {
                 let r = view.page_rect(page);
                 let rect = egui::Rect::from_two_pos(to_screen(r.min), to_screen(r.max));
@@ -471,7 +472,7 @@ impl Viewer {
                 match &pt.shown {
                     Some((tex, scale)) => {
                         let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
-                        let at = page_image_rect(rect, tex.size(), *scale, view.zoom * drawn.scale * ppp, ppp);
+                        let at = page_image_rect(rect, tex.size(), *scale, view.zoom * d.scale * ppp, ppp);
                         painter.image(tex.id(), at, uv, tint);
                     }
                     None => {
@@ -731,12 +732,11 @@ mod tests {
         assert!(!fall_back(Gpu::Default, false, &eframe::Error::AppCreation(Box::new(OnCpu))));
     }
 
-    #[test]
-    fn highlights_are_drawn_at_once_between_the_page_and_notes() {
-        use crate::annot::{Annot, AnnotKind, NOTE_SIZE};
+    /// A viewer of one page with no worker behind it.
+    fn viewer() -> Viewer {
         let (tx, _) = std::sync::mpsc::channel();
         let (_, rx) = std::sync::mpsc::channel();
-        let mut v = Viewer {
+        Viewer {
             ed: Editor::default(),
             worker: Worker { tx, rx: Mutex::new(rx) },
             opened: true,
@@ -747,7 +747,13 @@ mod tests {
             failure: Arc::default(),
             #[cfg(feature = "e2e")]
             script: None,
-        };
+        }
+    }
+
+    #[test]
+    fn highlights_are_drawn_at_once_between_the_page_and_notes() {
+        use crate::annot::{Annot, AnnotKind, NOTE_SIZE};
+        let mut v = viewer();
         let quad = |y| {
             let p = |x, y| Vec2::new(x, y);
             crate::text::Quad { ul: p(50.0, y), ur: p(90.0, y), ll: p(50.0, y + 10.0), lr: p(90.0, y + 10.0) }
@@ -834,6 +840,38 @@ mod tests {
                     assert!((weight - a / n as f32).abs() < 1e-5, "{a} {k} {n}: {weight}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn page_images_zoom_with_each_time_they_are_drawn() {
+        // Landing from a zoom, the first time is drawn at the zoom the
+        // page is rendered at, and the others smaller.
+        let mut v = viewer();
+        let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+        v.ed.open(vec![page], Vec::new(), Vec2::new(800.0, 600.0));
+        let ctx = egui::Context::default();
+        let scale = v.ed.view.zoom;
+        let size = [(600.0 * scale).round() as usize, (800.0 * scale).round() as usize];
+        let image = egui::ColorImage::filled(size, Color32::WHITE);
+        let tex = ctx.load_texture("page", image, TextureOptions::LINEAR);
+        v.pages[0].shown = Some((tex.clone(), scale));
+        let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let drawn = Drawn::still(v.ed.view.center);
+            let trail = Drawn { scale: 0.9, ..drawn };
+            v.draw_pages(&ui.painter_at(area), area, 1.0, drawn, trail, None);
+        });
+        out.textures_delta.clear();
+        let widths = out.shapes.iter().filter_map(|s| match &s.shape {
+            EShape::Mesh(m) if m.texture_id == tex.id() => Some(m.calc_bounds().width()),
+            _ => None,
+        });
+        let widths: Vec<f32> = widths.collect();
+        assert!(widths.len() > 1);
+        assert_eq!(widths[0], size[0] as f32);
+        for (k, w) in widths.iter().enumerate().skip(1) {
+            assert!(*w < widths[k - 1], "{widths:?}");
         }
     }
 
