@@ -1,8 +1,8 @@
-//! Page layout and the viewport over it.
+//! Pages placed by a layout, and the viewport over them.
 //!
-//! Pages are placed by a layout, its top edge at y = 0 and centred on
-//! x = 0. World units are logical pixels: a page point maps to `zoom`
-//! world units, and world y grows upwards as in Bevy.
+//! The layout has its top edge at y = 0 and is centred on x = 0. World
+//! units are logical pixels: a page point maps to `zoom` world units,
+//! and world y grows upwards as in Bevy.
 
 use crate::geom::{Rect, Vec2};
 use crate::layout::Layout;
@@ -27,9 +27,9 @@ pub struct View {
     pub pages: Vec<PageInfo>,
     layout: Layout,
     /// The centre x and the top of each page in points from the middle
-    /// of the top edge of the layout, none for pages left out, and the
-    /// size of the layout.
+    /// of the top edge of the layout, none for pages left out.
     at: Vec<Option<Vec2>>,
+    /// The size of the layout, in points.
     extent: Vec2,
     /// The rows with pages laid out in them, top to bottom.
     rows: Vec<Row>,
@@ -93,7 +93,7 @@ impl View {
         (page..self.pages.len()).chain((0..page).rev()).find(|&p| self.laid_out(p)).unwrap_or(page)
     }
 
-    /// The pages in the layout `n` on from `page`, back if `n` is negative,
+    /// The page in the layout `n` on from `page`, back if `n` is negative,
     /// as far as there are.
     pub fn laid_out_from(&self, page: usize, n: isize) -> usize {
         let (k, laid_out) = (n.unsigned_abs(), |p: &usize| self.laid_out(*p));

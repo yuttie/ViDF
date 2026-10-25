@@ -104,10 +104,11 @@ impl Layout {
         words.join(" ")
     }
 
-    /// The page beside `page`, `steps` cells on, rows down and columns
-    /// right, back for negative steps. Across, it is the nearest page in
-    /// the row past empty cells; down or up, the page nearest to its
-    /// column in the nearest row with pages, as `j` and `k` go in text.
+    /// The page `cols` pages right of `page`, or with `cols` 0, `rows`
+    /// rows with pages down, back for negative counts. Across, it is the
+    /// nearest page in the row past empty cells; down or up, the page
+    /// nearest to its column in the nearest row with pages, as `j` and `k`
+    /// go in text.
     pub fn beside(&self, page: usize, rows: isize, cols: isize) -> Option<usize> {
         let at = |row: &Vec<Option<usize>>| row.iter().position(|&p| p == Some(page));
         let (r, c) = self.rows.iter().enumerate().find_map(|(r, row)| Some((r, at(row)?)))?;

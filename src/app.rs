@@ -226,8 +226,8 @@ fn convert_key(key: EguiKey, ctrl: bool) -> Option<Key> {
     })
 }
 
-/// The parts of `area` that none of `pages`, which do not overlap, cover:
-/// in bands between their tops and bottoms, the gaps between those across
+/// The parts of `area` that none of `pages`, which may overlap, cover: in
+/// bands between their tops and bottoms, the gaps between those across
 /// each band.
 fn bare_rects(area: egui::Rect, pages: &[egui::Rect]) -> Vec<egui::Rect> {
     let mut ys: Vec<f32> = pages.iter().flat_map(|r| [r.top(), r.bottom()]).chain([area.top(), area.bottom()]).collect();
