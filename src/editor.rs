@@ -560,7 +560,7 @@ impl Editor {
             return;
         }
         match k {
-            Key::Char(c @ ('g' | 'z' | ']' | '[' | '"' | 'c' | 'd' | 'Z' | 'f' | 'F' | 't' | 'T')) => {
+            Key::Char(c @ ('g' | 'z' | ']' | '[' | '"' | 'c' | 'a' | 'd' | 'Z' | 'f' | 'F' | 't' | 'T')) => {
                 self.pending.push(c);
                 return;
             }
@@ -665,7 +665,10 @@ impl Editor {
                 }
                 None => self.fail(format!("no color '{c}'")),
             },
-            // Only in a selection, and for this highlight alone, as c is.
+            // The color is for this highlight alone, as c's is for what it
+            // recolors. With no selection, the key is refused, not run as a
+            // command of its own, such as b back a word.
+            ("a", Key::Char(_)) if self.selecting().is_none() => self.fail("highlight a selection (v)"),
             ("a", Key::Char(c)) => match swatch_by_key(c) {
                 Some(i) => {
                     self.highlight_selection(i);
@@ -1592,6 +1595,7 @@ mod tests {
         assert_eq!(refused(&mut e, "x"), 1);
         assert_eq!(refused(&mut e, "cg"), 1);
         assert_eq!(refused(&mut e, "cq"), 1);
+        assert_eq!(refused(&mut e, "ag"), 1);
         assert_eq!(refused(&mut e, "u"), 1);
         assert_eq!(refused(&mut e, ":nope\n"), 1);
         assert_eq!(refused(&mut e, ":color nope\n"), 1);
@@ -1999,11 +2003,16 @@ mod tests {
         assert_eq!(text, "hi!");
         keys(&mut e, "gg]a");
         assert_eq!(e.cursor.idx, 6);
+        // `a` is for highlighting only: it writes no note, and with no
+        // selection, the key after it is refused rather than run.
+        assert_eq!(refused(&mut e, "ab"), 1);
+        assert_eq!((e.mode, e.pending.as_str(), e.cursor.idx, e.annots.len()), (Mode::Normal, "", 6, 1));
+        assert_eq!(e.message, "highlight a selection (v)");
+        // Esc drops it, as it does c.
+        assert_eq!(refused(&mut e, "a\x1b"), 0);
+        assert_eq!(e.pending, "");
         keys(&mut e, "x");
         assert!(e.annots.is_empty());
-        // `a` is for highlighting only.
-        keys(&mut e, "a");
-        assert_eq!(e.mode, Mode::Normal);
     }
 
     #[test]
