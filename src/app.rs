@@ -661,7 +661,10 @@ impl eframe::App for Viewer {
             let drawn = self.glide.step(&self.ed.view, dt);
             let corners = self.cursor_corners();
             let end = self.cursor.step(&self.ed.view, corners, dt);
-            let (shown, change) = self.blink.step(corners, ui.input(|i| i.time));
+            // The overview of keys all but hides the cursor, which stays shown
+            // under it rather than wake the viewer to blink unseen.
+            let seen = corners.filter(|_| !self.ed.help_shown());
+            let (shown, change) = self.blink.step(seen, ui.input(|i| i.time));
             let cursor = corners.map(|c| (c, end, shown));
             if self.glide.moving(&self.ed.view) || self.cursor.moving(corners) {
                 ui.ctx().request_repaint();
@@ -816,9 +819,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_paste_shows_the_cursor_again_as_a_key_does() {
-        // egui hands over Ctrl+V as the text pasted, not as a key.
+    /// A viewer as `viewer`, 800 by 600, with the cursor on the one glyph
+    /// of its page's text.
+    fn viewer_on_a_glyph() -> Viewer {
         let mut v = viewer();
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
         v.ed.open(vec![page], Vec::new(), Vec2::new(800.0, 600.0));
@@ -827,6 +830,13 @@ mod tests {
         let mut text = crate::text::PageText::default();
         text.push_line(0, [crate::text::Glyph { c: 'a', quad }]);
         v.ed.set_text(0, text);
+        v
+    }
+
+    #[test]
+    fn a_paste_shows_the_cursor_again_as_a_key_does() {
+        // egui hands over Ctrl+V as the text pasted, not as a key.
+        let mut v = viewer_on_a_glyph();
         // On the command line, which takes a paste, while the cursor is
         // hidden as it blinks.
         v.ed.key(Key::Char(':'));
@@ -837,6 +847,42 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(v.ed.status().0, ":1");
         assert_eq!(v.blink.step(corners, hidden).0, 1.0);
+    }
+
+    #[test]
+    fn the_cursor_blinks_only_where_it_is_seen() {
+        use eframe::App;
+        let mut v = viewer_on_a_glyph();
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        // How long the viewer sleeps after a frame at `time`.
+        let mut sleeps = |v: &mut Viewer, time: f64| {
+            let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0 + STATUS_HEIGHT)));
+            let input = egui::RawInput { screen_rect, time: Some(time), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| v.ui(ui, &mut frame));
+            out.textures_delta.clear();
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        };
+        // Some way into a fade, from when the cursor is first shown.
+        let corners = v.cursor_corners();
+        let mut blink = Blink::default();
+        let into_fade = |t: &f64| (0.01..0.99).contains(&blink.step(corners, *t).0);
+        let fading = (0..1000).map(|i| i as f64 / 100.0).find(into_fade).unwrap();
+        // egui repaints at once after its first two frames.
+        for _ in 0..2 {
+            sleeps(&mut v, 0.0);
+        }
+        // Not under the overview of keys, however long after a key.
+        for k in ":help".chars().map(Key::Char).chain([Key::Enter]) {
+            v.press(&ctx, k);
+        }
+        for t in [0.0, fading, 20.0] {
+            assert_eq!(sleeps(&mut v, t), std::time::Duration::MAX, "{t}");
+        }
+        // Closed, it blinks again from then, each frame as it fades.
+        v.press(&ctx, Key::Char('q'));
+        sleeps(&mut v, 20.0);
+        assert_eq!(sleeps(&mut v, 20.0 + fading), std::time::Duration::ZERO);
     }
 
     #[test]
