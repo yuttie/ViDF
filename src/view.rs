@@ -365,6 +365,91 @@ impl Glide {
     }
 }
 
+/// Where pages are drawn as they go to a new layout: each glides from
+/// where it was on screen to where it goes, as the viewport glides when
+/// scrolled, so that it is seen to move. Pages newly laid out are drawn
+/// where they go at once, and those left out are no longer drawn.
+#[derive(Default)]
+pub struct PageGlide {
+    /// How far each page is drawn from where the view puts it, in world
+    /// units, and how far it was as the shutter opened this frame; empty
+    /// while none moves.
+    off: Vec<Vec2>,
+    trail: Vec<Vec2>,
+    /// The layout of the view drawn last frame, where it put the pages,
+    /// the zoom and how the viewport was drawn; none before the first
+    /// frame.
+    shown: Option<(u64, Vec<Option<Vec2>>, f32, Drawn)>,
+}
+
+impl PageGlide {
+    /// Moves the pages drawn `dt` seconds on towards where `view` puts
+    /// them, with the viewport drawn as `drawn`. A new layout starts each
+    /// page where it was drawn last frame, at most a screen away, as a
+    /// glide of the viewport starts.
+    pub fn step(&mut self, view: &View, drawn: Drawn, dt: f32) {
+        // Where the top middle of a page at `at` is on screen.
+        let on_screen = |at: Vec2, zoom: f32, off: Vec2, d: Drawn| {
+            (Vec2::new(at.x, -at.y) * zoom + off - d.center) * d.scale
+        };
+        self.shown = match self.shown.take() {
+            Some((layouts, at, zoom, before)) if layouts != view.layouts => {
+                let off = (0..view.pages.len()).map(|page| match (at.get(page).copied().flatten(), view.at[page]) {
+                    (Some(was), Some(is)) => {
+                        let was = on_screen(was, zoom, self.offset(page, 0.0), before);
+                        ((was - on_screen(is, view.zoom, Vec2::ZERO, drawn)) / drawn.scale).clamp(-view.size, view.size)
+                    }
+                    _ => Vec2::ZERO,
+                });
+                self.off = off.collect();
+                Some((view.layouts, view.at.clone(), view.zoom, drawn))
+            }
+            Some((layouts, at, zoom, _)) => {
+                // In world units, which scale with the zoom.
+                self.off.iter_mut().for_each(|o| *o *= view.zoom / zoom);
+                Some((layouts, at, view.zoom, drawn))
+            }
+            None => Some((view.layouts, view.at.clone(), view.zoom, drawn)),
+        };
+        let from = std::mem::take(&mut self.off);
+        let decay = (-dt / GLIDE_TIME).exp();
+        if from.iter().any(|&f| (f * decay).abs().max_element() >= GLIDE_LANDS) {
+            self.off = from.iter().map(|&f| f * decay).collect();
+        }
+        // Blurred back the way it came, also as it lands.
+        self.trail = from.iter().enumerate().map(|(page, &f)| self.offset(page, 0.0).lerp(f, SHUTTER)).collect();
+        if self.trail.iter().all(|&t| t == Vec2::ZERO) {
+            self.trail.clear();
+        }
+    }
+
+    /// How far `page` is drawn from where the view puts it, in world units,
+    /// `t` of the way back along this frame's blur.
+    pub fn offset(&self, page: usize, t: f32) -> Vec2 {
+        let off = self.off.get(page).copied().unwrap_or_default();
+        off.lerp(self.trail.get(page).copied().unwrap_or(off), t)
+    }
+
+    /// How far a page moves at most along this frame's blur, in world units.
+    pub fn span(&self) -> f32 {
+        let moves = self.trail.iter().enumerate().map(|(page, &t)| (t - self.offset(page, 0.0)).length());
+        moves.fold(0.0, f32::max)
+    }
+
+    /// How far a page is drawn at most from where the view puts it, either
+    /// way, in world units.
+    pub fn reach(&self) -> f32 {
+        self.off.iter().chain(&self.trail).map(|o| o.abs().max_element()).fold(0.0, f32::max)
+    }
+
+    /// Whether a page is not yet where the view puts it, was blurred as it
+    /// landed, so that a sharp frame follows, or is yet to start for a new
+    /// layout.
+    pub fn moving(&self, view: &View) -> bool {
+        !self.off.is_empty() || !self.trail.is_empty() || self.shown.as_ref().is_some_and(|s| s.0 != view.layouts)
+    }
+}
+
 /// The trail the cursor leaves: the cursor goes where it goes at once,
 /// and a trail from where it was shrinks into it as the view glides, so
 /// that where it went can be seen.
@@ -849,6 +934,49 @@ mod tests {
         assert_eq!((d, g.trail(d)), (Drawn::still(v.center), Drawn::still(v.center)));
         assert!(!g.moving(&v));
         assert_eq!(c.step(&v, corners(&v, 50.0, 300.0), 0.016), None);
+    }
+
+    #[test]
+    fn pages_glide_from_where_they_were_to_a_new_layout() {
+        let mut v = view();
+        let (mut g, mut pages, mut c) = (Glide::default(), PageGlide::default(), CursorTrail::default());
+        // A frame, as the app draws it.
+        let step = |g: &mut Glide, pages: &mut PageGlide, v: &View, dt: f32| {
+            let d = g.step(v, dt);
+            pages.step(v, d, dt);
+            assert_eq!(g.trail(d), d);
+            d
+        };
+        let on_screen = |v: &View, d: Drawn, pages: &PageGlide, page| v.page_rect(page).min + pages.offset(page, 0.0) - d.center;
+        let d = step(&mut g, &mut pages, &v, 0.0);
+        c.step(&v, corners(&v, 50.0, 100.0), 0.0);
+        let before = [0, 1, 2].map(|page| on_screen(&v, d, &pages, page));
+        // 0 1
+        // 2
+        v.set_layout(Layout::columns(3, 2));
+        v.scroll(Vec2::new(-100.0, 0.0));
+        // The view lands at once, and the cursor leaves no trail.
+        let d = step(&mut g, &mut pages, &v, 0.0);
+        assert_eq!(d, Drawn::still(v.center));
+        assert_eq!(c.step(&v, corners(&v, 50.0, 100.0), 0.0), None);
+        // Each page starts where it was, at most a screen away.
+        assert!((on_screen(&v, d, &pages, 0) - before[0]).length() < 1e-3);
+        for page in [1, 2] {
+            let off = (before[page] - (v.page_rect(page).min - d.center)).clamp(-v.size, v.size);
+            assert!((pages.offset(page, 0.0) - off).length() < 1e-3, "{page}");
+        }
+        assert_eq!(pages.offset(1, 0.0).y, -v.size.y);
+        // Then glides, blurred back the way it came, and lands.
+        let start = pages.offset(1, 0.0);
+        step(&mut g, &mut pages, &v, 0.016);
+        let (off, trail) = (pages.offset(1, 0.0), pages.offset(1, 1.0));
+        assert!(off.length() < start.length() && (trail - off.lerp(start, SHUTTER)).length() < 1e-3);
+        assert!(pages.moving(&v) && pages.span() > 0.0);
+        for _ in 0..60 {
+            step(&mut g, &mut pages, &v, 0.016);
+        }
+        assert!(!pages.moving(&v));
+        assert_eq!([0, 1, 2].map(|page| pages.offset(page, 1.0)), [Vec2::ZERO; 3]);
     }
 
     #[test]
