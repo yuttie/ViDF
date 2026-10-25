@@ -67,7 +67,7 @@ pub const SECTIONS: &[Section] = &[
     Section {
         title: "In a selection",
         keys: &[
-            ("a", "highlight it; also s, Enter"),
+            ("s Enter", "highlight it in the current color; ag green"),
             ("y", "copy its text to the clipboard"),
             ("x d", "delete what it touches; cg makes that green"),
             ("o", "go to its other end"),
