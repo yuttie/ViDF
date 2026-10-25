@@ -97,8 +97,8 @@ pub struct Editor {
     pub color: usize,
     pub message: String,
     last_search: Option<(String, bool)>,
-    /// The letter `f`, `F`, `t` or `T` went to last, whether forward and
-    /// whether till, for `;` and `,` to repeat.
+    /// The letter `f`, `F`, `t` or `T` looked for last, whether forward and
+    /// whether till, for `;` and `,` to repeat; as in Vim, also one not found.
     last_find: Option<(char, bool, bool)>,
     /// Whether the matches of the last search are shown; `:noh` and ^L
     /// hide them until the next search.
@@ -1530,6 +1530,14 @@ mod tests {
         keys(&mut e, "0vf ");
         assert_eq!((e.mode, e.cursor.idx), (Mode::Visual { line: false }, 5));
         assert_eq!(refused(&mut editor(), ";"), 1);
+    }
+
+    #[test]
+    fn repeats_the_letter_looked_for_last_found_or_not() {
+        // "alpha beta gamma": a at 4, 9, 12 and 15.
+        let mut e = editor();
+        assert_eq!(refused(&mut e, "fafq;"), 2);
+        assert_eq!(e.cursor.idx, 4);
     }
 
     #[test]
