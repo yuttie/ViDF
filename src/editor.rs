@@ -1703,9 +1703,18 @@ mod tests {
     #[test]
     fn selections_extend_to_searches() {
         let mut e = editor();
+        // The left and right edges of each quad drawn as selected.
+        let selected = |e: &Editor| {
+            let still = Drawn::still(e.view.center);
+            let edges = |s: &Shape| match s {
+                Shape::Quad { quad, color, .. } if *color == SELECTION => Some((quad.ul.x, quad.ur.x)),
+                _ => None,
+            };
+            e.shapes(still, still).iter().filter_map(edges).collect::<Vec<_>>()
+        };
         keys(&mut e, "v/gam");
-        // Still shown while the search is typed.
-        assert_eq!(e.selecting(), Some(false));
+        // Still shown while the search is typed: the "a" of "alpha".
+        assert_eq!(selected(&e), [(50.0, 56.0)]);
         assert_eq!(keys(&mut e, "\ny"), vec![Effect::Yank("alpha beta g".into())]);
         keys(&mut e, "$v?be\n");
         assert_eq!(e.mode, Mode::Visual { line: false });
@@ -1713,8 +1722,9 @@ mod tests {
         // Cancelled, the search leaves the selection as it was.
         keys(&mut e, "ggvw/delta\x1b");
         assert_eq!((e.mode, e.cursor.idx), (Mode::Visual { line: false }, 6));
+        // Of lines, the whole of "alpha beta gamma", not only "alpha b".
         keys(&mut e, "V/delta");
-        assert_eq!(e.selecting(), Some(true));
+        assert_eq!(selected(&e), [(50.0, 146.0)]);
         keys(&mut e, "\x1b\x1b/beta\n");
         assert_eq!(e.mode, Mode::Normal);
     }
