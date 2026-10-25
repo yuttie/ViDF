@@ -22,7 +22,7 @@ pub struct Annot {
 
 /// Width of a glyph in the UI's monospace font, relative to the font size.
 pub const CHAR_WIDTH: f32 = 0.6;
-const LINE_HEIGHT: f32 = 1.25;
+pub const LINE_HEIGHT: f32 = 1.25;
 pub const NOTE_PADDING: f32 = 2.0;
 pub const NOTE_SIZE: f32 = 9.0;
 
@@ -66,6 +66,7 @@ fn line_width(line: &str) -> f32 {
 }
 
 /// Width of a note that holds `text` with no line wrapped.
+#[cfg(test)]
 pub fn natural_width(text: &str, size: f32) -> f32 {
     text.lines().map(line_width).fold(CHAR_WIDTH, f32::max) * size + 2.0 * NOTE_PADDING
 }
