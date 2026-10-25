@@ -554,7 +554,10 @@ impl Editor {
                 self.follow_cursor();
             }
             ("z", Key::Char('p')) => self.view.fit_page(self.page()),
-            ("z", Key::Char('P')) => self.view.fit_layout(),
+            ("z", Key::Char('P')) => {
+                self.view.fit_layout();
+                self.follow_cursor();
+            }
             ("z", Key::Char(c @ ('h' | 'l' | 'H' | 'L'))) => {
                 let by = match c {
                     'h' | 'l' => 3.0 * 12.0 * self.view.zoom * n as f32,
@@ -1630,6 +1633,15 @@ mod tests {
         assert_eq!(e.message, "layout: vertical");
         keys(&mut e, ":layout -\n");
         assert_eq!(e.message, "layout: no pages");
+    }
+
+    #[test]
+    fn fitting_a_layout_too_large_to_fit_keeps_the_cursor_on_screen() {
+        // 34 pages side by side are wider than the screen at 10%.
+        let mut e = editor_pages(&[true; 34]);
+        keys(&mut e, ":layout h\nzP");
+        assert_eq!(e.view.zoom, crate::view::MIN_ZOOM);
+        assert!(e.view.viewport().contains(e.cursor_world().unwrap().center()));
     }
 
     #[test]
