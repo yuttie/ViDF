@@ -220,11 +220,11 @@ fn page_image_rect(rect: egui::Rect, size: [usize; 2], scale: f32, current: f32,
 
 /// The opacity to draw something of opacity `a` with the `k`th of `n`
 /// times, over the ones before, so that where all cover a place each
-/// weighs the same and they show as it would once: the kth leaves 1 - a
-/// k/n of what was under them all.
+/// weighs a/n and they show as it would once: the ones after the kth
+/// leave 1 - a (n - 1 - k)/n of what it draws.
 fn blur_alpha(a: f32, k: usize, n: usize) -> f32 {
     let n = n as f32;
-    (a / n / (1.0 - a * k as f32 / n)).min(1.0)
+    (a / n / (1.0 - a * (n - 1.0 - k as f32) / n)).min(1.0)
 }
 
 /// The band a quad sweeps from `tail` to `head`, `color` at the head
@@ -825,13 +825,14 @@ mod tests {
     fn blurred_shapes_show_as_they_would_once() {
         for a in [0.15, 0.45, 1.0] {
             for n in [1, 2, 7, 32] {
-                // Over black, in white, all n times at the same place.
-                let shown = (0..n).fold(0.0, |under, k| {
-                    let alpha = blur_alpha(a, k, n);
-                    assert!((0.0..=1.0).contains(&alpha), "{a} {k} {n}");
-                    under * (1.0 - alpha) + alpha
-                });
-                assert!((shown - a).abs() < 1e-5, "{a} {n}: {shown}");
+                let alphas: Vec<f32> = (0..n).map(|k| blur_alpha(a, k, n)).collect();
+                assert!(alphas.iter().all(|alpha| (0.0..=1.0).contains(alpha)), "{a} {n}");
+                // All n times at the same place, each weighs a/n in what
+                // shows: what it draws, less what the ones after it cover.
+                for k in 0..n {
+                    let weight = alphas[k + 1..].iter().fold(alphas[k], |w, alpha| w * (1.0 - alpha));
+                    assert!((weight - a / n as f32).abs() < 1e-5, "{a} {k} {n}: {weight}");
+                }
             }
         }
     }
