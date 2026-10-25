@@ -1141,6 +1141,44 @@ mod tests {
     }
 
     #[test]
+    fn errors_that_come_from_no_key_shake_the_pages_too() {
+        use eframe::App;
+        let mut v = viewer_on_a_glyph();
+        let (tx, rx) = std::sync::mpsc::channel();
+        v.worker.rx = Mutex::new(rx);
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        // Whether the pages shake after a frame at `time`, as eframe runs
+        // it, asked to close the window or not.
+        let mut shakes = |v: &mut Viewer, time: f64, close: bool| {
+            let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0 + STATUS_HEIGHT)));
+            let mut input = egui::RawInput { screen_rect, time: Some(time), ..Default::default() };
+            if close {
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                v.logic(ui.ctx(), &mut frame);
+                v.ui(ui, &mut frame);
+            });
+            out.textures_delta.clear();
+            v.shake.moving()
+        };
+        // A write, which the worker says later is done or has failed.
+        tx.send(Response::Saved(Ok(Vec::new()))).unwrap();
+        assert!(!shakes(&mut v, 0.0, false));
+        tx.send(Response::Saved(Err("disk full".into()))).unwrap();
+        assert!(shakes(&mut v, 0.0, false));
+        assert_eq!(v.ed.status().0, "write failed: disk full");
+        // Closing the window, as the window manager asks, with an
+        // annotation unsaved.
+        v.ed.key(Key::Char('v'));
+        v.ed.key(Key::Char('a'));
+        assert!(!shakes(&mut v, 1.0, false));
+        assert!(shakes(&mut v, 1.0, true));
+        assert!(v.ed.status().0.starts_with("unsaved annotations"), "{:?}", v.ed.status());
+    }
+
+    #[test]
     fn highlights_are_drawn_at_once_between_the_page_and_notes() {
         use crate::annot::{Annot, AnnotKind, NOTE_SIZE};
         let mut v = viewer();
