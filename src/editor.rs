@@ -581,12 +581,17 @@ impl Editor {
                 self.follow_cursor();
             }
             ("z", Key::Char(c @ ('h' | 'l' | 'H' | 'L'))) => {
+                let before = (self.cursor, self.view.center);
                 let by = match c {
                     'h' | 'l' => 3.0 * 12.0 * self.view.zoom * n as f32,
                     _ => self.view.size.x / 2.0,
                 };
                 self.view.scroll(Vec2::new(if c.eq_ignore_ascii_case(&'h') { -by } else { by }, 0.0));
                 self.keep_cursor_on_screen();
+                // At the edge, as ^E and ^Y are.
+                if (self.cursor, self.view.center) == before {
+                    self.refused += 1;
+                }
             }
             // As Vim goes to the window beside.
             ("^W", Key::Char('h') | Key::Ctrl('h') | Key::Left) => self.to_page_beside(0, -(n as isize)),
@@ -1442,6 +1447,17 @@ mod tests {
         // With no text at all, nor is there a line or a last glyph.
         let mut e = editor_pages(&[false]);
         assert_eq!(refused(&mut e, "0$GM"), 4);
+    }
+
+    #[test]
+    fn scrolls_sideways_at_the_edge_are_refused() {
+        // The width fits, as when a PDF opens.
+        let mut e = editor();
+        assert_eq!(refused(&mut e, "zlzhzLzH"), 4);
+        keys(&mut e, ":zoom 300\n");
+        assert_eq!(refused(&mut e, "zLzlzhzH"), 0);
+        keys(&mut e, "zHzHzH");
+        assert_eq!(refused(&mut e, "zhzl"), 1);
     }
 
     #[test]
