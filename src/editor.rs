@@ -454,7 +454,7 @@ impl Editor {
         if self.count_digit(k) {
             return;
         }
-        if self.motion(k) {
+        if self.motion(k) || self.view_key(k) {
             return;
         }
         match k {
@@ -471,15 +471,25 @@ impl Editor {
             Key::Char(':') => self.start_line(Mode::Command),
             Key::Char('/') => self.start_line(Mode::Search { forward: true }),
             Key::Char('?') => self.start_line(Mode::Search { forward: false }),
-            Key::Char('+') | Key::Char('=') => self.zoom(1.1f32.powi(self.count.unwrap_or(1) as i32)),
-            Key::Char('-') => self.zoom(1.1f32.powi(-(self.count.unwrap_or(1) as i32))),
-            Key::Ctrl('g') => self.message = self.info(),
-            // As Neovim maps it by default.
-            Key::Ctrl('l') => self.hide_matches(),
             Key::Esc => {}
             _ => {}
         }
         self.count = None;
+    }
+
+    /// Keys other than motions shared by normal and visual mode.
+    fn view_key(&mut self, k: Key) -> bool {
+        let n = self.count.unwrap_or(1) as i32;
+        match k {
+            Key::Char('+') | Key::Char('=') => self.zoom(1.1f32.powi(n)),
+            Key::Char('-') => self.zoom(1.1f32.powi(-n)),
+            Key::Ctrl('g') => self.message = self.info(),
+            // As Neovim maps it by default.
+            Key::Ctrl('l') => self.hide_matches(),
+            _ => return false,
+        }
+        self.count = None;
+        true
     }
 
     fn prefixed(&mut self, p: &str, k: Key, fx: &mut Vec<Effect>) {
@@ -567,20 +577,11 @@ impl Editor {
         }
         if !self.pending.is_empty() {
             let p = std::mem::take(&mut self.pending);
-            let count = self.count.take();
-            if let ("g", Key::Char('g')) = (p.as_str(), k) {
-                let page = count.map_or(0, |c| c.saturating_sub(1));
-                self.cursor = self.goto_page(page);
-                self.follow_cursor();
-            } else if let ("\"", Key::Char(c)) = (p.as_str(), k) {
-                if let Some(i) = swatch_by_key(c) {
-                    self.color = i;
-                    self.message = format!("color: {}", PALETTE[i].name);
-                }
-            }
+            self.prefixed(&p, k, fx);
+            self.count = None;
             return;
         }
-        if self.motion(k) {
+        if self.motion(k) || self.view_key(k) {
             return;
         }
         match k {
@@ -590,7 +591,7 @@ impl Editor {
                 self.mode = if self.mode == (Mode::Visual { line }) { Mode::Normal } else { Mode::Visual { line } };
             }
             Key::Char('o') => std::mem::swap(&mut self.anchor, &mut self.cursor),
-            Key::Char(c @ ('g' | '"')) => {
+            Key::Char(c @ ('g' | 'z' | ']' | '[' | '"')) => {
                 // The count is for the key that completes it, as in `3gg`.
                 self.pending.push(c);
                 return;
@@ -1618,6 +1619,30 @@ mod tests {
         e.key(Key::Ctrl('y'));
         assert_eq!(e.view.center, center);
         assert_eq!((e.mode, e.anchor), (Mode::Visual { line: false }, anchor));
+    }
+
+    #[test]
+    fn selections_zoom_and_place_the_view() {
+        let mut e = editor();
+        keys(&mut e, "vw");
+        let (anchor, zoom) = (e.anchor, e.view.zoom);
+        keys(&mut e, "+");
+        assert!(e.view.zoom > zoom);
+        keys(&mut e, "-zw");
+        let center = e.view.center;
+        keys(&mut e, "zt");
+        assert_ne!(e.view.center, center);
+        e.key(Key::Ctrl('g'));
+        assert_eq!(e.message, "2 pages, 0 annotations");
+        assert_eq!((e.mode, e.anchor), (Mode::Visual { line: false }, anchor));
+    }
+
+    #[test]
+    fn selections_extend_to_annotations() {
+        let mut e = editor();
+        keys(&mut e, "wwvea");
+        keys(&mut e, "ggv]a");
+        assert_eq!((e.mode, e.anchor, e.cursor.idx), (Mode::Visual { line: false }, Pos { page: 0, idx: 0 }, 11));
     }
 
     #[test]
