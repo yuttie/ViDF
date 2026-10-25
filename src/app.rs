@@ -457,11 +457,11 @@ impl Viewer {
             + (trail.scale / drawn.scale - 1.0).abs() * area.size().length() / 2.0;
         let count = |span: f32| ((span * ppp / BLUR_STEP).ceil() as usize).clamp(1, MAX_BLUR_SAMPLES);
         let samples = count(span);
-        let sample = |k: usize| drawn.lerp(trail, k as f32 / samples as f32);
-        for k in 0..samples {
+        // How the viewport is drawn each time.
+        let times: Vec<Drawn> = (0..samples).map(|k| drawn.lerp(trail, k as f32 / samples as f32)).collect();
+        for (k, &d) in times.iter().enumerate() {
             // Each time over the ones before by 1/(k+1), so all weigh the same.
             let tint = Color32::WHITE.gamma_multiply(1.0 / (k + 1) as f32);
-            let d = sample(k);
             let to_screen = screen(d);
             for (page, pt) in self.pages.iter().enumerate() {
                 let r = view.page_rect(page);
@@ -498,8 +498,7 @@ impl Viewer {
                 painter.add(done.shape(painter.clip_rect()));
             }
             // Each shape is blurred with the pages.
-            for k in 0..samples {
-                let d = sample(k);
+            for (k, &d) in times.iter().enumerate() {
                 let to_page = |page: usize, p: Vec2| screen(d)(view.to_world(page, p));
                 let fade = |[r, g, b, a]: [f32; 4]| color([r, g, b, blur_alpha(a, k, samples)]);
                 match shape {
@@ -538,8 +537,8 @@ impl Viewer {
             // Each time so faint that where all cover it shows as it would once.
             let [r, g, b, a] = CURSOR;
             let faint = color([r, g, b, 1.0 - (1.0 - a).powf(1.0 / samples as f32)]);
-            for k in 0..samples {
-                let points = corners.map(screen(sample(k))).to_vec();
+            for &d in &times {
+                let points = corners.map(screen(d)).to_vec();
                 painter.add(EShape::convex_polygon(points, faint, Stroke::NONE));
             }
         }
