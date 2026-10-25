@@ -1,11 +1,11 @@
 //! Page layout and the viewport over it.
 //!
-//! Pages are stacked vertically and centred on x = 0. World units are
-//! logical pixels: a page point maps to `zoom` world units, and world y
-//! grows upwards as in Bevy.
+//! Pages are placed by a layout, its top edge at y = 0 and centred on
+//! x = 0. World units are logical pixels: a page point maps to `zoom`
+//! world units, and world y grows upwards as in Bevy.
 
 use crate::geom::{Rect, Vec2};
-
+use crate::layout::Layout;
 use crate::pdf::PageInfo;
 
 const PAGE_GAP: f32 = 12.0;
@@ -22,8 +22,11 @@ const SHUTTER: f32 = 0.5;
 #[derive(Default)]
 pub struct View {
     pub pages: Vec<PageInfo>,
-    /// Top of each page in points from the top of the document.
-    offsets: Vec<f32>,
+    layout: Layout,
+    /// The centre x and the top of each page in points from the middle
+    /// of the top edge of the layout, and the size of the layout.
+    at: Vec<Vec2>,
+    extent: Vec2,
     pub zoom: f32,
     /// World position at the centre of the viewport.
     pub center: Vec2,
@@ -33,49 +36,58 @@ pub struct View {
 
 impl View {
     pub fn new(pages: Vec<PageInfo>, size: Vec2) -> Self {
-        let mut offsets = Vec::with_capacity(pages.len());
-        let mut y = 0.0;
-        for p in &pages {
-            offsets.push(y);
-            y += p.size.y + PAGE_GAP;
-        }
-        let mut v = View { pages, offsets, zoom: 1.0, center: Vec2::ZERO, size };
+        let layout = Layout::vertical(pages.len());
+        let mut v = View { pages, zoom: 1.0, size, ..Default::default() };
+        v.set_layout(layout);
         v.fit_width();
-        v.center.y = -v.size.y / 2.0 + PAGE_GAP * v.zoom;
+        // At the top left.
+        v.center = (v.size / 2.0 - PAGE_GAP * v.zoom) * Vec2::new(1.0, -1.0) - Vec2::new(v.extent.x * v.zoom / 2.0, 0.0);
+        v.clamp();
         v
+    }
+
+    pub fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    /// Lays the pages out by `layout`, at the same zoom and centre.
+    pub fn set_layout(&mut self, layout: Layout) {
+        let sizes: Vec<_> = self.pages.iter().map(|p| p.size).collect();
+        (self.at, self.extent) = layout.place(&sizes, PAGE_GAP);
+        self.layout = layout;
+        self.clamp();
     }
 
     pub fn is_empty(&self) -> bool {
         self.pages.is_empty()
     }
 
-    fn max_width(&self) -> f32 {
-        self.pages.iter().map(|p| p.size.x).fold(1.0, f32::max)
-    }
-
     pub fn to_world(&self, page: usize, p: Vec2) -> Vec2 {
         let info = &self.pages[page];
         let local = p - info.origin;
-        Vec2::new((local.x - info.size.x / 2.0) * self.zoom, -(self.offsets[page] + local.y) * self.zoom)
+        let at = self.at[page];
+        Vec2::new((at.x + local.x - info.size.x / 2.0) * self.zoom, -(at.y + local.y) * self.zoom)
     }
 
     /// The point of `page` at world position `w`, which may be off the page.
     pub fn to_page(&self, page: usize, w: Vec2) -> Vec2 {
         let info = &self.pages[page];
-        let local = Vec2::new(w.x / self.zoom + info.size.x / 2.0, -w.y / self.zoom - self.offsets[page]);
+        let at = self.at[page];
+        let local = Vec2::new(w.x / self.zoom - at.x + info.size.x / 2.0, -w.y / self.zoom - at.y);
         local + info.origin
     }
 
-    /// The page under world position `w` (the nearest one in gaps) and the
-    /// point on it.
+    /// The page under world position `w` (the nearest one off the pages,
+    /// the first of those as near) and the point on it nearest to `w`.
     pub fn from_world(&self, w: Vec2) -> Option<(usize, Vec2)> {
-        if self.is_empty() {
-            return None;
-        }
-        let y = -w.y / self.zoom;
-        let page = self.offsets.partition_point(|&o| o <= y).saturating_sub(1);
+        let away = |page: usize| {
+            let info = &self.pages[page];
+            let p = self.to_page(page, w);
+            (p - p.clamp(info.origin, info.origin + info.size)).length_squared()
+        };
+        let page = (0..self.pages.len()).min_by(|&a, &b| away(a).total_cmp(&away(b)))?;
         let info = &self.pages[page];
-        Some((page, self.to_page(page, w).min(info.origin + info.size)))
+        Some((page, self.to_page(page, w).clamp(info.origin, info.origin + info.size)))
     }
 
     pub fn page_rect(&self, page: usize) -> Rect {
@@ -93,27 +105,25 @@ impl View {
         Rect::from_center_size(self.center, self.size)
     }
 
-    /// Whether some of `page` is between the top and bottom of the
-    /// viewport.
+    /// Whether some of `page` is in the viewport.
     pub fn shows(&self, page: usize) -> bool {
         let still = Drawn::still(self.center);
         self.shows_from(page, still, still)
     }
 
-    /// Whether some of `page` is between the top and bottom of the
-    /// viewport anywhere as it is drawn from `drawn` back to `trail`. In
-    /// between, the viewport reaches no further than at the two ends, as
-    /// its centre moves evenly and its height changes by the same factor
-    /// over each step of the way.
+    /// Whether some of `page` is in the viewport anywhere as it is drawn
+    /// from `drawn` back to `trail`. In between, the viewport reaches no
+    /// further than at the two ends, as its centre moves evenly and its
+    /// size changes by the same factor over each step of the way.
     pub fn shows_from(&self, page: usize, drawn: Drawn, trail: Drawn) -> bool {
         self.shows_rect_from(self.page_rect(page), drawn, trail)
     }
 
-    /// Whether some of `r`, in world units, is between the top and bottom
-    /// of the viewport anywhere as it is drawn from `drawn` back to `trail`.
+    /// Whether some of `r`, in world units, is in the viewport anywhere
+    /// as it is drawn from `drawn` back to `trail`.
     pub fn shows_rect_from(&self, r: Rect, drawn: Drawn, trail: Drawn) -> bool {
         let [a, b] = [drawn, trail].map(|d| Rect::from_center_size(d.center, self.size / d.scale));
-        r.max.y >= a.min.y.min(b.min.y) && r.min.y <= a.max.y.max(b.max.y)
+        r.max.cmpge(a.min.min(b.min)).all() && r.min.cmple(a.max.max(b.max)).all()
     }
 
     pub fn set_zoom(&mut self, zoom: f32) {
@@ -123,8 +133,9 @@ impl View {
         self.clamp();
     }
 
+    /// Fits the width of the layout.
     pub fn fit_width(&mut self) {
-        let z = (self.size.x - 2.0 * PAGE_GAP) / self.max_width();
+        let z = (self.size.x - 2.0 * PAGE_GAP) / self.extent.x.max(1.0);
         self.set_zoom(z);
     }
 
@@ -132,7 +143,8 @@ impl View {
         let info = self.pages[page];
         let z = ((self.size.x - 2.0 * PAGE_GAP) / info.size.x).min((self.size.y - 2.0 * PAGE_GAP) / info.size.y);
         self.set_zoom(z);
-        self.center.y = self.page_rect(page).center().y;
+        self.center = self.page_rect(page).center();
+        self.clamp();
     }
 
     pub fn scroll(&mut self, by: Vec2) {
@@ -142,15 +154,17 @@ impl View {
 
     /// Keeps some of the document on screen.
     fn clamp(&mut self) {
-        let Some(last) = self.pages.len().checked_sub(1) else { return };
-        let bottom = self.page_rect(last).min.y;
+        if self.is_empty() {
+            return;
+        }
+        let bottom = -self.extent.y * self.zoom;
         let half = self.size / 2.0;
         let gap = PAGE_GAP * self.zoom;
         let hi = gap - half.y;
         let lo = (bottom - gap + half.y).min(hi);
         self.center.y = self.center.y.clamp(lo, hi);
-        let w = self.max_width() * self.zoom / 2.0;
-        let slack = (w - half.x + PAGE_GAP * self.zoom).max(0.0);
+        let w = self.extent.x * self.zoom / 2.0;
+        let slack = (w - half.x + gap).max(0.0);
         self.center.x = self.center.x.clamp(-slack, slack);
     }
 
@@ -181,6 +195,23 @@ impl View {
 
     pub fn page_top(&self, page: usize) -> f32 {
         self.page_rect(page).max.y
+    }
+
+    /// Puts the top of `page` at the top of the viewport, and scrolls
+    /// sideways as little as needed to show its width, or as much of it
+    /// as fits.
+    pub fn show_page(&mut self, page: usize) {
+        let r = self.page_rect(page);
+        let gap = PAGE_GAP * self.zoom;
+        let (lo, hi) = (r.min.x - gap, r.max.x + gap);
+        let view = self.viewport();
+        self.center.x += if hi - lo <= self.size.x {
+            (hi - view.max.x).max(0.0) + (lo - view.min.x).min(0.0)
+        } else {
+            // Wider than the viewport, the page fills it.
+            (lo - view.min.x).max(0.0) + (hi - view.max.x).min(0.0)
+        };
+        self.place(r.max.y, 0.0);
     }
 
     /// The page nearest to the centre of the viewport.
@@ -414,6 +445,50 @@ mod tests {
         let (page, q) = v.from_world(w).unwrap();
         assert_eq!(page, 1);
         assert!((q - p).length() < 1e-3);
+    }
+
+    fn side_by_side() -> View {
+        let mut v = view();
+        v.set_layout(Layout::horizontal(3));
+        v.show_page(0);
+        v
+    }
+
+    #[test]
+    fn pages_side_by_side_are_found_where_they_are() {
+        let v = side_by_side();
+        assert_eq!(v.page_rect(1).min.x - v.page_rect(0).max.x, PAGE_GAP);
+        assert_eq!(v.page_top(2), v.page_top(0));
+        let p = Vec2::new(100.0, 300.0);
+        for page in 0..3 {
+            assert_eq!(v.from_world(v.to_world(page, p)).map(|(page, _)| page), Some(page));
+        }
+        // Off the pages, the nearest page, at its nearest point.
+        let below = v.to_world(2, Vec2::new(500.0, 900.0));
+        assert_eq!(v.from_world(below), Some((2, Vec2::new(500.0, 800.0))));
+    }
+
+    #[test]
+    fn scrolls_sideways_as_far_as_the_last_page() {
+        let mut v = side_by_side();
+        assert!(v.shows(0) && !v.shows(2));
+        v.scroll(Vec2::new(1e6, 0.0));
+        assert!(!v.shows(0) && v.shows(2));
+        assert!((v.viewport().max.x - (v.page_rect(2).max.x + PAGE_GAP)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn showing_a_page_brings_it_into_view() {
+        let mut v = side_by_side();
+        v.show_page(2);
+        assert!((v.viewport().max.x - (v.page_rect(2).max.x + PAGE_GAP)).abs() < 1e-3);
+        assert!((v.viewport().max.y - v.page_top(2)).abs() < 1e-3);
+        // Wider than the screen, it fills it from the side it comes in.
+        v.set_zoom(2.0);
+        v.show_page(0);
+        assert!((v.viewport().max.x - (v.page_rect(0).max.x + PAGE_GAP * 2.0)).abs() < 1e-3);
+        v.show_page(1);
+        assert!((v.viewport().min.x - (v.page_rect(1).min.x - PAGE_GAP * 2.0)).abs() < 1e-3);
     }
 
     #[test]
