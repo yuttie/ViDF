@@ -461,6 +461,13 @@ impl Viewer {
                     self.ed.compose(&text);
                     continue;
                 }
+                // The input method leaves with the keyboard, and Wayland
+                // asks for what it composed to be dropped, which no event
+                // of egui's does.
+                Event::WindowFocused(false) => {
+                    self.ed.compose("");
+                    continue;
+                }
                 Event::Key { key, pressed: true, modifiers, .. } => convert_key(key, modifiers.ctrl).into_iter().collect(),
                 // egui turns these shortcuts into clipboard events.
                 Event::Copy => vec![Key::Ctrl('c')],
@@ -1014,6 +1021,17 @@ mod tests {
         // As some input methods send nothing composed, again and again.
         assert_eq!(shown_after(&mut v, ""), 0.0);
         assert_eq!(shown_after(&mut v, "に"), 1.0);
+    }
+
+    #[test]
+    fn what_is_composed_is_dropped_as_the_window_loses_focus() {
+        let mut v = viewer_on_a_glyph();
+        v.ed.key(Key::Char('/'));
+        v.ed.compose("に");
+        let input = egui::RawInput { events: vec![Event::WindowFocused(false)], ..Default::default() };
+        let mut out = egui::Context::default().run_ui(input, |ui| v.keyboard(ui.ctx()));
+        out.textures_delta.clear();
+        assert_eq!(v.ed.status().0, "/");
     }
 
     #[test]
