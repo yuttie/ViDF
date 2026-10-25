@@ -563,6 +563,19 @@ mod tests {
     }
 
     #[test]
+    fn cursor_trail_reaches_a_screen_back_at_most() {
+        let v = view();
+        let mut g = CursorTrail::default();
+        // Down to 300 points into page 2, 1824 points away.
+        let (from, to) = (corners(&v, 50.0, 100.0), corners(&v, 50.0, 1924.0));
+        g.step(&v, from, 0.0);
+        let end = g.step(&v, to, 0.016).unwrap();
+        for (e, t) in end.iter().zip(to.unwrap()) {
+            assert_eq!(*e - t, Vec2::new(0.0, v.size.y));
+        }
+    }
+
+    #[test]
     fn cursor_shown_again_leaves_no_trail() {
         let v = view();
         let mut g = CursorTrail::default();
