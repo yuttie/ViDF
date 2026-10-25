@@ -59,7 +59,7 @@ pub const SECTIONS: &[Section] = &[
             ("v V", "select characters, lines"),
             ("i", "write a note, or edit the one at the cursor"),
             ("x dd", "delete the annotation at the cursor"),
-            ("\"g", "green from now on; also y b r p o"),
+            ("\"g cg", "green from now on, here; also y b r p o"),
             ("u ^R", "undo, redo"),
             ("^G", "count pages and annotations"),
         ],
@@ -69,7 +69,7 @@ pub const SECTIONS: &[Section] = &[
         keys: &[
             ("a", "highlight it; also s, Enter"),
             ("y", "copy its text to the clipboard"),
-            ("x d", "delete the annotations it touches"),
+            ("x d", "delete what it touches; cg makes it green"),
             ("o", "go to its other end"),
             ("/ ?", "extend it to a match"),
             ("Esc", "cancel"),
