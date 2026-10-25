@@ -67,6 +67,7 @@ pub const SECTIONS: &[Section] = &[
             ("y", "copy its text to the clipboard"),
             ("x d", "delete the annotations it touches"),
             ("o", "go to its other end"),
+            ("/ ?", "extend it to a match"),
             ("Esc", "cancel"),
         ],
     },

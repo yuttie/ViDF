@@ -106,8 +106,8 @@ pub struct Editor {
     /// The last first row, as the app last drew the overview; unknown
     /// until it is drawn.
     pub help_end: Option<usize>,
-    /// Whether the command line was opened over the overview of keys.
-    over_help: bool,
+    /// The mode the command line was opened from, to go back to.
+    line_back: Mode,
     /// Bumped whenever what is drawn over the pages changes.
     pub generation: u64,
 }
@@ -562,11 +562,20 @@ impl Editor {
         }
     }
 
+    /// Whether there is a selection, and of lines; also while searching
+    /// from one.
+    fn selecting(&self) -> Option<bool> {
+        match (self.mode, self.line_back) {
+            (Mode::Visual { line }, _) | (Mode::Search { .. }, Mode::Visual { line }) => Some(line),
+            _ => None,
+        }
+    }
+
     /// Selected glyph range in document order.
     fn selection(&self) -> (Pos, Pos) {
         let (a, b) = if self.anchor <= self.cursor { (self.anchor, self.cursor) } else { (self.cursor, self.anchor) };
-        match self.mode {
-            Mode::Visual { line: true } => (self.text.line_start(a), self.text.line_end(b)),
+        match self.selecting() {
+            Some(true) => (self.text.line_start(a), self.text.line_end(b)),
             _ => (a, b),
         }
     }
@@ -591,6 +600,8 @@ impl Editor {
                 self.mode = if self.mode == (Mode::Visual { line }) { Mode::Normal } else { Mode::Visual { line } };
             }
             Key::Char('o') => std::mem::swap(&mut self.anchor, &mut self.cursor),
+            Key::Char('/') => self.start_line(Mode::Search { forward: true }),
+            Key::Char('?') => self.start_line(Mode::Search { forward: false }),
             Key::Char(c @ ('g' | 'z' | ']' | '[' | '"')) => {
                 // The count is for the key that completes it, as in `3gg`.
                 self.pending.push(c);
@@ -846,7 +857,7 @@ impl Editor {
 
     fn start_line(&mut self, mode: Mode) {
         self.line.clear();
-        self.mode = mode;
+        self.line_back = std::mem::replace(&mut self.mode, mode);
         self.line_view = self.view.center;
         self.line_from = self.cursor;
     }
@@ -866,12 +877,14 @@ impl Editor {
             Key::Enter => {
                 let preview = self.preview.take();
                 let line = std::mem::take(&mut self.line);
-                let over_help = std::mem::take(&mut self.over_help);
+                let back = std::mem::take(&mut self.line_back);
                 let mode = std::mem::replace(&mut self.mode, Mode::Normal);
                 match mode {
-                    Mode::Command if over_help => self.help_command(line.trim(), fx),
+                    Mode::Command if back == Mode::Help => self.help_command(line.trim(), fx),
                     Mode::Command => self.command(line.trim(), fx),
                     Mode::Search { forward } => {
+                        // As in Vim, a search from a selection extends it.
+                        self.mode = back;
                         let needle = if line.is_empty() {
                             match &self.last_search {
                                 Some((s, _)) => s.clone(),
@@ -907,12 +920,12 @@ impl Editor {
             self.restore_view();
             self.preview = None;
         }
-        self.mode = if std::mem::take(&mut self.over_help) { Mode::Help } else { Mode::Normal };
+        self.mode = std::mem::take(&mut self.line_back);
     }
 
     /// Whether the overview of keys is on screen.
     pub fn help_shown(&self) -> bool {
-        self.mode == Mode::Help || self.over_help
+        self.mode == Mode::Help || self.line_back == Mode::Help
     }
 
     fn help_key(&mut self, k: Key) {
@@ -930,7 +943,6 @@ impl Editor {
             }
             Key::Char(':') => {
                 self.start_line(Mode::Command);
-                self.over_help = true;
                 s
             }
             _ => s,
@@ -1056,7 +1068,7 @@ impl Editor {
         if let Some((page, at)) = self.insert {
             note_shapes(&mut out, page, at, &format!("{}|", self.line), NOTE_SIZE, PALETTE[self.color].ink);
         }
-        if let Mode::Visual { .. } = self.mode {
+        if self.selecting().is_some() {
             let (a, b) = self.selection();
             for (page, quad) in self.text.line_quads(a, b) {
                 out.push(Shape::Quad { page, quad, color: SELECTION, z: 4.0 });
@@ -1643,6 +1655,25 @@ mod tests {
         keys(&mut e, "wwvea");
         keys(&mut e, "ggv]a");
         assert_eq!((e.mode, e.anchor, e.cursor.idx), (Mode::Visual { line: false }, Pos { page: 0, idx: 0 }, 11));
+    }
+
+    #[test]
+    fn selections_extend_to_searches() {
+        let mut e = editor();
+        keys(&mut e, "v/gam");
+        // Still shown while the search is typed.
+        assert_eq!(e.selecting(), Some(false));
+        assert_eq!(keys(&mut e, "\ny"), vec![Effect::Yank("alpha beta g".into())]);
+        keys(&mut e, "$v?be\n");
+        assert_eq!(e.mode, Mode::Visual { line: false });
+        assert_eq!(keys(&mut e, "y"), vec![Effect::Yank("beta gamma".into())]);
+        // Cancelled, the search leaves the selection as it was.
+        keys(&mut e, "ggvw/delta\x1b");
+        assert_eq!((e.mode, e.cursor.idx), (Mode::Visual { line: false }, 6));
+        keys(&mut e, "V/delta");
+        assert_eq!(e.selecting(), Some(true));
+        keys(&mut e, "\x1b\x1b/beta\n");
+        assert_eq!(e.mode, Mode::Normal);
     }
 
     #[test]
