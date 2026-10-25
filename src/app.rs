@@ -453,7 +453,11 @@ impl Viewer {
                     s.chars().filter(|c| !c.is_control()).map(Key::Char).collect()
                 }
                 Event::Ime(ImeEvent::Preedit { text, .. }) => {
-                    self.blink.reset(ctx.input(|i| i.time));
+                    // Composed on, it shows the cursor again as a key does,
+                    // but not each time some input methods send it again.
+                    if self.ed.line_preedit().is_some_and(|p| p != text) {
+                        self.blink.reset(ctx.input(|i| i.time));
+                    }
                     self.ed.compose(&text);
                     continue;
                 }
@@ -990,6 +994,26 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         };
         assert_eq!(frame_with(&mut v, vec![esc]), None);
+    }
+
+    #[test]
+    fn only_a_new_composition_shows_the_cursor_again() {
+        let mut v = viewer_on_a_glyph();
+        v.ed.key(Key::Char('/'));
+        let corners = v.cursor_corners();
+        let hidden = (0..1000).map(|i| i as f64 / 100.0).find(|&t| v.blink.step(corners, t).0 == 0.0).unwrap();
+        // How much the cursor shows, hidden as it blinks, after `text` is
+        // composed.
+        let shown_after = |v: &mut Viewer, text: &str| {
+            let events = vec![Event::Ime(ImeEvent::Preedit { text: text.into(), active_range_chars: None })];
+            let input = egui::RawInput { time: Some(hidden), events, ..Default::default() };
+            let mut out = egui::Context::default().run_ui(input, |ui| v.keyboard(ui.ctx()));
+            out.textures_delta.clear();
+            v.blink.step(corners, hidden).0
+        };
+        // As some input methods send nothing composed, again and again.
+        assert_eq!(shown_after(&mut v, ""), 0.0);
+        assert_eq!(shown_after(&mut v, "に"), 1.0);
     }
 
     #[test]
