@@ -690,7 +690,8 @@ mod tests {
 
     #[test]
     fn chinese_japanese_and_korean_run_on_to_the_next_line() {
-        let d = DocText { pages: vec![Some(page(&["操作を前提", "としており", "한국어 문", "단", "end", "next"]))], ..Default::default() };
+        let lines = ["操作を前提", "としており", "한국어 문", "단", "end", "next", "PDF", "を開く", "PDF"];
+        let d = DocText { pages: vec![Some(page(&lines))], ..Default::default() };
         assert_eq!(d.matches(0, "前提として"), [(p(0, 3), p(0, 7))]);
         // With a space where the line breaks, too.
         assert_eq!(d.matches(0, "前提 として"), [(p(0, 3), p(0, 7))]);
@@ -698,6 +699,8 @@ mod tests {
         // Others still read a space there.
         assert_eq!(d.matches(0, "endnext"), []);
         assert_eq!(d.search(p(0, 0), "end next", true), Some((p(0, 16), p(0, 22))));
+        // Either side of the line break will do.
+        assert_eq!(d.matches(0, "pdfを開くpdf"), [(p(0, 23), p(0, 31))]);
     }
 
     #[test]
