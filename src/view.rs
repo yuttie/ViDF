@@ -228,17 +228,22 @@ pub struct Glide {
 impl Glide {
     /// Moves the viewport drawn `dt` seconds on towards `view` and returns
     /// it. A change of size lands at once, as the centre drawn would mean
-    /// another place. A glide starts at most a screen away and at most
-    /// twice or half the zoom, as far as pages are rendered ahead of the
-    /// view, so that every page it passes is rendered or being rendered.
+    /// another place. A glide starts at most twice or half the zoom away,
+    /// and at most a screen away, less where drawn smaller, so that the
+    /// viewport drawn reaches at most a screen past the view's, as far as
+    /// pages are rendered ahead of it: every page it passes is rendered or
+    /// being rendered.
     pub fn step(&mut self, view: &View, dt: f32) -> Drawn {
         let decay = (-dt / GLIDE_TIME).exp();
         let (from, off, scale) = match self.shown {
             Some((off, scale, center, zoom, size)) if size == view.size => {
                 // The centre drawn, in world positions at the view's zoom.
                 let ratio = view.zoom / zoom;
-                let from = (off * ratio + (center * ratio - view.center)).clamp(-view.size, view.size);
                 let from_scale = (scale / ratio).clamp(0.5, 2.0);
+                // Drawn at half the zoom, half a screen away already reaches a
+                // screen and a half from the centre.
+                let reach = view.size * (1.5 - 0.5 / from_scale).min(1.0);
+                let from = (off * ratio + (center * ratio - view.center)).clamp(-reach, reach);
                 let (off, scale) = (from * decay, from_scale.powf(decay));
                 let near = off.abs().max_element().max((scale - 1.0).abs() * view.size.max_element());
                 let landed = near < GLIDE_LANDS;
@@ -470,6 +475,24 @@ mod tests {
         }
         assert!(!g.moving(&v));
         assert_eq!(g.step(&v, 0.016), Drawn::still(v.center));
+    }
+
+    #[test]
+    fn glide_draws_no_further_than_pages_are_rendered() {
+        // A screen past the view either way.
+        let mut v = view();
+        v.scroll(Vec2::new(0.0, -1000.0));
+        let mut g = Glide::default();
+        g.step(&v, 0.0);
+        v.set_zoom(2.0);
+        v.scroll(Vec2::new(0.0, -1e6));
+        let reach = |d: Drawn| (d.center.y - v.center.y).abs() + v.size.y / d.scale / 2.0;
+        // Drawn at half the zoom, it starts half a screen away.
+        let d = g.step(&v, 0.0);
+        assert_eq!(d.scale, 0.5);
+        assert!((reach(d) - 1.5 * v.size.y).abs() < 1e-2, "{}", reach(d));
+        let d = g.step(&v, 0.016);
+        assert!(reach(d) < 1.5 * v.size.y && reach(g.trail(d)) < 1.5 * v.size.y);
     }
 
     #[test]
