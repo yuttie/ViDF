@@ -45,6 +45,8 @@ const WINDOW_STATUS_DIM: Color32 = Color32::from_rgb(150, 150, 155);
 const SEPARATOR: f32 = 2.0;
 /// Width of `Shape::Outline`, in logical pixels.
 const OUTLINE_WIDTH: f32 = 1.5;
+/// Width of `Shape::Line`, in logical pixels.
+const LINE_WIDTH: f32 = 1.0;
 const HELP_FONT: f32 = 14.0;
 const HELP_MARGIN: f32 = 24.0;
 const HELP_BACKGROUND: Color32 = Color32::from_rgba_premultiplied(20, 20, 24, 240);
@@ -736,6 +738,7 @@ impl Viewer {
             | Shape::Quad { z, .. }
             | Shape::Outline { z, .. }
             | Shape::Rect { z, .. }
+            | Shape::Line { z, .. }
             | Shape::Text { z, .. } => *z,
         };
         shapes.sort_by(|a, b| z(a).total_cmp(&z(b)));
@@ -777,6 +780,9 @@ impl Viewer {
                     Shape::Rect { page, rect, color: c, .. } => {
                         let r = egui::Rect::from_two_pos(to_page(*page, rect.min), to_page(*page, rect.max));
                         painter.rect_filled(r, 0.0, fade(*c));
+                    }
+                    Shape::Line { page, from, to, color: c, .. } => {
+                        painter.line_segment([to_page(*page, *from), to_page(*page, *to)], Stroke::new(LINE_WIDTH, fade(*c)));
                     }
                     Shape::Text { page, at, .. } => {
                         let Some((galley, ink)) = &galley else { continue };
