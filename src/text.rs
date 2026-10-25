@@ -271,6 +271,24 @@ impl DocText {
         Pos { idx, ..p }
     }
 
+    /// Vim `f`, or `F` back: the `n`th `c` on the line after `p`, found
+    /// by its ASCII letter if full-width. As `t` and `T`, `till` stops
+    /// next to it, and `again`, as `;` repeating them, skips one there.
+    pub fn find_in_line(&self, p: Pos, c: char, forward: bool, till: bool, again: bool, n: usize) -> Option<Pos> {
+        let t = self.page(p.page)?;
+        let l = t.line(p.idx);
+        let skip = usize::from(till && again);
+        let found = |i: &usize| fold(t.glyphs[*i].c) == fold(c);
+        let idx = if forward {
+            let i = (p.idx + 1 + skip..l.end).filter(found).nth(n.checked_sub(1)?)?;
+            if till { i - 1 } else { i }
+        } else {
+            let i = (l.start..p.idx.saturating_sub(skip)).rev().filter(found).nth(n.checked_sub(1)?)?;
+            if till { i + 1 } else { i }
+        };
+        Some(Pos { idx, ..p })
+    }
+
     /// The glyph on `line` of `page` whose centre is horizontally closest to `x`.
     fn closest_in_line(&self, page: usize, line: usize, x: f32) -> Pos {
         let t = self.page(page).unwrap();
@@ -651,6 +669,35 @@ mod tests {
         assert_eq!(d.line_up(p(0, 16), 27.5), p(0, 5));
         assert_eq!(d.line_end(p(0, 1)), p(0, 10));
         assert_eq!(d.line_start(p(0, 15)), p(0, 11));
+    }
+
+    #[test]
+    fn finds_in_line() {
+        let d = doc();
+        let f = |p, c, forward, till, again, n| d.find_in_line(p, c, forward, till, again, n);
+        // "foo bar,baz": a at 5 and 9, b at 4 and 8.
+        assert_eq!(f(p(0, 0), 'a', true, false, false, 1), Some(p(0, 5)));
+        assert_eq!(f(p(0, 0), 'a', true, false, false, 2), Some(p(0, 9)));
+        assert_eq!(f(p(0, 0), 'a', true, false, false, 3), None);
+        assert_eq!(f(p(0, 0), 'a', true, true, false, 1), Some(p(0, 4)));
+        assert_eq!(f(p(0, 10), 'b', false, false, false, 1), Some(p(0, 8)));
+        assert_eq!(f(p(0, 10), 'b', false, true, false, 2), Some(p(0, 5)));
+        // Not at the cursor, nor on the next line.
+        assert_eq!(f(p(0, 4), 'b', true, false, false, 1), Some(p(0, 8)));
+        assert_eq!(f(p(0, 4), 'q', true, false, false, 1), None);
+        assert_eq!(f(p(0, 11), 'z', false, false, false, 1), None);
+        // Next to it, t stays, and ; goes on to the next.
+        assert_eq!(f(p(0, 4), 'a', true, true, false, 1), Some(p(0, 4)));
+        assert_eq!(f(p(0, 4), 'a', true, true, true, 1), Some(p(0, 8)));
+        assert_eq!(f(p(0, 6), 'a', false, true, false, 1), Some(p(0, 6)));
+        assert_eq!(f(p(0, 6), 'a', false, true, true, 1), None);
+        assert_eq!(f(p(0, 6), 'b', false, true, true, 1), Some(p(0, 5)));
+        // Case matters, as in Vim; full width does not.
+        assert_eq!(f(p(0, 0), 'B', true, false, false, 1), None);
+        let d = DocText { pages: vec![Some(page(&["前提（ＰＤＦ）"]))], ..Default::default() };
+        assert_eq!(d.find_in_line(p(0, 0), '(', true, false, false, 1), Some(p(0, 2)));
+        assert_eq!(d.find_in_line(p(0, 0), 'D', true, false, false, 1), Some(p(0, 4)));
+        assert_eq!(d.find_in_line(p(0, 6), '提', false, false, false, 1), Some(p(0, 1)));
     }
 
     #[test]
