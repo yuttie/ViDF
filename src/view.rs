@@ -664,9 +664,14 @@ pub struct Shake {
 }
 
 impl Shake {
-    /// Starts over from `now`.
+    /// Starts over from `now`, unless the shake is in its first swing, so
+    /// that a key held against an edge, which repeats faster than that,
+    /// shakes the pages both ways rather than jerk them aside each time.
     pub fn start(&mut self, now: f64) {
-        self.since = Some(now);
+        let swing = SHAKE_TIME / SHAKE_SWINGS;
+        if !self.since.is_some_and(|since| (0.0..swing).contains(&(now - since))) {
+            self.since = Some(now);
+        }
     }
 
     /// How far right of where they are the pages are drawn at `now`, in
@@ -703,6 +708,29 @@ mod tests {
         assert!(swings.iter().all(|x| x.abs() <= SHAKE_WIDTH));
         assert_eq!(s.step(1.0 + SHAKE_TIME), None);
         assert_eq!(s.step(1.0), None);
+    }
+
+    #[test]
+    fn shakes_go_both_ways_as_a_key_repeats() {
+        // Refused 25 times a second, as Sway repeats a key held, each
+        // time at the next of 60 frames a second.
+        let mut s = Shake::default();
+        let mut key = 0.0;
+        let mut swings = Vec::new();
+        for frame in 0..60 {
+            let now = frame as f64 / 60.0;
+            if now >= key {
+                s.start(now);
+                key += 0.04;
+            }
+            swings.extend(s.step(now));
+        }
+        assert_eq!(swings.len(), 60);
+        assert!(swings.iter().any(|&x| x > 2.0) && swings.iter().any(|&x| x < -2.0), "{swings:?}");
+        // Once its first swing is over, a shake starts over.
+        s.start(10.0);
+        s.start(10.12);
+        assert_eq!(s.step(10.12), Some(0.0));
     }
 
     fn view() -> View {
