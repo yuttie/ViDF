@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use eframe::egui::{
-    self, Align2, Color32, Event, FontId, Key as EguiKey, Pos2, Shape as EShape, Stroke, TextureHandle,
+    self, Align2, Color32, Event, FontId, ImeEvent, Key as EguiKey, Pos2, Shape as EShape, Stroke, TextureHandle,
     TextureOptions, emath::TSTransform, epaint::TextShape,
 };
 
@@ -446,6 +446,16 @@ impl Viewer {
         for ev in events {
             let keys: Vec<Key> = match ev {
                 Event::Text(s) => s.chars().map(Key::Char).collect(),
+                // Composed, the text comes as keys, as if typed.
+                Event::Ime(ImeEvent::Commit(s)) => {
+                    self.ed.compose("");
+                    s.chars().map(Key::Char).collect()
+                }
+                Event::Ime(ImeEvent::Preedit { text, .. }) => {
+                    self.blink.reset(ctx.input(|i| i.time));
+                    self.ed.compose(&text);
+                    continue;
+                }
                 Event::Key { key, pressed: true, modifiers, .. } => convert_key(key, modifiers.ctrl).into_iter().collect(),
                 // egui turns these shortcuts into clipboard events.
                 Event::Copy => vec![Key::Ctrl('c')],
@@ -671,7 +681,22 @@ impl Viewer {
         let painter = ui.painter();
         painter.rect_filled(rect, 0.0, STATUS_BACKGROUND);
         let mid = rect.left_center() + egui::vec2(8.0, 0.0);
-        painter.text(mid, Align2::LEFT_CENTER, left, font.clone(), STATUS_TEXT);
+        let shown = painter.text(mid, Align2::LEFT_CENTER, left.clone(), font.clone(), STATUS_TEXT);
+        // Only on the command line, as elsewhere keys are commands, which
+        // an input method would take. What it composes is underlined, and
+        // what it offers goes below the status, by it.
+        if let Some(preedit) = self.ed.line_preedit() {
+            let typed = left[..left.len() - preedit.len()].to_owned();
+            let start = shown.left() + painter.layout_no_wrap(typed, font.clone(), STATUS_TEXT).rect.width();
+            if !preedit.is_empty() {
+                let y = shown.bottom();
+                painter.line_segment([egui::pos2(start, y), egui::pos2(shown.right(), y)], Stroke::new(1.0, STATUS_TEXT));
+            }
+            let cursor_rect = egui::Rect::from_x_y_ranges(start..=start, rect.y_range());
+            let purpose = egui::IMEPurpose::Normal;
+            let ime = egui::output::IMEOutput { purpose, rect, cursor_rect, should_interrupt_composition: false };
+            ui.ctx().output_mut(|o| o.ime = Some(ime));
+        }
         let end = rect.right_center() - egui::vec2(8.0, 0.0);
         painter.text(end, Align2::RIGHT_CENTER, right, font, STATUS_TEXT);
     }
@@ -926,6 +951,44 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(v.ed.status().0, ":1");
         assert_eq!(v.blink.step(corners, hidden).0, 1.0);
+    }
+
+    #[test]
+    fn an_input_method_composes_the_command_line_only() {
+        use eframe::App;
+        let mut v = viewer_on_a_glyph();
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        // What the viewer asks of the input method after a frame given `events`.
+        let mut frame_with = |v: &mut Viewer, events: Vec<Event>| {
+            let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0 + STATUS_HEIGHT)));
+            let input = egui::RawInput { screen_rect, events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| v.ui(ui, &mut frame));
+            out.textures_delta.clear();
+            out.platform_output.ime
+        };
+        let preedit = |text: &str| Event::Ime(ImeEvent::Preedit { text: text.into(), active_range_chars: None });
+        // In normal mode keys are commands.
+        assert_eq!(frame_with(&mut v, vec![preedit("に")]), None);
+        // On the command line, what it offers goes below the status, after
+        // what is typed.
+        let typed = frame_with(&mut v, vec![Event::Text("/".into())]).unwrap();
+        let ime = frame_with(&mut v, vec![preedit("にほん")]).unwrap();
+        assert_eq!(ime.rect.bottom(), 600.0 + STATUS_HEIGHT);
+        assert_eq!(ime.cursor_rect, typed.cursor_rect);
+        assert!(ime.cursor_rect.left() > ime.rect.left() + 8.0);
+        assert_eq!(v.ed.status().0, "/にほん");
+        // Composed, it comes as keys.
+        frame_with(&mut v, vec![Event::Ime(ImeEvent::Commit("日本".into()))]);
+        assert_eq!(v.ed.status().0, "/日本");
+        let esc = Event::Key {
+            key: EguiKey::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert_eq!(frame_with(&mut v, vec![esc]), None);
     }
 
     #[test]

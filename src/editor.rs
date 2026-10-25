@@ -90,6 +90,9 @@ pub struct Editor {
     /// Note being typed in insert mode, and the annotation it replaces.
     insert: Option<(usize, Vec2)>,
     editing: Option<usize>,
+    /// What the input method composes for the command line, shown after
+    /// its text until it comes as keys or is dropped.
+    preedit: String,
     pub color: usize,
     pub message: String,
     last_search: Option<(String, bool)>,
@@ -230,6 +233,10 @@ impl Editor {
                 self.message.clear();
                 self.help_key(k);
             }
+        }
+        // What is composed is for the mode it was composed in.
+        if self.mode != before.1 {
+            self.preedit.clear();
         }
         // A selection is of text that reads on, not across a hidden page.
         if self.selecting().is_some() {
@@ -991,6 +998,21 @@ impl Editor {
         self.changed();
     }
 
+    /// What the input method composes, for the command line. It comes
+    /// as keys once composed.
+    pub fn compose(&mut self, text: &str) {
+        if self.line_preedit().is_some() && self.preedit != text {
+            self.preedit = text.to_owned();
+            self.changed();
+        }
+    }
+
+    /// On the command line, what the input method composes for it, at
+    /// the end of the left of the status.
+    pub fn line_preedit(&self) -> Option<&str> {
+        matches!(self.mode, Mode::Command | Mode::Search { .. }).then_some(self.preedit.as_str())
+    }
+
     fn start_line(&mut self, mode: Mode) {
         self.line.clear();
         self.line_back = std::mem::replace(&mut self.mode, mode);
@@ -1292,8 +1314,8 @@ impl Editor {
 
     pub fn status(&self) -> (String, String) {
         let left = match self.mode {
-            Mode::Command => format!(":{}", self.line),
-            Mode::Search { forward } => format!("{}{}", if forward { '/' } else { '?' }, self.line),
+            Mode::Command => format!(":{}{}", self.line, self.preedit),
+            Mode::Search { forward } => format!("{}{}{}", if forward { '/' } else { '?' }, self.line, self.preedit),
             _ if !self.message.is_empty() => self.message.clone(),
             Mode::Help => "-- HELP --".into(),
             Mode::Visual { line: false } => "-- VISUAL --".into(),
@@ -2349,6 +2371,29 @@ mod tests {
         assert_eq!(e.mode, Mode::Search { forward: true });
         keys(&mut e, "\n");
         assert_eq!(e.cursor, Pos { page: 0, idx: 11 });
+    }
+
+    #[test]
+    fn the_command_line_shows_what_is_composed_until_it_comes() {
+        let mut e = editor();
+        // Only for the command line.
+        e.compose("に");
+        assert_eq!(e.line_preedit(), None);
+        keys(&mut e, "/de");
+        e.compose("ル");
+        assert_eq!(e.status().0, "/deル");
+        assert_eq!(e.line_preedit(), Some("ル"));
+        // Not searched for until it comes.
+        assert_eq!(e.line, "de");
+        e.compose("");
+        keys(&mut e, "l");
+        e.compose("た");
+        // Dropped as the search runs.
+        keys(&mut e, "\n");
+        assert_eq!(e.cursor, Pos { page: 0, idx: 16 });
+        assert_eq!(e.line_preedit(), None);
+        keys(&mut e, ":");
+        assert_eq!(e.status().0, ":");
     }
 
     #[test]
