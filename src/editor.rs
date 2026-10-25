@@ -1164,7 +1164,9 @@ impl Editor {
         } else if *layout == Layout::columns(n, layout.width()) {
             format!("{} columns", layout.width())
         } else {
-            layout.spec()
+            // A page alone as a range, as a number alone is of columns.
+            let spec = layout.spec();
+            if spec.parse::<usize>().is_ok() { format!("{spec}-{spec}") } else { spec }
         }
     }
 
@@ -1372,6 +1374,17 @@ mod tests {
         assert_eq!(e.message, "layout: 3 | 1-2");
         keys(&mut e, ":layout v\n");
         assert_eq!(e.view.layout(), &Layout::vertical(3));
+    }
+
+    #[test]
+    fn layouts_written_read_back_as_they_are() {
+        let mut e = editor_pages(&[true; 4]);
+        for spec in ["3-3", "4 | 1-3", "_ 2 | 1", "2-1 4", "v", "h"] {
+            keys(&mut e, &format!(":layout {spec}\n:layout\n"));
+            let (layout, written) = (e.view.layout().clone(), e.message.replace("layout: ", ""));
+            keys(&mut e, &format!(":layout v\n:layout {written}\n"));
+            assert_eq!(e.view.layout(), &layout, "{spec} written as {written}");
+        }
     }
 
     #[test]
