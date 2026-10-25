@@ -106,8 +106,8 @@ pub struct Editor {
     /// The last first row, as the app last drew the overview; unknown
     /// until it is drawn.
     pub help_end: Option<usize>,
-    /// Whether the command line was opened over the overview of keys.
-    over_help: bool,
+    /// The mode the command line was opened from, to go back to.
+    line_back: Mode,
     /// Bumped whenever what is drawn over the pages changes.
     pub generation: u64,
 }
@@ -207,7 +207,10 @@ impl Editor {
                 self.message.clear();
                 self.normal(k, &mut fx);
             }
-            Mode::Visual { .. } => self.visual(k, &mut fx),
+            Mode::Visual { .. } => {
+                self.message.clear();
+                self.visual(k, &mut fx);
+            }
             Mode::Insert => self.insert_key(k),
             Mode::Command | Mode::Search { .. } => self.line_key(k, &mut fx),
             Mode::Help => {
@@ -329,6 +332,13 @@ impl Editor {
                 follow = false;
                 self.cursor
             }
+            Key::Ctrl('e') | Key::Ctrl('y') => {
+                let by = 3.0 * 12.0 * self.view.zoom * n as f32;
+                self.view.scroll(Vec2::new(0.0, if k == Key::Ctrl('e') { -by } else { by }));
+                self.keep_cursor_on_screen();
+                follow = false;
+                self.cursor
+            }
             Key::Char('H') | Key::Char('M') | Key::Char('L') => {
                 let f = match k {
                     Key::Char('H') => 0.1,
@@ -342,6 +352,7 @@ impl Editor {
             Key::Char('n') | Key::Char('N') => {
                 let Some((needle, fwd)) = self.last_search.clone() else {
                     self.message = "no previous search".into();
+                    self.count = None;
                     return true;
                 };
                 self.search(&needle, fwd == (k == Key::Char('n')));
@@ -447,7 +458,7 @@ impl Editor {
         if self.count_digit(k) {
             return;
         }
-        if self.motion(k) {
+        if self.motion(k) || self.view_key(k) {
             return;
         }
         match k {
@@ -464,20 +475,25 @@ impl Editor {
             Key::Char(':') => self.start_line(Mode::Command),
             Key::Char('/') => self.start_line(Mode::Search { forward: true }),
             Key::Char('?') => self.start_line(Mode::Search { forward: false }),
-            Key::Char('+') | Key::Char('=') => self.zoom(1.1f32.powi(self.count.unwrap_or(1) as i32)),
-            Key::Char('-') => self.zoom(1.1f32.powi(-(self.count.unwrap_or(1) as i32))),
-            Key::Ctrl('e') | Key::Ctrl('y') => {
-                let by = 3.0 * 12.0 * self.view.zoom * self.count.unwrap_or(1) as f32;
-                self.view.scroll(Vec2::new(0.0, if k == Key::Ctrl('e') { -by } else { by }));
-                self.keep_cursor_on_screen();
-            }
-            Key::Ctrl('g') => self.message = self.info(),
-            // As Neovim maps it by default.
-            Key::Ctrl('l') => self.hide_matches(),
             Key::Esc => {}
             _ => {}
         }
         self.count = None;
+    }
+
+    /// Keys other than motions shared by normal and visual mode.
+    fn view_key(&mut self, k: Key) -> bool {
+        let n = self.count.unwrap_or(1) as i32;
+        match k {
+            Key::Char('+') | Key::Char('=') => self.zoom(1.1f32.powi(n)),
+            Key::Char('-') => self.zoom(1.1f32.powi(-n)),
+            Key::Ctrl('g') => self.message = self.info(),
+            // As Neovim maps it by default.
+            Key::Ctrl('l') => self.hide_matches(),
+            _ => return false,
+        }
+        self.count = None;
+        true
     }
 
     fn prefixed(&mut self, p: &str, k: Key, fx: &mut Vec<Effect>) {
@@ -550,35 +566,35 @@ impl Editor {
         }
     }
 
+    /// Whether there is a selection, and of lines; also while searching
+    /// from one.
+    fn selecting(&self) -> Option<bool> {
+        match (self.mode, self.line_back) {
+            (Mode::Visual { line }, _) | (Mode::Search { .. }, Mode::Visual { line }) => Some(line),
+            _ => None,
+        }
+    }
+
     /// Selected glyph range in document order.
     fn selection(&self) -> (Pos, Pos) {
         let (a, b) = if self.anchor <= self.cursor { (self.anchor, self.cursor) } else { (self.cursor, self.anchor) };
-        match self.mode {
-            Mode::Visual { line: true } => (self.text.line_start(a), self.text.line_end(b)),
+        match self.selecting() {
+            Some(true) => (self.text.line_start(a), self.text.line_end(b)),
             _ => (a, b),
         }
     }
 
     fn visual(&mut self, k: Key, fx: &mut Vec<Effect>) {
+        if !self.pending.is_empty() {
+            let p = std::mem::take(&mut self.pending);
+            self.prefixed(&p, k, fx);
+            self.count = None;
+            return;
+        }
         if self.count_digit(k) {
             return;
         }
-        if !self.pending.is_empty() {
-            let p = std::mem::take(&mut self.pending);
-            let count = self.count.take();
-            if let ("g", Key::Char('g')) = (p.as_str(), k) {
-                let page = count.map_or(0, |c| c.saturating_sub(1));
-                self.cursor = self.goto_page(page);
-                self.follow_cursor();
-            } else if let ("\"", Key::Char(c)) = (p.as_str(), k) {
-                if let Some(i) = swatch_by_key(c) {
-                    self.color = i;
-                    self.message = format!("color: {}", PALETTE[i].name);
-                }
-            }
-            return;
-        }
-        if self.motion(k) {
+        if self.motion(k) || self.view_key(k) {
             return;
         }
         match k {
@@ -588,7 +604,9 @@ impl Editor {
                 self.mode = if self.mode == (Mode::Visual { line }) { Mode::Normal } else { Mode::Visual { line } };
             }
             Key::Char('o') => std::mem::swap(&mut self.anchor, &mut self.cursor),
-            Key::Char(c @ ('g' | '"')) => {
+            Key::Char('/') => self.start_line(Mode::Search { forward: true }),
+            Key::Char('?') => self.start_line(Mode::Search { forward: false }),
+            Key::Char(c @ ('g' | 'z' | ']' | '[' | '"')) => {
                 // The count is for the key that completes it, as in `3gg`.
                 self.pending.push(c);
                 return;
@@ -843,7 +861,7 @@ impl Editor {
 
     fn start_line(&mut self, mode: Mode) {
         self.line.clear();
-        self.mode = mode;
+        self.line_back = std::mem::replace(&mut self.mode, mode);
         self.line_view = self.view.center;
         self.line_from = self.cursor;
     }
@@ -863,12 +881,14 @@ impl Editor {
             Key::Enter => {
                 let preview = self.preview.take();
                 let line = std::mem::take(&mut self.line);
-                let over_help = std::mem::take(&mut self.over_help);
+                let back = std::mem::take(&mut self.line_back);
                 let mode = std::mem::replace(&mut self.mode, Mode::Normal);
                 match mode {
-                    Mode::Command if over_help => self.help_command(line.trim(), fx),
+                    Mode::Command if back == Mode::Help => self.help_command(line.trim(), fx),
                     Mode::Command => self.command(line.trim(), fx),
                     Mode::Search { forward } => {
+                        // As in Vim, a search from a selection extends it.
+                        self.mode = back;
                         let needle = if line.is_empty() {
                             match &self.last_search {
                                 Some((s, _)) => s.clone(),
@@ -904,12 +924,12 @@ impl Editor {
             self.restore_view();
             self.preview = None;
         }
-        self.mode = if std::mem::take(&mut self.over_help) { Mode::Help } else { Mode::Normal };
+        self.mode = std::mem::take(&mut self.line_back);
     }
 
     /// Whether the overview of keys is on screen.
     pub fn help_shown(&self) -> bool {
-        self.mode == Mode::Help || self.over_help
+        self.mode == Mode::Help || self.line_back == Mode::Help
     }
 
     fn help_key(&mut self, k: Key) {
@@ -927,7 +947,6 @@ impl Editor {
             }
             Key::Char(':') => {
                 self.start_line(Mode::Command);
-                self.over_help = true;
                 s
             }
             _ => s,
@@ -1053,7 +1072,7 @@ impl Editor {
         if let Some((page, at)) = self.insert {
             note_shapes(&mut out, page, at, &format!("{}|", self.line), NOTE_SIZE, PALETTE[self.color].ink);
         }
-        if let Mode::Visual { .. } = self.mode {
+        if self.selecting().is_some() {
             let (a, b) = self.selection();
             for (page, quad) in self.text.line_quads(a, b) {
                 out.push(Shape::Quad { page, quad, color: SELECTION, z: 4.0 });
@@ -1604,6 +1623,110 @@ mod tests {
         }
         assert_eq!(e.view.current_page(), 0);
         assert_eq!(e.cursor.page, 0);
+    }
+
+    #[test]
+    fn selections_scroll_by_lines() {
+        let mut e = editor();
+        keys(&mut e, "vw");
+        let (anchor, center) = (e.anchor, e.view.center);
+        e.key(Key::Ctrl('e'));
+        assert!(e.view.center.y < center.y);
+        e.key(Key::Ctrl('y'));
+        assert_eq!(e.view.center, center);
+        assert_eq!((e.mode, e.anchor), (Mode::Visual { line: false }, anchor));
+    }
+
+    #[test]
+    fn selections_zoom_and_place_the_view() {
+        let mut e = editor();
+        keys(&mut e, "vw");
+        let (anchor, zoom) = (e.anchor, e.view.zoom);
+        keys(&mut e, "+");
+        assert!(e.view.zoom > zoom);
+        keys(&mut e, "-zw");
+        let center = e.view.center;
+        keys(&mut e, "zt");
+        assert_ne!(e.view.center, center);
+        e.key(Key::Ctrl('g'));
+        assert_eq!(e.message, "2 pages, 0 annotations");
+        assert_eq!((e.mode, e.anchor), (Mode::Visual { line: false }, anchor));
+    }
+
+    #[test]
+    fn selections_extend_to_annotations() {
+        let mut e = editor();
+        keys(&mut e, "wwvea");
+        keys(&mut e, "ggv]a");
+        assert_eq!((e.mode, e.anchor, e.cursor.idx), (Mode::Visual { line: false }, Pos { page: 0, idx: 0 }, 11));
+    }
+
+    #[test]
+    fn a_count_ends_with_a_search_never_made() {
+        for start in ["", "v"] {
+            let mut e = editor();
+            keys(&mut e, start);
+            keys(&mut e, "3n");
+            assert_eq!(e.message, "no previous search", "{start:?}");
+            keys(&mut e, "w");
+            assert_eq!(e.cursor, Pos { page: 0, idx: 6 }, "{start:?}");
+        }
+    }
+
+    #[test]
+    fn digits_end_a_prefix() {
+        // As in Vim, g2 is no command, so gg then goes to the first page.
+        for start in ["G", "Gv"] {
+            let mut e = editor_pages(&[true, true, true]);
+            keys(&mut e, start);
+            let mode = e.mode;
+            keys(&mut e, "g2gg");
+            assert_eq!((e.cursor, e.mode, e.pending.as_str()), (Pos { page: 0, idx: 0 }, mode, ""), "{start}");
+        }
+    }
+
+    #[test]
+    fn selections_clear_messages_on_the_next_key() {
+        let mut e = editor();
+        keys(&mut e, "v");
+        e.key(Key::Ctrl('g'));
+        assert_eq!(e.status().0, "2 pages, 0 annotations");
+        // Like in normal mode, the next key clears it.
+        keys(&mut e, "w");
+        assert_eq!(e.status().0, "-- VISUAL --");
+        keys(&mut e, "]a");
+        assert_eq!(e.status().0, "no annotations");
+        keys(&mut e, "w");
+        assert_eq!(e.status().0, "-- VISUAL --");
+    }
+
+    #[test]
+    fn selections_extend_to_searches() {
+        let mut e = editor();
+        // The left and right edges of each quad drawn as selected.
+        let selected = |e: &Editor| {
+            let still = Drawn::still(e.view.center);
+            let edges = |s: &Shape| match s {
+                Shape::Quad { quad, color, .. } if *color == SELECTION => Some((quad.ul.x, quad.ur.x)),
+                _ => None,
+            };
+            e.shapes(still, still).iter().filter_map(edges).collect::<Vec<_>>()
+        };
+        keys(&mut e, "v/gam");
+        // Still shown while the search is typed: the "a" of "alpha".
+        assert_eq!(selected(&e), [(50.0, 56.0)]);
+        assert_eq!(keys(&mut e, "\ny"), vec![Effect::Yank("alpha beta g".into())]);
+        keys(&mut e, "$v?be\n");
+        assert_eq!(e.mode, Mode::Visual { line: false });
+        assert_eq!(keys(&mut e, "y"), vec![Effect::Yank("beta gamma".into())]);
+        // Cancelled, the search leaves the selection as it was.
+        keys(&mut e, "ggvw/delta\x1b");
+        assert_eq!((e.mode, e.cursor.idx), (Mode::Visual { line: false }, 6));
+        // Of lines, the whole of "alpha beta gamma", not only "alpha b".
+        keys(&mut e, "V/delta");
+        assert_eq!(selected(&e), [(50.0, 146.0)]);
+        keys(&mut e, "\x1b\x1b/beta\n");
+        assert_eq!(e.mode, Mode::Normal);
     }
 
     #[test]
