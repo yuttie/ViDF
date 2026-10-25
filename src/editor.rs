@@ -1550,12 +1550,16 @@ mod tests {
         assert_eq!(refused(&mut e, ":clear\n"), 1);
         assert_eq!(refused(&mut e, "\"g:color\n:zoom\n:layout\n"), 0);
         assert_eq!(refused(&mut e, "veavey"), 0);
+        // Deleted, and back.
+        assert_eq!(refused(&mut e, "xu"), 0);
         let before = e.refused;
         e.paste("text");
         assert_eq!(e.refused, before + 1);
         assert!(!e.may_close());
         assert_eq!(e.refused, before + 2);
         e.saved(Err("disk full".into()));
+        assert_eq!(e.refused, before + 3);
+        e.saved(Ok(e.annots.clone()));
         assert_eq!(e.refused, before + 3);
     }
 
