@@ -76,7 +76,7 @@ impl<P: FontProvider> FontProvider for Aligned<P> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui::{FontTweak, InsertFontFamily, FontPriority};
+    use eframe::egui::{Color32, FontId, InsertFontFamily, FontPriority};
 
     /// Gives the font named `name` among egui's own for any letter.
     struct Gives(&'static str);
@@ -91,18 +91,33 @@ mod tests {
 
     #[test]
     fn fonts_found_stand_on_the_baseline_of_the_first() {
-        // Ubuntu has a taller row for its size than Hack.
+        // Ubuntu, first for proportional text, lacks box drawing, which
+        // Hack has. Ubuntu's row is 0.015 em shorter and its ascent
+        // 0.004 em taller, so centred on Ubuntu's row Hack would ride
+        // 0.011 em, 11 pixels here, above Ubuntu's baseline.
+        let ctx = eframe::egui::Context::default();
+        ctx.add_font_provider(std::sync::Arc::new(Aligned::new(Gives("Hack"))));
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let glyphs = |text: &str, family| {
+                let font = FontId::new(1000.0, family);
+                ui.fonts_mut(|f| f.layout_no_wrap(text.into(), font, Color32::WHITE)).rows[0].row.glyphs.clone()
+            };
+            // How far above its baseline Hack draws it as the first font.
+            let above = glyphs("─", FontFamily::Monospace)[0].uv_rect.offset.y;
+            let [x, found] = &glyphs("x─", FontFamily::Proportional)[..] else { panic!("not two glyphs") };
+            let baseline = found.pos.y + found.uv_rect.offset.y - above;
+            assert!((baseline - x.pos.y).abs() <= 1.0, "{baseline} for {}", x.pos.y);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_font_found_for_two_families_is_moved_for_each() {
         let aligned = Aligned::new(Gives("Ubuntu-Light"));
-        let mut names = Vec::new();
-        for family in [FontFamily::Monospace, FontFamily::Proportional] {
-            let insert = aligned.font_for(&FallbackRequest { cluster: "日", family: &family }).unwrap();
-            let (first, own) = (Metrics::first_of(&family).unwrap(), Metrics::of(&insert.data).unwrap());
-            let FontTweak { y_offset_factor, .. } = insert.data.tweak;
-            let baseline = own.ascent + 0.5 * (first.row_height - own.row_height) + y_offset_factor;
-            assert!((baseline - first.ascent).abs() < 1e-6, "{family:?}: {baseline} for {}", first.ascent);
-            names.push(insert.name);
-        }
-        // Moved by as much as each family needs.
-        assert_ne!(names[0], names[1]);
+        let [mono, prop] = [FontFamily::Monospace, FontFamily::Proportional]
+            .map(|family| aligned.font_for(&FallbackRequest { cluster: "日", family: &family }).unwrap());
+        assert_ne!(mono.data.tweak, prop.data.tweak);
+        // egui keeps the first font given a name, however moved.
+        assert_ne!(mono.name, prop.name);
     }
 }
