@@ -138,13 +138,12 @@ impl Editor {
             *slot = Some(text);
         }
         // Put the cursor on the first text that is visible.
-        if !self.text.is_valid(self.cursor) {
-            let top = self.view.current_page();
-            if let Some(p) = self.text.first_from(top).or_else(|| self.text.first_from(0)) {
-                self.cursor = p;
-                self.anchor = p;
-                self.changed();
-            }
+        if !self.text.is_valid(self.cursor)
+            && let Some(p) = self.text_from(self.view.current_page())
+        {
+            self.cursor = p;
+            self.anchor = p;
+            self.changed();
         }
         // A search being typed may find a nearer match in the text read since.
         if let Mode::Search { forward } = self.mode
@@ -387,6 +386,14 @@ impl Editor {
             self.follow_cursor();
         }
         true
+    }
+
+    /// The first glyph on `page` or after it, or once the text of those
+    /// is all read and there is none, the last before it.
+    fn text_from(&self, page: usize) -> Option<Pos> {
+        // From the end, which is read last.
+        let read = self.text.pages.get(page..).is_some_and(|after| after.iter().rev().all(Option::is_some));
+        self.text.first_from(page).or_else(|| self.text.last_until(page).filter(|_| read))
     }
 
     /// The first glyph on `page` or after it.
@@ -1828,6 +1835,24 @@ mod tests {
         // typed.
         keys(&mut e, "?gamma\x1b");
         assert_eq!(current_match(&e), [1]);
+    }
+
+    #[test]
+    fn the_cursor_goes_to_the_text_on_screen_once_read() {
+        // As when the view is scrolled down from a first page with no text
+        // before the text after it is read.
+        for (text, at) in [(true, Pos { page: 2, idx: 0 }), (false, Pos { page: 1, idx: 28 })] {
+            let mut e = Editor::default();
+            let page = PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+            e.open(vec![page; 3], vec![], Vec2::new(624.0, 400.0));
+            e.view.place(e.view.page_top(2), 0.0);
+            e.set_text(0, PageText::default());
+            e.set_text(1, sample_text());
+            assert!(!e.text.is_valid(e.cursor));
+            // Or with none there, to the text before it.
+            e.set_text(2, if text { sample_text() } else { PageText::default() });
+            assert_eq!(e.cursor, at);
+        }
     }
 
     #[test]
