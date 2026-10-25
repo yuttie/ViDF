@@ -718,6 +718,8 @@ mod tests {
         let d = DocText { pages: vec![Some(page(&["ＰＤＦ　ビューア", "a PDF"]))], ..Default::default() };
         assert_eq!(d.matches(0, "pdf"), [(p(0, 0), p(0, 2)), (p(0, 10), p(0, 12))]);
         assert_eq!(d.matches(0, "ＰＤＦ ビ"), [(p(0, 0), p(0, 4))]);
+        // As typed through an input method, though MuPDF gives a space.
+        assert_eq!(d.matches(0, "ａ　ｐｄｆ"), [(p(0, 8), p(0, 12))]);
     }
 
     #[test]
