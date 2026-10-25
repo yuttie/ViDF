@@ -160,6 +160,13 @@ impl View {
         self.clamp();
     }
 
+    /// Fits the whole layout on screen.
+    pub fn fit_layout(&mut self) {
+        self.set_zoom(self.zoom_to_fit(self.extent.x, Some(self.extent.y)));
+        self.center = Vec2::new(0.0, -self.extent.y * self.zoom / 2.0);
+        self.clamp();
+    }
+
     pub fn scroll(&mut self, by: Vec2) {
         self.center += by;
         self.clamp();
@@ -502,6 +509,26 @@ mod tests {
         assert!((v.viewport().max.x - (v.page_rect(0).max.x + PAGE_GAP * 2.0)).abs() < 1e-3);
         v.show_page(1);
         assert!((v.viewport().min.x - (v.page_rect(1).min.x - PAGE_GAP * 2.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn fits_a_page_or_the_whole_layout() {
+        let mut v = side_by_side();
+        let fits = |v: &View, r: Rect| {
+            let view = v.viewport();
+            r.min.cmpge(view.min).all() && r.max.cmple(view.max).all()
+        };
+        let whole = |v: &View| Rect { min: v.page_rect(0).min, max: v.page_rect(2).max };
+        v.fit_width(1);
+        assert!((v.page_rect(1).width() - (v.size.x - 2.0 * PAGE_GAP)).abs() < 1e-3);
+        assert!((v.page_rect(1).center().x - v.center.x).abs() < 1e-3);
+        v.fit_layout_width();
+        assert!((whole(&v).width() - (v.size.x - 2.0 * PAGE_GAP)).abs() < 1e-3);
+        v.set_layout(Layout::columns(3, 2));
+        v.fit_page(2);
+        assert!(fits(&v, v.page_rect(2)) && !v.viewport().contains(v.page_rect(0).center()));
+        v.fit_layout();
+        assert!(fits(&v, whole(&v)) && fits(&v, v.page_rect(1)));
     }
 
     #[test]

@@ -39,6 +39,7 @@ pub const SECTIONS: &[Section] = &[
             ("zh zl", "scroll left, right; zH zL half a screen"),
             ("+ -", "zoom in, out"),
             ("zw zp", "fit the page's width, the page"),
+            ("zW zP", "fit the layout's width, the layout"),
         ],
     },
     Section {

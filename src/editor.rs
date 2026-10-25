@@ -517,7 +517,12 @@ impl Editor {
                 self.view.fit_width(self.page());
                 self.follow_cursor();
             }
+            ("z", Key::Char('W')) => {
+                self.view.fit_layout_width();
+                self.follow_cursor();
+            }
             ("z", Key::Char('p')) => self.view.fit_page(self.page()),
+            ("z", Key::Char('P')) => self.view.fit_layout(),
             ("z", Key::Char(c @ ('h' | 'l' | 'H' | 'L'))) => {
                 let by = match c {
                     'h' | 'l' => 3.0 * 12.0 * self.view.zoom * n as f32,
@@ -1295,6 +1300,21 @@ mod tests {
         let center = e.view.center;
         keys(&mut e, "zh");
         assert_eq!(e.view.center, center - Vec2::new(36.0, 0.0));
+    }
+
+    #[test]
+    fn fits_the_page_of_the_cursor_or_the_layout() {
+        let mut e = editor_pages(&[true, true, true]);
+        keys(&mut e, ":layout h\nJzw");
+        let (page, view) = (e.view.page_rect(1), e.view.viewport());
+        assert!(page.min.x > view.min.x && page.max.x < view.max.x);
+        keys(&mut e, "zP");
+        assert!((0..3).all(|p| e.view.viewport().contains(e.view.page_rect(p).center())));
+        keys(&mut e, "zp");
+        let (page, view) = (e.view.page_rect(1), e.view.viewport());
+        assert!(page.min.cmpgt(view.min).all() && page.max.cmplt(view.max).all());
+        keys(&mut e, "zW");
+        assert!(e.view.shows(0) && e.view.shows(2));
     }
 
     #[test]
