@@ -1123,7 +1123,8 @@ impl Editor {
             }
             "v" | "vertical" => Layout::vertical(n),
             "h" | "horizontal" => Layout::horizontal(n),
-            _ => match spec.parse::<usize>().ok().filter(|&k| k > 0) {
+            // Also as `:layout` alone names them, as in `3 columns`.
+            _ => match spec.strip_suffix("columns").unwrap_or(spec).trim_end().parse().ok().filter(|&k| k > 0) {
                 Some(k) => Layout::columns(n, k),
                 None => match Layout::parse(spec, n) {
                     Ok(layout) => layout,
@@ -1379,7 +1380,7 @@ mod tests {
     #[test]
     fn layouts_written_read_back_as_they_are() {
         let mut e = editor_pages(&[true; 4]);
-        for spec in ["3-3", "4 | 1-3", "_ 2 | 1", "2-1 4", "v", "h"] {
+        for spec in ["3-3", "4 | 1-3", "_ 2 | 1", "2-1 4", "v", "h", "3"] {
             keys(&mut e, &format!(":layout {spec}\n:layout\n"));
             let (layout, written) = (e.view.layout().clone(), e.message.replace("layout: ", ""));
             keys(&mut e, &format!(":layout v\n:layout {written}\n"));
