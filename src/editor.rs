@@ -115,6 +115,10 @@ pub struct Editor {
     line_back: Mode,
     /// Bumped whenever what is drawn over the pages changes.
     pub generation: u64,
+    /// Bumped once for each key refused as a motion, where Vim would
+    /// ring the bell: it goes nowhere, or would select across a hidden
+    /// page.
+    pub refused: u64,
 }
 
 impl Default for Mode {
@@ -207,6 +211,7 @@ impl Editor {
     pub fn key(&mut self, k: Key) -> Vec<Effect> {
         let mut fx = Vec::new();
         let before = (self.cursor, self.mode, self.view.zoom);
+        let refused = self.refused;
         // Where the view was, or for a search being typed, where it was as
         // the search began.
         let center = if matches!(self.mode, Mode::Search { .. }) { self.line_view } else { self.view.center };
@@ -234,8 +239,11 @@ impl Editor {
                 self.message = "a page between is hidden".into();
                 self.view.center = center;
                 self.view.scroll(Vec2::ZERO);
+                self.refused += 1;
             }
         }
+        // Once for the key, as when each of `3]a` finds no annotation.
+        self.refused = self.refused.min(refused + 1);
         if (self.cursor, self.mode, self.view.zoom) != before {
             self.changed();
         }
@@ -269,9 +277,9 @@ impl Editor {
     }
 
     /// Moves the cursor to the text on screen nearest to the given fraction
-    /// of the viewport height. With no text on screen, such as on a scanned
-    /// figure, the cursor stays where it is.
-    fn cursor_to_screen(&mut self, fy: f32) {
+    /// of the viewport height, and says whether there was any. With no text
+    /// on screen, such as on a scanned figure, the cursor stays where it is.
+    fn cursor_to_screen(&mut self, fy: f32) -> bool {
         let v = self.view.viewport();
         let x = self.cursor_world().map_or(v.center().x, |r| r.center().x).clamp(v.min.x, v.max.x);
         let w = Vec2::new(x, v.max.y - v.height() * fy);
@@ -286,9 +294,10 @@ impl Editor {
         });
         // Text on screen first, as on pages beside one another the
         // nearest on a page may be off the side of the screen.
-        if let Some((_, p)) = candidates.min_by(|a, b| a.0.0.cmp(&b.0.0).then(a.0.1.total_cmp(&b.0.1))) {
-            self.cursor = p;
-        }
+        let nearest = candidates.min_by(|a, b| a.0.0.cmp(&b.0.0).then(a.0.1.total_cmp(&b.0.1)));
+        let Some((_, p)) = nearest else { return false };
+        self.cursor = p;
+        true
     }
 
     /// Scrolls by `by` world units and keeps the cursor at the same place on
@@ -306,6 +315,7 @@ impl Editor {
         let n = self.count.unwrap_or(1);
         let repeat = |p: Pos, f: &dyn Fn(Pos) -> Pos| (0..n).fold(p, |p, _| f(p));
         let c = self.cursor;
+        let before = (c, self.view.center, self.view.zoom);
         // Commands that put the cursor on screen leave the view alone.
         let mut follow = true;
         let new = match k {
@@ -367,7 +377,9 @@ impl Editor {
                     Key::Char('M') => 0.5,
                     _ => 0.9,
                 };
-                self.cursor_to_screen(f);
+                if !self.cursor_to_screen(f) {
+                    self.refused += 1;
+                }
                 follow = false;
                 self.cursor
             }
@@ -375,6 +387,7 @@ impl Editor {
                 let Some((needle, fwd)) = self.last_search.clone() else {
                     self.message = "no previous search".into();
                     self.count = None;
+                    self.refused += 1;
                     return true;
                 };
                 self.search(&needle, fwd == (k == Key::Char('n')));
@@ -386,6 +399,16 @@ impl Editor {
         self.cursor = new;
         if follow {
             self.follow_cursor();
+        }
+        // Those that go to text, as `0` and `G` do, may be at it already,
+        // where there is any; H, M, L, n and N are refused finding none.
+        let to_place = match k {
+            Key::Char('0' | '^' | '$' | 'G') => self.text.is_valid(self.cursor),
+            Key::Char('H' | 'M' | 'L' | 'n' | 'N') => true,
+            _ => false,
+        };
+        if !to_place && (self.cursor, self.view.center, self.view.zoom) == before {
+            self.refused += 1;
         }
         true
     }
@@ -408,7 +431,7 @@ impl Editor {
         self.go_to_match(needle, found);
     }
 
-    /// Ends a search at the match found.
+    /// Ends a search at the match found, or refused, with none.
     fn go_to_match(&mut self, needle: &str, found: Option<(Pos, Pos)>) {
         self.matches_shown = true;
         self.changed();
@@ -417,7 +440,10 @@ impl Editor {
                 self.cursor = a;
                 self.message = format!("/{needle}");
             }
-            None => self.message = format!("pattern not found: {needle}"),
+            None => {
+                self.message = format!("pattern not found: {needle}");
+                self.refused += 1;
+            }
         }
     }
 
@@ -559,12 +585,17 @@ impl Editor {
                 self.follow_cursor();
             }
             ("z", Key::Char(c @ ('h' | 'l' | 'H' | 'L'))) => {
+                let before = (self.cursor, self.view.center);
                 let by = match c {
                     'h' | 'l' => 3.0 * 12.0 * self.view.zoom * n as f32,
                     _ => self.view.size.x / 2.0,
                 };
                 self.view.scroll(Vec2::new(if c.eq_ignore_ascii_case(&'h') { -by } else { by }, 0.0));
                 self.keep_cursor_on_screen();
+                // At the edge, as ^E and ^Y are.
+                if (self.cursor, self.view.center) == before {
+                    self.refused += 1;
+                }
             }
             // As Vim goes to the window beside.
             ("^W", Key::Char('h') | Key::Ctrl('h') | Key::Left) => self.to_page_beside(0, -(n as isize)),
@@ -599,7 +630,10 @@ impl Editor {
             _ if on_screen => self.cursor.page,
             _ => self.view.current_page(),
         };
-        let Some(page) = self.view.layout().beside(from, rows, cols) else { return };
+        let Some(page) = self.view.layout().beside(from, rows, cols) else {
+            self.refused += 1;
+            return;
+        };
         // From the corner of each page, which need not be at 0, 0.
         let origin = |page: usize| self.view.pages[page].origin;
         let at = self.text.glyph(self.cursor).map(|g| g.quad.center() - origin(self.cursor.page) + origin(page));
@@ -863,7 +897,10 @@ impl Editor {
                 self.cursor = p;
                 self.follow_cursor();
             }
-            None => self.message = "no annotations".into(),
+            None => {
+                self.message = "no annotations".into();
+                self.refused += 1;
+            }
         }
     }
 
@@ -987,7 +1024,12 @@ impl Editor {
                         let needle = if line.is_empty() {
                             match &self.last_search {
                                 Some((s, _)) => s.clone(),
-                                None => return,
+                                // As with n.
+                                None => {
+                                    self.message = "no previous search".into();
+                                    self.refused += 1;
+                                    return;
+                                }
                             }
                         } else {
                             line
@@ -1368,6 +1410,62 @@ mod tests {
         assert_eq!(e.cursor, Pos { page: 0, idx: 0 });
     }
 
+    /// How many times the keys typed are refused.
+    fn refused(e: &mut Editor, s: &str) -> u64 {
+        let before = e.refused;
+        keys(e, s);
+        e.refused - before
+    }
+
+    #[test]
+    fn motions_going_nowhere_are_refused() {
+        let mut e = editor();
+        assert_eq!(refused(&mut e, "h"), 1);
+        assert_eq!(refused(&mut e, "l"), 0);
+        // Already where they go.
+        assert_eq!(refused(&mut e, "00gg"), 0);
+        assert_eq!(refused(&mut e, "n]a"), 2);
+        // Once, not for each of the count.
+        assert_eq!(refused(&mut e, "3]a"), 1);
+        assert_eq!(refused(&mut e, "/nowhere\nn"), 2);
+        assert_eq!(refused(&mut e, "G$l"), 1);
+    }
+
+    #[test]
+    fn searches_are_refused_only_finding_nothing() {
+        let mut e = editor_pages(&[true]);
+        assert_eq!(refused(&mut e, "/\n"), 1);
+        assert_eq!(e.message, "no previous search");
+        // Around to the one match, at the cursor, and with the matches
+        // hidden, shown again.
+        assert_eq!(refused(&mut e, "/gamma\nn:noh\nN"), 0);
+        assert_eq!((e.cursor, e.matches_shown), (Pos { page: 0, idx: 11 }, true));
+        assert_eq!(refused(&mut e, "?nowhere\n?\n"), 2);
+        assert_eq!(e.message, "pattern not found: nowhere");
+    }
+
+    #[test]
+    fn motions_to_text_with_none_to_go_to_are_refused() {
+        // A figure fills the screen, with the text on the page after.
+        let mut e = editor_pages(&[false, true]);
+        assert_eq!(refused(&mut e, "HML"), 3);
+        assert_eq!(refused(&mut e, "JHH"), 0);
+        // With no text at all, nor is there a line or a last glyph.
+        let mut e = editor_pages(&[false]);
+        assert_eq!(refused(&mut e, "0$GM"), 4);
+    }
+
+    #[test]
+    fn scrolls_sideways_at_the_edge_are_refused() {
+        // The width fits, as when a PDF opens.
+        let mut e = editor();
+        assert_eq!(refused(&mut e, "zlzhzLzH"), 4);
+        keys(&mut e, ":zoom 300\n");
+        assert_eq!(refused(&mut e, "zLzlzhzH"), 0);
+        keys(&mut e, "zHzHzH");
+        assert_eq!(refused(&mut e, "zhzl"), 1);
+    }
+
     #[test]
     fn layouts_keep_the_cursor_where_it_is_on_screen() {
         let mut e = editor_pages(&[true, true, true]);
@@ -1506,7 +1604,7 @@ mod tests {
         keys(&mut e, ":layout 1 3 | 4\nv");
         let (first, center) = (e.cursor, e.view.center);
         keys(&mut e, "J");
-        assert_eq!((e.cursor, e.view.center), (first, center));
+        assert_eq!((e.cursor, e.view.center, e.refused), (first, center, 1));
         // Where a search began, not where it showed the match.
         keys(&mut e, "/alpha");
         assert_ne!(e.view.center, center);

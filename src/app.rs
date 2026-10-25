@@ -1,11 +1,11 @@
 //! egui front end: draws pages and overlays and feeds keys to the editor.
 //!
 //! egui only repaints on input, when the worker wakes it, while the
-//! view glides, the cursor's streak shrinks or the cursor fades in or
-//! out, and when it next starts to fade, so the viewer sleeps while
-//! nothing happens: the cursor blinks only for a while after a key or
-//! a move. Everything over the pages is painted immediately each frame
-//! straight from the editor state.
+//! view glides, the pages shake, the cursor's streak shrinks or the
+//! cursor fades in or out, and when it next starts to fade, so the
+//! viewer sleeps while nothing happens: the cursor blinks only for a
+//! while after a key or a move. Everything over the pages is painted
+//! immediately each frame straight from the editor state.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -19,7 +19,7 @@ use crate::editor::{CURSOR, Editor, Effect, Key, Shape};
 use crate::help::{self, Row};
 use crate::geom::{Rect, Vec2};
 use crate::multiply::{self, Highlights};
-use crate::view::{Blink, CursorTrail, Drawn, Glide, PageGlide};
+use crate::view::{Blink, CursorTrail, Drawn, Glide, PageGlide, Shake};
 use crate::worker::{self, Request, Response, Waker, Worker};
 
 // Compiles only if the egui-winit that ViDF depends on for the clipboard
@@ -76,6 +76,7 @@ struct Viewer {
     page_glide: PageGlide,
     cursor: CursorTrail,
     blink: Blink,
+    shake: Shake,
     /// Set when the document cannot be opened; reported after the window closes.
     failure: Arc<Mutex<Option<String>>>,
     #[cfg(feature = "e2e")]
@@ -149,6 +150,7 @@ fn open(
                 page_glide: PageGlide::default(),
                 cursor: CursorTrail::default(),
                 blink: Blink::default(),
+                shake: Shake::default(),
                 failure: fail,
                 #[cfg(feature = "e2e")]
                 script: e2e::Script::from_env(),
@@ -405,8 +407,13 @@ impl Viewer {
     }
 
     fn press(&mut self, ctx: &egui::Context, k: Key) {
-        self.blink.reset(ctx.input(|i| i.time));
+        let now = ctx.input(|i| i.time);
+        self.blink.reset(now);
+        let refused = self.ed.refused;
         let fx = self.ed.key(k);
+        if self.ed.refused != refused {
+            self.shake.start(now);
+        }
         self.apply(ctx, fx);
     }
 
@@ -709,15 +716,21 @@ impl eframe::App for Viewer {
             let seen = corners.filter(|_| !self.ed.help_shown());
             let (shown, change) = self.blink.step(seen, ui.input(|i| i.time));
             let cursor = corners.map(|c| (c, end, shown));
+            // Shaken all together, so not blurred, and by whole pixels, as
+            // page images are drawn at whole pixels but what is over them is
+            // not, so that the cursor stays on its glyph.
+            let ppp = ui.ctx().pixels_per_point();
+            let shake = self.shake.step(ui.input(|i| i.time)).map_or(0.0, |x| (x * ppp).round() / ppp);
+            let shaken = |d: Drawn| Drawn { center: d.center - Vec2::new(shake / d.scale, 0.0), ..d };
             let view = &self.ed.view;
-            if self.glide.moving(view) || self.page_glide.moving(view) || self.cursor.moving(corners) {
+            if self.shake.moving() || self.glide.moving(view) || self.page_glide.moving(view) || self.cursor.moving(corners) {
                 ui.ctx().request_repaint();
             } else if let Some(t) = change {
                 // Each frame as it fades.
                 ui.ctx().request_repaint_after_secs(t as f32);
             }
-            let ppp = ui.ctx().pixels_per_point();
-            self.draw_pages(&ui.painter_at(area), area, ppp, drawn, self.glide.trail(drawn), cursor);
+            let (drawn, trail) = (shaken(drawn), shaken(self.glide.trail(drawn)));
+            self.draw_pages(&ui.painter_at(area), area, ppp, drawn, trail, cursor);
             if self.ed.help_shown() {
                 draw_help(&mut self.ed, &ui.painter_at(area), area);
             }
@@ -875,6 +888,7 @@ mod tests {
             page_glide: PageGlide::default(),
             cursor: CursorTrail::default(),
             blink: Blink::default(),
+            shake: Shake::default(),
             failure: Arc::default(),
             #[cfg(feature = "e2e")]
             script: None,
@@ -945,6 +959,61 @@ mod tests {
         v.press(&ctx, Key::Char('q'));
         sleeps(&mut v, 20.0);
         assert_eq!(sleeps(&mut v, 20.0 + fading), std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn a_refused_motion_shakes_the_page_and_the_cursor_together() {
+        use eframe::App;
+        let mut v = viewer_on_a_glyph();
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let ppp = 1.5;
+        let scale = v.ed.view.zoom * ppp;
+        let size = [(600.0 * scale).round() as usize, (800.0 * scale).round() as usize];
+        let tex = ctx.load_texture("page", egui::ColorImage::filled(size, Color32::WHITE), TextureOptions::LINEAR);
+        v.pages[0].shown = Some((tex.clone(), scale));
+        // The left of each time the page is drawn in a frame at `time`, and
+        // of the cursor, and how long the viewer then sleeps.
+        let mut run = |v: &mut Viewer, time: f64| {
+            let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0 + STATUS_HEIGHT)));
+            let mut input = egui::RawInput { screen_rect, time: Some(time), ..Default::default() };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+            let mut out = ctx.run_ui(input, |ui| v.ui(ui, &mut frame));
+            out.textures_delta.clear();
+            let page = out.shapes.iter().filter_map(|s| match &s.shape {
+                EShape::Mesh(m) if m.texture_id == tex.id() => Some(m.calc_bounds().left()),
+                _ => None,
+            });
+            let cursor = out.shapes.iter().find_map(|s| match &s.shape {
+                EShape::Path(p) => Some(p.points.iter().map(|p| p.x).fold(f32::MAX, f32::min)),
+                _ => None,
+            });
+            let sleep = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            (page.collect::<Vec<_>>(), cursor.unwrap(), sleep)
+        };
+        for _ in 0..3 {
+            run(&mut v, 0.0);
+        }
+        let (still, cursor, _) = run(&mut v, 0.0);
+        v.press(&ctx, Key::Char('h'));
+        let mut moved = Vec::new();
+        for k in 0..18 {
+            let (page, at, sleep) = run(&mut v, k as f64 / 60.0);
+            // Drawn once, so sharp, and as far as the cursor on it, by
+            // whole pixels, as the page is drawn at whole pixels.
+            assert_eq!(page.len(), 1, "{k}");
+            let by = page[0] - still[0];
+            assert!((by * ppp - (by * ppp).round()).abs() < 1e-3, "{k}: {by}");
+            assert!((at - cursor - by).abs() < 1e-3, "{k}: {by} {}", at - cursor);
+            assert_eq!(sleep, std::time::Duration::ZERO, "{k}");
+            moved.push(by);
+        }
+        assert!(moved.iter().any(|&x| x > 2.0) && moved.iter().any(|&x| x < -2.0), "{moved:?}");
+        // Then where they were, and after the one more frame egui draws,
+        // no more frames for it.
+        let (page, at, _) = run(&mut v, 0.3);
+        assert_eq!((page, at), (still, cursor));
+        assert_ne!(run(&mut v, 0.32).2, std::time::Duration::ZERO);
     }
 
     #[test]
@@ -1331,7 +1400,8 @@ mod e2e {
             && v.pages.iter().all(|p| p.requested.is_none())
             && !v.glide.moving(&v.ed.view)
             && !v.page_glide.moving(&v.ed.view)
-            && !v.cursor.moving(cursor);
+            && !v.cursor.moving(cursor)
+            && !v.shake.moving();
         script.frames += 1;
         match script.stage {
             0 if settled => {
