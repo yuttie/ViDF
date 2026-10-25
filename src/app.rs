@@ -77,6 +77,8 @@ struct Viewer {
     cursor: CursorTrail,
     blink: Blink,
     shake: Shake,
+    /// The editor's `refused` as last shaken for.
+    refused: u64,
     /// Set when the document cannot be opened; reported after the window closes.
     failure: Arc<Mutex<Option<String>>>,
     #[cfg(feature = "e2e")]
@@ -154,6 +156,7 @@ fn open(
                 cursor: CursorTrail::default(),
                 blink: Blink::default(),
                 shake: Shake::default(),
+                refused: 0,
                 failure: fail,
                 #[cfg(feature = "e2e")]
                 script: e2e::Script::from_env(),
@@ -404,19 +407,14 @@ impl Viewer {
                     *self.failure.lock().unwrap() = Some(e);
                     self.quit(ctx);
                 }
-                Response::Failed(e) => self.ed.message = e,
+                Response::Failed(e) => self.ed.fail(e),
             }
         }
     }
 
     fn press(&mut self, ctx: &egui::Context, k: Key) {
-        let now = ctx.input(|i| i.time);
-        self.blink.reset(now);
-        let refused = self.ed.refused;
+        self.blink.reset(ctx.input(|i| i.time));
         let fx = self.ed.key(k);
-        if self.ed.refused != refused {
-            self.shake.start(now);
-        }
         self.apply(ctx, fx);
     }
 
@@ -729,6 +727,11 @@ impl eframe::App for Viewer {
         self.keyboard(&ctx);
         #[cfg(feature = "e2e")]
         e2e::step(self, &ctx);
+        // Whether refused by a key or not, as when a write fails.
+        if self.ed.refused != self.refused {
+            self.refused = self.ed.refused;
+            self.shake.start(ctx.input(|i| i.time));
+        }
 
         egui::Panel::bottom("status").exact_size(STATUS_HEIGHT).frame(egui::Frame::NONE).show(ui, |ui| {
             self.status_bar(ui);
@@ -929,6 +932,7 @@ mod tests {
             cursor: CursorTrail::default(),
             blink: Blink::default(),
             shake: Shake::default(),
+            refused: 0,
             failure: Arc::default(),
             #[cfg(feature = "e2e")]
             script: None,

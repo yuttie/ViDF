@@ -121,9 +121,10 @@ pub struct Editor {
     line_back: Mode,
     /// Bumped whenever what is drawn over the pages changes.
     pub generation: u64,
-    /// Bumped once for each key refused as a motion, where Vim would
-    /// ring the bell: it goes nowhere, or would select across a hidden
-    /// page.
+    /// Bumped once for each key refused, where Vim would ring the bell:
+    /// a motion that goes nowhere or would select across a hidden page,
+    /// or a key or command that ends in an error. Also for an error that
+    /// comes otherwise, as when a write fails.
     pub refused: u64,
 }
 
@@ -172,7 +173,7 @@ impl Editor {
     /// command, such as the window manager.
     pub fn may_close(&mut self) -> bool {
         if self.dirty() {
-            self.message = "unsaved annotations (:w to write, :q! to discard)".into();
+            self.fail("unsaved annotations (:w to write, :q! to discard)");
         }
         !self.dirty()
     }
@@ -184,7 +185,7 @@ impl Editor {
         let written = match result {
             Ok(written) => written,
             Err(e) => {
-                self.message = format!("write failed: {e}");
+                self.fail(format!("write failed: {e}"));
                 return Vec::new();
             }
         };
@@ -198,7 +199,7 @@ impl Editor {
         if !quit {
             Vec::new()
         } else if self.dirty() {
-            self.message = "not quitting: annotations changed while writing".into();
+            self.fail("not quitting: annotations changed while writing");
             Vec::new()
         } else {
             vec![Effect::Quit]
@@ -207,6 +208,12 @@ impl Editor {
 
     fn changed(&mut self) {
         self.generation += 1;
+    }
+
+    /// Shows an error, refusing what led to it.
+    pub fn fail(&mut self, message: impl Into<String>) {
+        self.message = message.into();
+        self.refused += 1;
     }
 
     fn snapshot(&mut self) {
@@ -642,7 +649,7 @@ impl Editor {
                     self.color = i;
                     self.message = format!("color: {}", PALETTE[i].name);
                 }
-                None => self.message = format!("no color '{c}'"),
+                None => self.fail(format!("no color '{c}'")),
             },
             (f @ ("f" | "F" | "t" | "T"), Key::Char(ch)) => {
                 let (forward, till) = (f == "f" || f == "t", f.eq_ignore_ascii_case("t"));
@@ -866,7 +873,7 @@ impl Editor {
 
     fn delete_annots(&mut self, mut idx: Vec<usize>) {
         if idx.is_empty() {
-            self.message = "no annotation here".into();
+            self.fail("no annotation here");
             return;
         }
         self.snapshot();
@@ -890,7 +897,7 @@ impl Editor {
                 self.redo.push(std::mem::replace(&mut self.annots, prev));
                 self.changed();
             }
-            None => self.message = "already at oldest change".into(),
+            None => self.fail("already at oldest change"),
         }
     }
 
@@ -900,7 +907,7 @@ impl Editor {
                 self.undo.push(std::mem::replace(&mut self.annots, next));
                 self.changed();
             }
-            None => self.message = "already at newest change".into(),
+            None => self.fail("already at newest change"),
         }
     }
 
@@ -1000,7 +1007,7 @@ impl Editor {
                 // Like a key that no command takes, it ends one begun.
                 self.pending.clear();
                 self.count = None;
-                self.message = "paste into a note (i) or the command line (:)".into();
+                self.fail("paste into a note (i) or the command line (:)");
             }
             Mode::Help => {}
         }
@@ -1171,12 +1178,12 @@ impl Editor {
         match name {
             "" => {}
             "w" => fx.push(Effect::Save),
-            "q" | "qa" if self.dirty() => self.message = "unsaved annotations (add ! to discard, or :wq)".into(),
+            "q" | "qa" if self.dirty() => self.fail("unsaved annotations (add ! to discard, or :wq)"),
             "q" | "q!" | "qa" | "qa!" => fx.push(Effect::Quit),
             "wq" | "x" => self.write_quit(fx),
             "clear" => {
                 if self.annots.is_empty() {
-                    self.message = "no annotations".into();
+                    self.fail("no annotations");
                 } else {
                     self.snapshot();
                     self.annots.clear();
@@ -1192,12 +1199,21 @@ impl Editor {
                 None => {
                     let names: Vec<_> = PALETTE.iter().map(|s| format!("{} (\"{})", s.name, s.key)).collect();
                     self.message = names.join(", ");
+                    // Asked for one there is not, rather than for them all.
+                    if !arg.is_empty() {
+                        self.refused += 1;
+                    }
                 }
             },
             "layout" => self.set_layout(arg),
             "zoom" => match arg.trim_end_matches('%').parse::<f32>() {
                 Ok(z) => self.zoom(z / 100.0 / self.view.zoom),
-                Err(_) => self.message = format!("zoom: {:.0}%", self.view.zoom * 100.0),
+                Err(_) => {
+                    self.message = format!("zoom: {:.0}%", self.view.zoom * 100.0);
+                    if !arg.is_empty() {
+                        self.refused += 1;
+                    }
+                }
             },
             // Any abbreviation down to :noh, as in Vim.
             n if n.len() >= 3 && "nohlsearch".starts_with(n) => self.hide_matches(),
@@ -1213,7 +1229,7 @@ impl Editor {
                     self.view.show_page(page);
                     self.follow_cursor();
                 }
-                Err(_) => self.message = format!("not a command: {cmd}"),
+                Err(_) => self.fail(format!("not a command: {cmd}")),
             },
         }
     }
@@ -1236,7 +1252,7 @@ impl Editor {
                 None => match Layout::parse(spec, n) {
                     Ok(layout) => layout,
                     Err(e) => {
-                        self.message = format!("layout: {e}");
+                        self.fail(format!("layout: {e}"));
                         return;
                     }
                 },
@@ -1518,6 +1534,27 @@ mod tests {
         let mut e = editor();
         assert_eq!(refused(&mut e, "fafq;"), 2);
         assert_eq!(e.cursor.idx, 4);
+    }
+
+    #[test]
+    fn errors_are_refused_and_notices_are_not() {
+        let mut e = editor();
+        assert_eq!(refused(&mut e, "\"q"), 1);
+        assert_eq!(refused(&mut e, "x"), 1);
+        assert_eq!(refused(&mut e, "u"), 1);
+        assert_eq!(refused(&mut e, ":nope\n"), 1);
+        assert_eq!(refused(&mut e, ":color nope\n"), 1);
+        assert_eq!(refused(&mut e, ":zoom nope\n"), 1);
+        assert_eq!(refused(&mut e, ":clear\n"), 1);
+        assert_eq!(refused(&mut e, "\"g:color\n:zoom\n:layout\n"), 0);
+        assert_eq!(refused(&mut e, "veavey"), 0);
+        let before = e.refused;
+        e.paste("text");
+        assert_eq!(e.refused, before + 1);
+        assert!(!e.may_close());
+        assert_eq!(e.refused, before + 2);
+        e.saved(Err("disk full".into()));
+        assert_eq!(e.refused, before + 3);
     }
 
     #[test]
