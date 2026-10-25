@@ -25,6 +25,7 @@ pub const SECTIONS: &[Section] = &[
             ("{ }", "previous, next block of text"),
             ("gg G", "start, end of the PDF; with a count, page N"),
             ("J K", "next, previous page"),
+            ("^W h j k l", "the page left, below, above, right"),
             ("H M L", "top, middle, bottom of the screen"),
             ("]a [a", "next, previous annotation"),
         ],

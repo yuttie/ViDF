@@ -470,6 +470,10 @@ impl Editor {
                 self.pending.push(c);
                 return;
             }
+            Key::Ctrl('w') => {
+                self.pending.push_str("^W");
+                return;
+            }
             Key::Char('v') => self.enter_visual(false),
             Key::Char('V') => self.enter_visual(true),
             Key::Char('i') | Key::Char('a') => self.start_insert(),
@@ -531,6 +535,11 @@ impl Editor {
                 self.view.scroll(Vec2::new(if c.eq_ignore_ascii_case(&'h') { -by } else { by }, 0.0));
                 self.keep_cursor_on_screen();
             }
+            // As Vim goes to the window beside.
+            ("^W", Key::Char('h') | Key::Ctrl('h') | Key::Left) => self.to_page_beside(0, -(n as isize)),
+            ("^W", Key::Char('j') | Key::Ctrl('j') | Key::Down) => self.to_page_beside(n as isize, 0),
+            ("^W", Key::Char('k') | Key::Ctrl('k') | Key::Up) => self.to_page_beside(-(n as isize), 0),
+            ("^W", Key::Char('l') | Key::Ctrl('l') | Key::Right) => self.to_page_beside(0, n as isize),
             ("]", Key::Char('a')) => (0..n).for_each(|_| self.jump_annot(true)),
             ("[", Key::Char('a')) => (0..n).for_each(|_| self.jump_annot(false)),
             ("\"", Key::Char(c)) => match swatch_by_key(c) {
@@ -544,6 +553,23 @@ impl Editor {
             ("Z", Key::Char('Z')) => self.write_quit(fx),
             ("Z", Key::Char('Q')) => fx.push(Effect::Quit),
             _ => {}
+        }
+    }
+
+    /// Moves the cursor to the page `rows` down and `cols` right of its
+    /// own in the layout, to the text nearest to where it was on its page,
+    /// so that pages side by side compare. To a page with no text, only
+    /// the view goes.
+    fn to_page_beside(&mut self, rows: isize, cols: isize) {
+        let Some(page) = self.view.layout().beside(self.page(), rows, cols) else { return };
+        let at = self.text.glyph(self.cursor).map(|g| g.quad.center());
+        let first = self.text.first_from(page).filter(|p| p.page == page);
+        match at.and_then(|at| self.text.nearest(page, at)).or(first) {
+            Some(p) => {
+                self.cursor = p;
+                self.follow_cursor();
+            }
+            None => self.view.show_page(page),
         }
     }
 
@@ -631,6 +657,10 @@ impl Editor {
             Key::Char(c @ ('g' | 'z' | ']' | '[' | '"')) => {
                 // The count is for the key that completes it, as in `3gg`.
                 self.pending.push(c);
+                return;
+            }
+            Key::Ctrl('w') => {
+                self.pending.push_str("^W");
                 return;
             }
             Key::Char('a') | Key::Char('s') | Key::Enter => {
@@ -1358,6 +1388,30 @@ mod tests {
         assert_eq!(e.cursor, Pos { page: 0, idx: 0 });
         keys(&mut e, ":layout v\n");
         assert!(e.view.laid_out(1) && e.text.is_valid(Pos { page: 1, idx: 0 }));
+    }
+
+    #[test]
+    fn goes_to_the_page_beside_at_the_same_place() {
+        let mut e = editor_pages(&[true, true, true, true]);
+        let beside = |e: &mut Editor, k: char| {
+            e.key(Key::Ctrl('w'));
+            assert!(e.status().1.contains("^W"));
+            e.key(Key::Char(k));
+        };
+        keys(&mut e, ":layout 1 3 | 2 4\nw");
+        let at = e.cursor.idx;
+        for (k, page) in [('l', 2), ('j', 3), ('h', 1), ('k', 0), ('h', 0), ('k', 0)] {
+            beside(&mut e, k);
+            assert_eq!(e.cursor, Pos { page, idx: at }, "{k}");
+            assert!(e.view.viewport().contains(e.cursor_world().unwrap().center()));
+        }
+        // With a count, as far as there are pages.
+        keys(&mut e, "3");
+        beside(&mut e, 'j');
+        assert_eq!(e.cursor.page, 1);
+        keys(&mut e, "v");
+        beside(&mut e, 'l');
+        assert_eq!((e.mode, e.anchor.page, e.cursor.page), (Mode::Visual { line: false }, 1, 3));
     }
 
     #[test]

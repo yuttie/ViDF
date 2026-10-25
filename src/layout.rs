@@ -101,6 +101,32 @@ impl Layout {
         words.join(" ")
     }
 
+    /// The page beside `page`, `steps` cells on, rows down and columns
+    /// right, back for negative steps. Across, it is the nearest page in
+    /// the row past empty cells; down or up, the page nearest to its
+    /// column in the nearest row with pages, as `j` and `k` go in text.
+    pub fn beside(&self, page: usize, rows: isize, cols: isize) -> Option<usize> {
+        let at = |row: &Vec<Option<usize>>| row.iter().position(|&p| p == Some(page));
+        let (r, c) = self.rows.iter().enumerate().find_map(|(r, row)| Some((r, at(row)?)))?;
+        if cols != 0 {
+            let row = &self.rows[r];
+            let across: Vec<usize> =
+                if cols > 0 { row[c + 1..].iter().flatten().copied().collect() } else { row[..c].iter().rev().flatten().copied().collect() };
+            return across.into_iter().take(cols.unsigned_abs()).last();
+        }
+        let below = |r: usize| if rows > 0 { r + 1..self.rows.len() } else { 0..r };
+        let mut found = None;
+        let mut from = r;
+        for _ in 0..rows.unsigned_abs() {
+            let mut near = below(from).filter(|&r| self.rows[r].iter().any(Option::is_some));
+            let Some(r) = (if rows > 0 { near.next() } else { near.last() }) else { break };
+            from = r;
+            let cells = self.rows[r].iter().enumerate().filter_map(|(i, p)| Some((i.abs_diff(c), (*p)?)));
+            found = cells.min_by_key(|&(d, _)| d).map(|(_, p)| p);
+        }
+        found
+    }
+
     /// The number of columns.
     pub fn width(&self) -> usize {
         self.rows.iter().map(Vec::len).max().unwrap_or(0)
@@ -210,6 +236,29 @@ mod tests {
             assert_eq!(Layout::parse(spec, 9).unwrap().spec(), spec);
         }
         assert_eq!(Layout::columns(5, 2).spec(), "1-2 | 3-4 | 5");
+    }
+
+    #[test]
+    fn pages_beside_are_across_and_in_the_nearest_rows() {
+        // 1 2 _ 4
+        //   _
+        // _ _ 3
+        //     5 6
+        let l = Layout::parse("1 2 _ 4 | _ | _ _ 3 | _ _ 5 6", 6).unwrap();
+        let beside = |p: usize, r, c| l.beside(p - 1, r, c).map(|p| p + 1);
+        assert_eq!(beside(2, 0, 1), Some(4));
+        assert_eq!(beside(1, 0, 2), Some(4));
+        assert_eq!(beside(1, 0, 3), Some(4));
+        assert_eq!(beside(4, 0, -1), Some(2));
+        assert_eq!(beside(1, 0, -1), None);
+        assert_eq!(beside(4, 1, 0), Some(3));
+        assert_eq!(beside(1, 1, 0), Some(3));
+        assert_eq!(beside(4, 2, 0), Some(6));
+        assert_eq!(beside(6, -1, 0), Some(3));
+        assert_eq!(beside(5, -2, 0), Some(2));
+        assert_eq!(beside(5, -5, 0), Some(2));
+        assert_eq!(beside(5, 1, 0), None);
+        assert_eq!(beside(1, -1, 0), None);
     }
 
     #[test]
