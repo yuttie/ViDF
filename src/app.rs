@@ -114,6 +114,8 @@ fn open(
         // the same noise at a pixel, which adds up to a grain about 16 times
         // as strong. Pages and text have no gradients for it to smooth.
         dithering: false,
+        // Ours instead, which lines them up with the rest of a line.
+        system_font_fallback: false,
         ..Default::default()
     };
     let fail = failure.clone();
@@ -136,6 +138,7 @@ fn open(
                 o.quit_shortcuts.clear();
                 o.zoom_with_keyboard = false;
             });
+            cc.egui_ctx.add_font_provider(Arc::new(crate::fonts::Aligned::system()));
             let ctx = cc.egui_ctx.clone();
             let waker = Waker::default();
             let _ = waker.set(Box::new(move || ctx.request_repaint()));
