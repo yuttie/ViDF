@@ -651,7 +651,7 @@ mod tests {
     }
 
     #[test]
-    fn cursor_fades_out_and_in_after_a_while_and_then_stays() {
+    fn cursor_fades_out_and_in_after_a_while() {
         let v = view();
         let at = corners(&v, 50.0, 100.0);
         let mut b = Blink::default();
@@ -661,10 +661,11 @@ mod tests {
             assert!((next.unwrap() - after).abs() < 1e-9, "{next:?} not {after} at {t}");
         };
         close(0.0, 1.0, BLINK_WAIT);
-        // Repainted each frame as it fades, else when it next does.
-        close(BLINK_WAIT + BLINK_FADE / 2.0, 0.5, 0.0);
+        // Repainted each frame as it fades, else when it next does. A
+        // quarter of the way into a fade, eased, it has gone 5/32 of it.
+        close(BLINK_WAIT + BLINK_FADE / 4.0, 1.0 - 5.0 / 32.0, 0.0);
         close(BLINK_WAIT + BLINK_FADE + 0.05, 0.0, BLINK_OFF - BLINK_FADE - 0.05);
-        close(BLINK_WAIT + BLINK_OFF + BLINK_FADE / 2.0, 0.5, 0.0);
+        close(BLINK_WAIT + BLINK_OFF + BLINK_FADE / 4.0, 5.0 / 32.0, 0.0);
         close(BLINK_WAIT + BLINK_OFF + BLINK_FADE + 0.05, 1.0, BLINK_ON - BLINK_FADE - 0.05);
         close(BLINK_WAIT + BLINK_OFF + BLINK_ON + 0.2, 0.0, BLINK_OFF - 0.2);
     }
