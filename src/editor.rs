@@ -560,7 +560,7 @@ impl Editor {
             return;
         }
         match k {
-            Key::Char(c @ ('g' | 'z' | ']' | '[' | '"' | 'c' | 'd' | 'Z' | 'f' | 'F' | 't' | 'T')) => {
+            Key::Char(c @ ('g' | 'z' | ']' | '[' | '"' | 'c' | 'a' | 'd' | 'Z' | 'f' | 'F' | 't' | 'T')) => {
                 self.pending.push(c);
                 return;
             }
@@ -570,7 +570,7 @@ impl Editor {
             }
             Key::Char('v') => self.enter_visual(false),
             Key::Char('V') => self.enter_visual(true),
-            Key::Char('i') | Key::Char('a') => self.start_insert(),
+            Key::Char('i') => self.start_insert(),
             Key::Char('x') => self.delete_at_cursor(),
             Key::Char('u') => self.undo(),
             Key::Ctrl('r') => self.redo(),
@@ -662,6 +662,17 @@ impl Editor {
                         None => self.annots_at(self.cursor).into_iter().take(1).collect(),
                     };
                     self.recolor(hit, i);
+                }
+                None => self.fail(format!("no color '{c}'")),
+            },
+            // The color is for this highlight alone, as c's is for what it
+            // recolors. With no selection, the key is refused, not run as a
+            // command of its own, such as b back a word.
+            ("a", Key::Char(_)) if self.selecting().is_none() => self.fail("highlight a selection (v)"),
+            ("a", Key::Char(c)) => match swatch_by_key(c) {
+                Some(i) => {
+                    self.highlight_selection(i);
+                    self.mode = Mode::Normal;
                 }
                 None => self.fail(format!("no color '{c}'")),
             },
@@ -790,7 +801,7 @@ impl Editor {
             Key::Char('o') => std::mem::swap(&mut self.anchor, &mut self.cursor),
             Key::Char('/') => self.start_line(Mode::Search { forward: true }),
             Key::Char('?') => self.start_line(Mode::Search { forward: false }),
-            Key::Char(c @ ('g' | 'z' | ']' | '[' | '"' | 'c' | 'f' | 'F' | 't' | 'T')) => {
+            Key::Char(c @ ('g' | 'z' | ']' | '[' | '"' | 'c' | 'a' | 'f' | 'F' | 't' | 'T')) => {
                 // The count is for the key that completes it, as in `3gg`.
                 self.pending.push(c);
                 return;
@@ -799,8 +810,8 @@ impl Editor {
                 self.pending.push_str("^W");
                 return;
             }
-            Key::Char('a') | Key::Char('s') | Key::Enter => {
-                self.highlight_selection();
+            Key::Char('s') | Key::Enter => {
+                self.highlight_selection(self.color);
                 self.mode = Mode::Normal;
             }
             Key::Char('y') => {
@@ -821,14 +832,15 @@ impl Editor {
         self.count = None;
     }
 
-    fn highlight_selection(&mut self) {
+    /// Highlights the selection in the color at `swatch` in the palette.
+    fn highlight_selection(&mut self, swatch: usize) {
         let (a, b) = self.selection();
         let quads = self.text.line_quads(a, b);
         if quads.is_empty() {
             return;
         }
         self.snapshot();
-        let color = PALETTE[self.color].highlight;
+        let color = PALETTE[swatch].highlight;
         let mut page_annot: Option<Annot> = None;
         for (page, quad) in quads {
             match &mut page_annot {
@@ -1583,6 +1595,7 @@ mod tests {
         assert_eq!(refused(&mut e, "x"), 1);
         assert_eq!(refused(&mut e, "cg"), 1);
         assert_eq!(refused(&mut e, "cq"), 1);
+        assert_eq!(refused(&mut e, "ag"), 1);
         assert_eq!(refused(&mut e, "u"), 1);
         assert_eq!(refused(&mut e, ":nope\n"), 1);
         assert_eq!(refused(&mut e, ":color nope\n"), 1);
@@ -1590,7 +1603,10 @@ mod tests {
         assert_eq!(refused(&mut e, ":zoom nan\n"), 1);
         assert_eq!(refused(&mut e, ":clear\n"), 1);
         assert_eq!(refused(&mut e, "\"g:color\n:zoom\n:layout\n"), 0);
-        assert_eq!(refused(&mut e, "veavey"), 0);
+        assert_eq!(refused(&mut e, "vesvey"), 0);
+        assert_eq!(refused(&mut e, "veaa\x1b"), 1);
+        assert_eq!(refused(&mut e, "veax\x1b"), 1);
+        assert_eq!(refused(&mut e, "veag"), 0);
         // Deleted, and back.
         assert_eq!(refused(&mut e, "xu"), 0);
         let before = e.refused;
@@ -1925,7 +1941,7 @@ mod tests {
     #[test]
     fn highlight_undo_redo_clear() {
         let mut e = editor();
-        keys(&mut e, "\"gvea");
+        keys(&mut e, "\"gves");
         assert_eq!(e.annots.len(), 1);
         assert_eq!(e.annots[0].color, PALETTE[1].highlight);
         assert!(e.dirty());
@@ -1934,11 +1950,43 @@ mod tests {
         e.key(Key::Ctrl('r'));
         assert_eq!(e.annots.len(), 1);
         // A selection spanning pages yields one highlight per page.
-        keys(&mut e, "Gvggjea");
+        keys(&mut e, "Gvggjes");
         assert_eq!(e.annots.len(), 3);
-        keys(&mut e, ":clear\n");
+        // a and a color key highlight in that color, leaving the color
+        // for new annotations as it was.
+        keys(&mut e, "ggveab");
+        assert_eq!(e.mode, Mode::Normal);
+        assert_eq!(e.annots.len(), 4);
+        assert_eq!(e.annots[3].color, PALETTE[2].highlight);
+        assert_eq!(e.color, 1);
+        keys(&mut e, "veax");
+        assert_eq!(e.message, "no color 'x'");
+        assert_eq!(e.annots.len(), 4);
+        // The selection stays, as after c and no color.
+        assert_eq!(e.mode, Mode::Visual { line: false });
+        // Esc drops a, as it does c, and the selection stays.
+        assert_eq!(refused(&mut e, "a\x1b"), 0);
+        assert_eq!((e.mode, e.pending.as_str()), (Mode::Visual { line: false }, ""));
+        keys(&mut e, "\x1b:clear\n");
         assert!(e.annots.is_empty());
         assert_eq!(keys(&mut e, ":w\n"), vec![Effect::Save]);
+    }
+
+    #[test]
+    fn selections_highlight_with_enter_and_in_lines() {
+        let mut e = editor();
+        // Enter, as s, in the current color.
+        keys(&mut e, "\"rwve\n");
+        assert_eq!((e.mode, e.annots.len()), (Mode::Normal, 1));
+        assert_eq!(e.annots[0].color, PALETTE[3].highlight);
+        // A selection of lines, whole, as with s, in the color after a;
+        // a count before a is for no key.
+        keys(&mut e, "Vs");
+        let line = e.annots[1].kind.clone();
+        keys(&mut e, "uV3ab");
+        assert_eq!((e.mode, e.count, e.annots.len()), (Mode::Normal, None, 2));
+        assert_eq!((&e.annots[1].kind, e.annots[1].color), (&line, PALETTE[2].highlight));
+        assert_ne!(e.annots[1].kind, e.annots[0].kind);
     }
 
     #[test]
@@ -1955,6 +2003,14 @@ mod tests {
         assert_eq!(text, "hi!");
         keys(&mut e, "gg]a");
         assert_eq!(e.cursor.idx, 6);
+        // `a` is for highlighting only: it writes no note, and with no
+        // selection, the key after it is refused rather than run.
+        assert_eq!(refused(&mut e, "ab"), 1);
+        assert_eq!((e.mode, e.pending.as_str(), e.cursor.idx, e.annots.len()), (Mode::Normal, "", 6, 1));
+        assert_eq!(e.message, "highlight a selection (v)");
+        // Esc drops it, as it does c.
+        assert_eq!(refused(&mut e, "a\x1b"), 0);
+        assert_eq!(e.pending, "");
         keys(&mut e, "x");
         assert!(e.annots.is_empty());
     }
@@ -1962,7 +2018,7 @@ mod tests {
     #[test]
     fn recolor_at_cursor_and_in_selection() {
         let mut e = editor();
-        keys(&mut e, "vea\"rihi\x1b");
+        keys(&mut e, "ves\"rihi\x1b");
         assert_eq!(e.color, 3);
         // The note at the cursor, not the highlight under it, and the
         // color for new annotations stays.
@@ -2325,7 +2381,7 @@ mod tests {
     #[test]
     fn changes_made_while_writing_stay_unsaved() {
         let mut e = editor();
-        keys(&mut e, "vea");
+        keys(&mut e, "ves");
         assert_eq!(keys(&mut e, "ZZ"), vec![Effect::Save]);
         let written = e.annots.clone();
         keys(&mut e, "w\"rihi\x1b");
@@ -2349,7 +2405,7 @@ mod tests {
     fn window_close_guards_unsaved_changes() {
         let mut e = editor();
         assert!(e.may_close());
-        keys(&mut e, "vea");
+        keys(&mut e, "ves");
         assert!(!e.may_close());
         assert!(e.status().0.starts_with("unsaved annotations"));
     }
@@ -2358,7 +2414,7 @@ mod tests {
     fn annotation_jumps_land_on_the_annotation() {
         let mut e = editor_with(&[("alpha beta gamma", 50.0, 100.0), ("delta epsilon", 50.0, 112.0)]);
         // Highlight "beta", "gamma" and "delta", which starts a line.
-        keys(&mut e, "wveawveaj0vea");
+        keys(&mut e, "wveswvesj0ves");
         assert_eq!(e.annots.len(), 3);
         keys(&mut e, "gg]a");
         assert_eq!(e.cursor.idx, 6);
@@ -2377,7 +2433,7 @@ mod tests {
     #[test]
     fn annotation_jumps_follow_reading_order() {
         let mut e = editor_with(&[("left top", 50.0, 100.0), ("left lower", 50.0, 500.0), ("right top", 300.0, 100.0)]);
-        keys(&mut e, "/right\nvea/lower\nvea");
+        keys(&mut e, "/right\nves/lower\nves");
         keys(&mut e, "gg]a");
         assert_eq!(e.cursor.idx, 13);
         keys(&mut e, "]a");
@@ -2430,7 +2486,7 @@ mod tests {
     #[test]
     fn selections_extend_to_annotations() {
         let mut e = editor();
-        keys(&mut e, "wwvea");
+        keys(&mut e, "wwves");
         keys(&mut e, "ggv]a");
         assert_eq!((e.mode, e.anchor, e.cursor.idx), (Mode::Visual { line: false }, Pos { page: 0, idx: 0 }, 11));
     }
@@ -2558,7 +2614,7 @@ mod tests {
     fn pastes_never_run_as_keys() {
         let mut e = editor();
         // As keys, x would delete the highlight under the selection.
-        keys(&mut e, "veave");
+        keys(&mut e, "vesve");
         e.paste("xa");
         assert_eq!((e.mode, e.annots.len()), (Mode::Visual { line: false }, 1));
         // As keys, :q would close the overview; its command line takes text.
@@ -2632,7 +2688,7 @@ mod tests {
     #[test]
     fn help_scrolls_and_closes() {
         let mut e = editor();
-        keys(&mut e, "vea");
+        keys(&mut e, "ves");
         let cursor = e.cursor;
         keys(&mut e, ":help\n");
         assert_eq!(e.mode, Mode::Help);
@@ -2686,7 +2742,7 @@ mod tests {
     #[test]
     fn help_takes_commands() {
         let mut e = editor();
-        keys(&mut e, "vea:help\njj:2");
+        keys(&mut e, "ves:help\njj:2");
         // The command line opens over the overview, and Esc goes back to it.
         assert_eq!((e.mode, e.help_shown()), (Mode::Command, true));
         keys(&mut e, "\x1b");
@@ -2707,7 +2763,7 @@ mod tests {
     #[test]
     fn help_shows_messages() {
         let mut e = editor();
-        keys(&mut e, "vea:help\n");
+        keys(&mut e, "ves:help\n");
         // Closing the window is refused while the overview is open, and says why.
         assert!(!e.may_close());
         assert!(e.status().0.starts_with("unsaved annotations"), "{:?}", e.status());
@@ -2719,7 +2775,7 @@ mod tests {
     #[test]
     fn quit_guards_unsaved_changes() {
         let mut e = editor();
-        keys(&mut e, "vea");
+        keys(&mut e, "ves");
         assert!(keys(&mut e, ":q\n").is_empty());
         assert!(keys(&mut e, ":qa\n").is_empty());
         assert_eq!(keys(&mut e, ":q!\n"), vec![Effect::Quit]);
