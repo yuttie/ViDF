@@ -1984,6 +1984,11 @@ mod tests {
         let undo = e.undo.len();
         assert_eq!(refused(&mut e, "ggvjco"), 0);
         assert_eq!(e.undo.len(), undo);
+        // The whole line, from the end of it, where neither is.
+        keys(&mut e, "gg$Vcp");
+        assert_eq!(e.mode, Mode::Normal);
+        assert_eq!(e.annots[0].color, PALETTE[4].highlight);
+        assert_eq!(e.annots[1].color, PALETTE[4].ink);
         keys(&mut e, "Gcg");
         assert_eq!(e.message, "no annotation here");
         keys(&mut e, "ggcq");
