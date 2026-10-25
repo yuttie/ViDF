@@ -115,14 +115,14 @@ impl Layout {
             let row = &self.rows[r];
             let across: Vec<usize> =
                 if cols > 0 { row[c + 1..].iter().flatten().copied().collect() } else { row[..c].iter().rev().flatten().copied().collect() };
-            return across.into_iter().take(cols.unsigned_abs()).last();
+            return across.into_iter().take(cols.unsigned_abs()).next_back();
         }
         let below = |r: usize| if rows > 0 { r + 1..self.rows.len() } else { 0..r };
         let mut found = None;
         let mut from = r;
         for _ in 0..rows.unsigned_abs() {
             let mut near = below(from).filter(|&r| self.rows[r].iter().any(Option::is_some));
-            let Some(r) = (if rows > 0 { near.next() } else { near.last() }) else { break };
+            let Some(r) = (if rows > 0 { near.next() } else { near.next_back() }) else { break };
             from = r;
             let cells = self.rows[r].iter().enumerate().filter_map(|(i, p)| Some((i.abs_diff(c), (*p)?)));
             found = cells.min_by_key(|&(d, _)| d).map(|(_, p)| p);
