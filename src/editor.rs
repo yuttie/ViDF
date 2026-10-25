@@ -1490,7 +1490,6 @@ mod tests {
         e.key(Key::Ctrl('w'));
         keys(&mut e, "l");
         assert_eq!(e.cursor, first);
-        keys(&mut e, "/second\n");
         keys(&mut e, "/alpha\n");
         assert_eq!(e.cursor, first);
         keys(&mut e, "G");

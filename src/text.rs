@@ -607,9 +607,8 @@ mod tests {
         d.pages[1] = Some(page(&["hidden"]));
         d.hidden = vec![false, true, false];
         let last = d.last_until(0).unwrap();
-        for (from, to) in [(d.word_fwd(last), last), (d.char_back(p(2, 0)), p(2, 0))] {
-            assert_eq!(from, to);
-        }
+        assert_eq!(d.word_fwd(last), last);
+        assert_eq!(d.char_back(p(2, 0)), p(2, 0));
         assert_eq!(d.line_down(last, 0.0), last);
         assert_eq!(d.line_up(p(2, 3), 0.0), p(2, 3));
         assert_eq!((d.block_fwd(last), d.block_back(p(2, 0))), (last, p(2, 0)));
