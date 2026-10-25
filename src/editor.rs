@@ -1380,7 +1380,9 @@ impl Editor {
             }
         }
         if let Some((page, at)) = self.insert {
-            note_shapes(&mut out, page, at, &format!("{}|", self.line), NOTE_SIZE, PALETTE[self.color].ink);
+            // A note edited keeps its own color.
+            let color = self.editing.map_or(PALETTE[self.color].ink, |i| self.annots[i].color);
+            note_shapes(&mut out, page, at, &format!("{}|", self.line), NOTE_SIZE, color);
         }
         if self.selecting().is_some() {
             let (a, b) = self.selection();
@@ -1993,6 +1995,21 @@ mod tests {
         assert_eq!(e.message, "no annotation here");
         keys(&mut e, "ggcq");
         assert_eq!(e.message, "no color 'q'");
+    }
+
+    #[test]
+    fn notes_being_edited_show_in_their_own_color() {
+        let mut e = editor();
+        keys(&mut e, "ihi\x1bcb\"ri");
+        let still = Drawn::still(e.view.center);
+        let colors: Vec<_> = e
+            .shapes(still, still)
+            .into_iter()
+            .filter_map(|s| if let Shape::Text { color, .. } = s { Some(color) } else { None })
+            .collect();
+        assert_eq!(colors, [PALETTE[2].ink]);
+        keys(&mut e, "!\x1b");
+        assert_eq!(e.annots[0].color, PALETTE[2].ink);
     }
 
     #[test]
