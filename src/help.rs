@@ -90,6 +90,7 @@ pub const SECTIONS: &[Section] = &[
             (":clear", "remove all; then :w restores the PDF"),
             (":color red", "choose a color by name"),
             (":zoom N", "zoom to N percent"),
+            (":layout h", "pages side by side; v stacks, N columns"),
             (":N", "go to page N"),
             (":help", "show this; also :h"),
         ],

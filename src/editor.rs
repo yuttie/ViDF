@@ -3,6 +3,7 @@
 use crate::geom::{Rect, Vec2};
 
 use crate::annot::{note_rect, swatch_by_key, swatch_by_name, Annot, AnnotKind, NOTE_SIZE, PALETTE};
+use crate::layout::Layout;
 use crate::pdf::PageInfo;
 use crate::text::{DocText, PageText, Pos, Quad};
 use crate::view::{Drawn, View};
@@ -317,7 +318,7 @@ impl Editor {
                 let last = self.view.pages.len().saturating_sub(1);
                 let page = if k == Key::Char('J') { (cur + n).min(last) } else { cur.saturating_sub(n) };
                 let p = self.goto_page(page);
-                self.view.place(self.view.page_top(page), 0.0);
+                self.view.show_page(page);
                 p
             }
             Key::Ctrl('d') | Key::Ctrl('u') | Key::Ctrl('f') | Key::Ctrl('b') | Key::PageDown | Key::PageUp => {
@@ -503,7 +504,7 @@ impl Editor {
                 let page = self.count.map_or(0, |c| c.saturating_sub(1));
                 self.count = None;
                 self.cursor = self.goto_page(page);
-                self.view.place(self.view.page_top(page.min(self.view.pages.len().saturating_sub(1))), 0.0);
+                self.view.show_page(page.min(self.view.pages.len().saturating_sub(1)));
                 self.follow_cursor();
             }
             ("z", Key::Char('z')) => self.place_cursor(0.5),
@@ -1004,6 +1005,7 @@ impl Editor {
                     self.message = names.join(", ");
                 }
             },
+            "layout" => self.set_layout(arg),
             "zoom" => match arg.trim_end_matches('%').parse::<f32>() {
                 Ok(z) => self.zoom(z / 100.0 / self.view.zoom),
                 Err(_) => self.message = format!("zoom: {:.0}%", self.view.zoom * 100.0),
@@ -1018,11 +1020,43 @@ impl Editor {
                 Ok(page) => {
                     let page = page.saturating_sub(1).min(self.view.pages.len().saturating_sub(1));
                     self.cursor = self.goto_page(page);
-                    self.view.place(self.view.page_top(page), 0.0);
+                    self.view.show_page(page);
                     self.follow_cursor();
                 }
                 Err(_) => self.message = format!("not a command: {cmd}"),
             },
+        }
+    }
+
+    /// Lays the pages out by `name`, keeping the cursor where it is on
+    /// screen; with no name, says how they are laid out.
+    fn set_layout(&mut self, name: &str) {
+        let n = self.view.pages.len();
+        let layout = match name {
+            "v" | "vertical" => Layout::vertical(n),
+            "h" | "horizontal" => Layout::horizontal(n),
+            _ => match name.parse::<usize>() {
+                Ok(k) if k > 0 => Layout::columns(n, k),
+                _ => {
+                    self.message = match self.view.layout() {
+                        l if name.is_empty() && *l == Layout::vertical(n) => "layout: vertical".into(),
+                        l if name.is_empty() && *l == Layout::horizontal(n) => "layout: horizontal".into(),
+                        l if name.is_empty() => format!("layout: {} columns", l.width()),
+                        _ => "layout: v[ertical], h[orizontal] or a number of columns".into(),
+                    };
+                    return;
+                }
+            },
+        };
+        let on_screen = self.cursor_world().map(|r| r.center() - self.view.center);
+        self.view.set_layout(layout);
+        match on_screen {
+            Some(off) => {
+                self.view.center = self.cursor_world().unwrap().center() - off;
+                self.view.scroll(Vec2::ZERO);
+                self.follow_cursor();
+            }
+            None => self.view.show_page(self.view.current_page()),
         }
     }
 
@@ -1205,6 +1239,27 @@ mod tests {
         assert_eq!(e.cursor, Pos { page: 1, idx: 0 });
         keys(&mut e, "gg");
         assert_eq!(e.cursor, Pos { page: 0, idx: 0 });
+    }
+
+    #[test]
+    fn layouts_keep_the_cursor_where_it_is_on_screen() {
+        let mut e = editor_pages(&[true, true, true]);
+        keys(&mut e, "J");
+        let on_screen = |e: &Editor| e.cursor_world().unwrap().center() - e.view.center;
+        let (cursor, at) = (e.cursor, on_screen(&e));
+        keys(&mut e, ":layout h\n");
+        assert_eq!((e.cursor, e.view.layout()), (cursor, &Layout::horizontal(3)));
+        assert!((on_screen(&e) - at).length() < 1e-3, "{:?} {at:?}", on_screen(&e));
+        keys(&mut e, ":layout\n");
+        assert_eq!(e.message, "layout: horizontal");
+        keys(&mut e, ":layout 2\n");
+        assert_eq!(e.view.layout(), &Layout::columns(3, 2));
+        keys(&mut e, ":layout\n");
+        assert_eq!(e.message, "layout: 2 columns");
+        keys(&mut e, ":layout x\n");
+        assert_eq!((e.view.layout(), e.message.starts_with("layout: v")), (&Layout::columns(3, 2), true));
+        keys(&mut e, ":layout v\n");
+        assert_eq!(e.view.layout(), &Layout::vertical(3));
     }
 
     #[test]

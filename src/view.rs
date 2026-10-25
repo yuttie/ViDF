@@ -211,7 +211,7 @@ impl View {
             // Wider than the viewport, the page fills it.
             (lo - view.min.x).max(0.0) + (hi - view.max.x).min(0.0)
         };
-        self.place(r.max.y, 0.0);
+        self.place(self.page_top(page), 0.0);
     }
 
     /// The page nearest to the centre of the viewport.

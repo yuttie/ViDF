@@ -29,12 +29,17 @@ impl Layout {
         Layout { rows: pages.chunks(k.max(1)).map(<[_]>::to_vec).collect() }
     }
 
+    /// The number of columns.
+    pub fn width(&self) -> usize {
+        self.rows.iter().map(Vec::len).max().unwrap_or(0)
+    }
+
     /// The centre x and the top of each page, in points from the middle
     /// of the top edge of what is laid out, and the size of that, for
     /// pages of `sizes` with `gap` points between the rows and columns.
     pub fn place(&self, sizes: &[Vec2], gap: f32) -> (Vec<Vec2>, Vec2) {
         let size = |cell: &Option<usize>| cell.map_or(Vec2::ZERO, |p| sizes[p]);
-        let n = self.rows.iter().map(Vec::len).max().unwrap_or(0);
+        let n = self.width();
         let mut widths = vec![0.0f32; n];
         for row in &self.rows {
             for (w, cell) in widths.iter_mut().zip(row) {
