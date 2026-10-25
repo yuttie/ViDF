@@ -330,8 +330,9 @@ const BLINK_ON: f64 = 0.25;
 /// Seconds at the start of each time hidden or shown that the cursor
 /// fades out or in.
 const BLINK_FADE: f64 = 0.1;
-/// Seconds after a key or a move that the cursor stops blinking and stays
-/// shown, as GTK's, so that the viewer sleeps again.
+/// Seconds after a key or a move that the cursor stops blinking, once
+/// next shown in full, and stays shown, as GTK's, so that the viewer
+/// sleeps again.
 const BLINK_TIMEOUT: f64 = 10.0;
 
 /// When the cursor blinks, from the time of the last key or move.
