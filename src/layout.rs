@@ -37,6 +37,9 @@ impl Layout {
 
     /// The layout `spec` writes, of `n` pages, or why it is none.
     pub fn parse(spec: &str, n: usize) -> Result<Self, String> {
+        if n == 0 {
+            return Err("no pages".into());
+        }
         let mut rows = vec![vec![]];
         let mut seen = vec![false; n];
         for word in spec.replace('|', " | ").split_whitespace() {
@@ -228,6 +231,7 @@ mod tests {
         assert_eq!(rows("1 x"), Err("not a page: x".into()));
         assert_eq!(rows("1-x"), Err("not a page: 1-x".into()));
         assert_eq!(rows("_ |"), Err("no pages".into()));
+        assert_eq!(Layout::parse("-", 0), Err("no pages".into()));
     }
 
     #[test]
