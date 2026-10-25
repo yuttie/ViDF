@@ -412,6 +412,8 @@ impl Viewer {
                 Event::Copy => vec![Key::Ctrl('c')],
                 Event::Cut => vec![Key::Ctrl('x')],
                 Event::Paste(text) => {
+                    // Typed as a key, it shows the cursor again as a key does.
+                    self.blink.reset(ctx.input(|i| i.time));
                     self.ed.paste(&text);
                     continue;
                 }
@@ -812,6 +814,29 @@ mod tests {
             #[cfg(feature = "e2e")]
             script: None,
         }
+    }
+
+    #[test]
+    fn a_paste_shows_the_cursor_again_as_a_key_does() {
+        // egui hands over Ctrl+V as the text pasted, not as a key.
+        let mut v = viewer();
+        let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+        v.ed.open(vec![page], Vec::new(), Vec2::new(800.0, 600.0));
+        let p = |x, y| Vec2::new(x, y);
+        let quad = crate::text::Quad { ul: p(50.0, 100.0), ur: p(56.0, 100.0), ll: p(50.0, 110.0), lr: p(56.0, 110.0) };
+        let mut text = crate::text::PageText::default();
+        text.push_line(0, [crate::text::Glyph { c: 'a', quad }]);
+        v.ed.set_text(0, text);
+        // On the command line, which takes a paste, while the cursor is
+        // hidden as it blinks.
+        v.ed.key(Key::Char(':'));
+        let corners = v.cursor_corners();
+        let hidden = (0..1000).map(|i| i as f64 / 100.0).find(|&t| v.blink.step(corners, t).0 == 0.0).unwrap();
+        let input = egui::RawInput { time: Some(hidden), events: vec![Event::Paste("1".into())], ..Default::default() };
+        let mut out = egui::Context::default().run_ui(input, |ui| v.keyboard(ui.ctx()));
+        out.textures_delta.clear();
+        assert_eq!(v.ed.status().0, ":1");
+        assert_eq!(v.blink.step(corners, hidden).0, 1.0);
     }
 
     #[test]
