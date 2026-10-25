@@ -51,7 +51,8 @@ pub enum Shape {
 }
 
 const SELECTION: [f32; 4] = [0.25, 0.45, 1.0, 0.3];
-/// Drawn over everything else, as it glides from glyph to glyph.
+/// Drawn over everything else, as is the streak it leaves from glyph to
+/// glyph.
 pub const CURSOR: [f32; 4] = [0.95, 0.25, 0.1, 0.45];
 /// Matches of the search are outlined, so that they do not pass for
 /// highlights.

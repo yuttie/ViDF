@@ -1,9 +1,9 @@
 //! egui front end: draws pages and overlays and feeds keys to the editor.
 //!
 //! egui only repaints on input, when the worker wakes it or while the
-//! view glides, so the viewer sleeps while nothing happens. Everything
-//! over the pages is painted immediately each frame straight from the
-//! editor state.
+//! view glides or the cursor's streak shrinks, so the viewer sleeps
+//! while nothing happens. Everything over the pages is painted
+//! immediately each frame straight from the editor state.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
