@@ -329,6 +329,13 @@ impl Editor {
                 follow = false;
                 self.cursor
             }
+            Key::Ctrl('e') | Key::Ctrl('y') => {
+                let by = 3.0 * 12.0 * self.view.zoom * n as f32;
+                self.view.scroll(Vec2::new(0.0, if k == Key::Ctrl('e') { -by } else { by }));
+                self.keep_cursor_on_screen();
+                follow = false;
+                self.cursor
+            }
             Key::Char('H') | Key::Char('M') | Key::Char('L') => {
                 let f = match k {
                     Key::Char('H') => 0.1,
@@ -466,11 +473,6 @@ impl Editor {
             Key::Char('?') => self.start_line(Mode::Search { forward: false }),
             Key::Char('+') | Key::Char('=') => self.zoom(1.1f32.powi(self.count.unwrap_or(1) as i32)),
             Key::Char('-') => self.zoom(1.1f32.powi(-(self.count.unwrap_or(1) as i32))),
-            Key::Ctrl('e') | Key::Ctrl('y') => {
-                let by = 3.0 * 12.0 * self.view.zoom * self.count.unwrap_or(1) as f32;
-                self.view.scroll(Vec2::new(0.0, if k == Key::Ctrl('e') { -by } else { by }));
-                self.keep_cursor_on_screen();
-            }
             Key::Ctrl('g') => self.message = self.info(),
             // As Neovim maps it by default.
             Key::Ctrl('l') => self.hide_matches(),
@@ -1604,6 +1606,18 @@ mod tests {
         }
         assert_eq!(e.view.current_page(), 0);
         assert_eq!(e.cursor.page, 0);
+    }
+
+    #[test]
+    fn selections_scroll_by_lines() {
+        let mut e = editor();
+        keys(&mut e, "vw");
+        let (anchor, center) = (e.anchor, e.view.center);
+        e.key(Key::Ctrl('e'));
+        assert!(e.view.center.y < center.y);
+        e.key(Key::Ctrl('y'));
+        assert_eq!(e.view.center, center);
+        assert_eq!((e.mode, e.anchor), (Mode::Visual { line: false }, anchor));
     }
 
     #[test]
