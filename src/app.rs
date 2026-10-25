@@ -105,6 +105,10 @@ fn open(
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default().with_title(format!("{name} - ViDF")).with_app_id("vidf"),
         wgpu_options: wgpu_options(gpu),
+        // Pages blurred are drawn over each other up to 32 times, each with
+        // the same noise at a pixel, which adds up to a grain about 16 times
+        // as strong. Pages and text have no gradients for it to smooth.
+        dithering: false,
         ..Default::default()
     };
     let fail = failure.clone();
