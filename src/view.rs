@@ -327,6 +327,9 @@ impl CursorTrail {
 const BLINK_WAIT: f64 = 0.7;
 const BLINK_OFF: f64 = 0.4;
 const BLINK_ON: f64 = 0.25;
+/// Seconds at the start of each time hidden or shown that the cursor
+/// fades out or in.
+const BLINK_FADE: f64 = 0.1;
 /// Seconds after a key or a move that the cursor stops blinking and stays
 /// shown, as GTK's, so that the viewer sleeps again.
 const BLINK_TIMEOUT: f64 = 10.0;
@@ -345,25 +348,39 @@ impl Blink {
         self.since = now;
     }
 
-    /// Whether `cursor`, in world positions, is shown at `now`, and in
-    /// how many seconds that changes, if it does. A cursor moved, or
-    /// shown again, starts over.
-    pub fn step(&mut self, cursor: Option<[Vec2; 4]>, now: f64) -> (bool, Option<f64>) {
+    /// How opaque `cursor`, in world positions, is at `now`, from 0 to 1,
+    /// and in how many seconds that changes, if it does: 0 as it fades.
+    /// A cursor moved, or shown again, starts over.
+    pub fn step(&mut self, cursor: Option<[Vec2; 4]>, now: f64) -> (f32, Option<f64>) {
         if cursor != self.at {
             self.at = cursor;
             self.since = now;
         }
-        let t = now - self.since;
-        if t >= BLINK_TIMEOUT {
-            return (true, None);
+        let t = now - self.since - BLINK_WAIT;
+        if t < 0.0 {
+            return (1.0, Some(-t));
         }
-        if t < BLINK_WAIT {
-            return (true, Some(BLINK_WAIT - t));
+        let cycle = BLINK_OFF + BLINK_ON;
+        // Ends once shown in full after the timeout, rather than hidden or
+        // fading.
+        let late = BLINK_TIMEOUT - BLINK_WAIT;
+        let stop = late + (BLINK_OFF + BLINK_FADE - late % cycle).max(0.0);
+        if t >= stop {
+            return (1.0, None);
         }
-        let phase = (t - BLINK_WAIT) % (BLINK_OFF + BLINK_ON);
-        let (shown, next) = if phase < BLINK_OFF { (false, BLINK_OFF - phase) } else { (true, BLINK_OFF + BLINK_ON - phase) };
-        // Shown at the end for good, rather than hidden or briefly shown.
-        (shown, Some(next.min(BLINK_TIMEOUT - t)))
+        let phase = t % cycle;
+        // Eased at both ends.
+        let ease = |x: f64| (x * x * (3.0 - 2.0 * x)) as f32;
+        let (opacity, next) = if phase < BLINK_FADE {
+            (1.0 - ease(phase / BLINK_FADE), 0.0)
+        } else if phase < BLINK_OFF {
+            (0.0, BLINK_OFF - phase)
+        } else if phase < BLINK_OFF + BLINK_FADE {
+            (ease((phase - BLINK_OFF) / BLINK_FADE), 0.0)
+        } else {
+            (1.0, cycle - phase)
+        };
+        (opacity, Some(next.min(stop - t)))
     }
 }
 
@@ -630,38 +647,53 @@ mod tests {
     }
 
     #[test]
-    fn cursor_blinks_after_a_while_and_then_stays() {
+    fn cursor_fades_out_and_in_after_a_while_and_then_stays() {
         let v = view();
         let at = corners(&v, 50.0, 100.0);
         let mut b = Blink::default();
-        let close = |(shown, next): (bool, Option<f64>), want: bool, after: f64| {
-            assert_eq!(shown, want);
-            assert!((next.unwrap() - after).abs() < 1e-9, "{next:?} not {after}");
+        let mut close = |t: f64, opacity: f32, after: f64| {
+            let (o, next) = b.step(at, 1.0 + t);
+            assert!((o - opacity).abs() < 1e-6, "{o} not {opacity} at {t}");
+            assert!((next.unwrap() - after).abs() < 1e-9, "{next:?} not {after} at {t}");
         };
-        close(b.step(at, 1.0), true, BLINK_WAIT);
-        close(b.step(at, 1.0 + BLINK_WAIT), false, BLINK_OFF);
-        close(b.step(at, 1.0 + BLINK_WAIT + BLINK_OFF), true, BLINK_ON);
-        close(b.step(at, 1.0 + BLINK_WAIT + BLINK_OFF + BLINK_ON + 0.1), false, BLINK_OFF - 0.1);
-        // Ends shown, when it was due to be hidden.
-        let end = 1.0 + BLINK_TIMEOUT;
-        let (_, next) = b.step(at, end - 0.01);
-        assert!(next.unwrap() <= 0.01 + 1e-9);
-        assert_eq!(b.step(at, end), (true, None));
-        assert_eq!(b.step(at, end + 100.0), (true, None));
+        close(0.0, 1.0, BLINK_WAIT);
+        // Repainted each frame as it fades, else when it next does.
+        close(BLINK_WAIT + BLINK_FADE / 2.0, 0.5, 0.0);
+        close(BLINK_WAIT + BLINK_FADE + 0.05, 0.0, BLINK_OFF - BLINK_FADE - 0.05);
+        close(BLINK_WAIT + BLINK_OFF + BLINK_FADE / 2.0, 0.5, 0.0);
+        close(BLINK_WAIT + BLINK_OFF + BLINK_FADE + 0.05, 1.0, BLINK_ON - BLINK_FADE - 0.05);
+        close(BLINK_WAIT + BLINK_OFF + BLINK_ON + 0.2, 0.0, BLINK_OFF - 0.2);
+    }
+
+    #[test]
+    fn cursor_stops_blinking_once_shown_in_full() {
+        let v = view();
+        let at = corners(&v, 50.0, 100.0);
+        let mut b = Blink::default();
+        b.step(at, 0.0);
+        // Hidden at the timeout, it fades in once more before it stops.
+        let (o, next) = b.step(at, BLINK_TIMEOUT);
+        assert!(o == 0.0 && (next.unwrap() - 0.2).abs() < 1e-9, "{o} {next:?}");
+        let shown = BLINK_TIMEOUT + 0.2 + BLINK_FADE;
+        let (o, next) = b.step(at, shown - BLINK_FADE / 2.0);
+        assert!((o - 0.5).abs() < 1e-6 && next == Some(0.0), "{o} {next:?}");
+        assert_eq!(b.step(at, shown), (1.0, None));
+        assert_eq!(b.step(at, 1000.0), (1.0, None));
     }
 
     #[test]
     fn cursor_blink_starts_over_on_a_key_or_a_move() {
         let v = view();
         let mut b = Blink::default();
+        let hidden = BLINK_WAIT + BLINK_FADE + 0.05;
         b.step(corners(&v, 50.0, 100.0), 0.0);
-        assert!(!b.step(corners(&v, 50.0, 100.0), BLINK_WAIT).0);
-        assert!(b.step(corners(&v, 50.0, 300.0), BLINK_WAIT).0);
+        assert_eq!(b.step(corners(&v, 50.0, 100.0), hidden).0, 0.0);
+        assert_eq!(b.step(corners(&v, 50.0, 300.0), hidden).0, 1.0);
         b.reset(20.0);
-        assert_eq!(b.step(corners(&v, 50.0, 300.0), 20.0), (true, Some(BLINK_WAIT)));
+        assert_eq!(b.step(corners(&v, 50.0, 300.0), 20.0), (1.0, Some(BLINK_WAIT)));
         // Shown again after it was hidden, as when Insert mode ends.
         b.step(None, 30.0);
-        assert_eq!(b.step(corners(&v, 50.0, 300.0), 40.0), (true, Some(BLINK_WAIT)));
+        assert_eq!(b.step(corners(&v, 50.0, 300.0), 40.0), (1.0, Some(BLINK_WAIT)));
     }
 
     #[test]

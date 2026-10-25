@@ -455,8 +455,8 @@ impl Viewer {
 
     /// Draws the pages and what is over them as seen as `drawn`, blurred
     /// from there back to `trail`, and over everything the cursor at its
-    /// corners, blurred with the pages, over the trail it leaves back to
-    /// the corners of its end.
+    /// corners, blurred with the pages and as opaque as it is shown, over
+    /// the trail it leaves back to the corners of its end.
     fn draw_pages(
         &self,
         painter: &egui::Painter,
@@ -464,7 +464,7 @@ impl Viewer {
         ppp: f32,
         drawn: Drawn,
         trail: Drawn,
-        cursor: Option<([Vec2; 4], Option<[Vec2; 4]>)>,
+        cursor: Option<([Vec2; 4], Option<[Vec2; 4]>, f32)>,
     ) {
         let view = &self.ed.view;
         let screen = |d: Drawn| {
@@ -587,7 +587,7 @@ impl Viewer {
         if !highlights.is_empty() {
             painter.add(highlights.shape(painter.clip_rect()));
         }
-        if let Some((corners, end)) = cursor {
+        if let Some((corners, end, shown)) = cursor {
             if let Some(end) = end {
                 let to_screen = screen(drawn);
                 let [r, g, b, a] = CURSOR;
@@ -596,7 +596,7 @@ impl Viewer {
             }
             // Each time so faint that where all cover it shows as it would once.
             let [r, g, b, a] = CURSOR;
-            let faint = color([r, g, b, 1.0 - (1.0 - a).powf(1.0 / overlay_times.len() as f32)]);
+            let faint = color([r, g, b, 1.0 - (1.0 - a * shown).powf(1.0 / overlay_times.len() as f32)]);
             for &d in &overlay_times {
                 let points = corners.map(screen(d)).to_vec();
                 painter.add(EShape::convex_polygon(points, faint, Stroke::NONE));
@@ -660,10 +660,11 @@ impl eframe::App for Viewer {
             let corners = self.cursor_corners();
             let end = self.cursor.step(&self.ed.view, corners, dt);
             let (shown, change) = self.blink.step(corners, ui.input(|i| i.time));
-            let cursor = corners.filter(|_| shown).map(|c| (c, end));
+            let cursor = corners.map(|c| (c, end, shown));
             if self.glide.moving(&self.ed.view) || self.cursor.moving(corners) {
                 ui.ctx().request_repaint();
             } else if let Some(t) = change {
+                // Each frame as it fades.
                 ui.ctx().request_repaint_after_secs(t as f32);
             }
             let ppp = ui.ctx().pixels_per_point();
