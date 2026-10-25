@@ -1150,9 +1150,6 @@ impl Editor {
         let on_screen = self.cursor_world().map(|r| r.center() - self.view.center);
         self.view.set_layout(layout);
         self.text.hidden = (0..n).map(|p| !self.view.laid_out(p)).collect();
-        if !self.text.is_valid(self.anchor) {
-            self.anchor = self.cursor;
-        }
         match on_screen.zip(self.cursor_world()) {
             Some((off, r)) => {
                 self.view.center = r.center() - off;
@@ -1166,7 +1163,6 @@ impl Editor {
                 if let Some(p) = text {
                     self.cursor = p;
                 }
-                self.anchor = self.cursor;
                 self.view.show_page(if self.text.is_valid(self.cursor) { self.cursor.page } else { page });
             }
             None => self.view.show_page(self.view.current_page()),
