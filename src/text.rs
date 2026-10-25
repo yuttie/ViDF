@@ -495,15 +495,17 @@ impl DocText {
         let mut chars: Vec<Flat> = Vec::with_capacity(t.glyphs.len());
         for (i, g) in t.glyphs.iter().enumerate() {
             if i > 0 && t.line_of[i] != t.line_of[i - 1] {
+                // As printed, not as folded: "（" is Japanese, and "－" no hyphen.
+                let prev = t.glyphs[i - 1].c;
                 match chars.last_mut() {
                     // Either hyphenated ("con-tinuous") or a real hyphen ("state-of-the-art").
-                    Some(last) if last.c == '-' => last.optional = true,
+                    Some(last) if prev == '-' => last.optional = true,
                     // Chinese, Japanese and Korean run on to the next line,
                     // but a search may have a space there.
-                    Some(last) if cjk(last.c) || cjk(g.c) => {
+                    Some(_) if cjk(prev) || cjk(g.c) => {
                         chars.push(Flat { c: ' ', glyph: i - 1, optional: true, line_break: true })
                     }
-                    Some(last) if !last.c.is_whitespace() && !g.c.is_whitespace() => {
+                    Some(_) if !prev.is_whitespace() && !g.c.is_whitespace() => {
                         chars.push(Flat { c: ' ', glyph: i - 1, optional: false, line_break: true })
                     }
                     _ => {}
@@ -708,6 +710,16 @@ mod tests {
         let d = DocText { pages: vec![Some(page(&["ＰＤＦ　ビューア", "a PDF"]))], ..Default::default() };
         assert_eq!(d.matches(0, "pdf"), [(p(0, 0), p(0, 2)), (p(0, 10), p(0, 12))]);
         assert_eq!(d.matches(0, "ＰＤＦ ビ"), [(p(0, 0), p(0, 4))]);
+    }
+
+    #[test]
+    fn full_width_signs_run_on_to_the_next_line() {
+        // As the Japanese they are, not the ASCII they are found by.
+        let d = DocText { pages: vec![Some(page(&["文献（", "Smith", "番号０２０８－", "１９９７"]))], ..Default::default() };
+        assert_eq!(d.matches(0, "（smith"), [(p(0, 2), p(0, 7))]);
+        // Nor is "－" a hyphen there.
+        assert_eq!(d.matches(0, "０２０８－ １９９７"), [(p(0, 10), p(0, 18))]);
+        assert_eq!(d.matches(0, "０２０８１９９７"), []);
     }
 
     #[test]
