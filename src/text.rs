@@ -446,10 +446,12 @@ impl DocText {
         out
     }
 
-    /// Case-insensitive search for `needle`, starting after (or before) `from`.
-    /// Matches may span line breaks within a page, which read as a space, or
-    /// as nothing after a hyphen. Wraps around the document. Like Vim, with
-    /// 'c' in its default 'cpoptions', it goes only to the matches shown.
+    /// Case-insensitive search for `needle`, starting after (or before) `from`,
+    /// that finds full-width letters by their ASCII ones. Matches may span
+    /// line breaks within a page, which read as a space, as nothing after a
+    /// hyphen, or as either beside Chinese, Japanese or Korean. Wraps around
+    /// the document. Like Vim, with 'c' in its default 'cpoptions', it goes
+    /// only to the matches shown.
     pub fn search(&self, from: Pos, needle: &str, forward: bool) -> Option<(Pos, Pos)> {
         let needle = folded(needle);
         if needle.is_empty() || self.pages.is_empty() {
