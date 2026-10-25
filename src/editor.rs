@@ -207,7 +207,10 @@ impl Editor {
                 self.message.clear();
                 self.normal(k, &mut fx);
             }
-            Mode::Visual { .. } => self.visual(k, &mut fx),
+            Mode::Visual { .. } => {
+                self.message.clear();
+                self.visual(k, &mut fx);
+            }
             Mode::Insert => self.insert_key(k),
             Mode::Command | Mode::Search { .. } => self.line_key(k, &mut fx),
             Mode::Help => {
@@ -1655,6 +1658,21 @@ mod tests {
         keys(&mut e, "wwvea");
         keys(&mut e, "ggv]a");
         assert_eq!((e.mode, e.anchor, e.cursor.idx), (Mode::Visual { line: false }, Pos { page: 0, idx: 0 }, 11));
+    }
+
+    #[test]
+    fn selections_clear_messages_on_the_next_key() {
+        let mut e = editor();
+        keys(&mut e, "v");
+        e.key(Key::Ctrl('g'));
+        assert_eq!(e.status().0, "2 pages, 0 annotations");
+        // Like in normal mode, the next key clears it.
+        keys(&mut e, "w");
+        assert_eq!(e.status().0, "-- VISUAL --");
+        keys(&mut e, "]a");
+        assert_eq!(e.status().0, "no annotations");
+        keys(&mut e, "w");
+        assert_eq!(e.status().0, "-- VISUAL --");
     }
 
     #[test]
