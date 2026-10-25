@@ -273,9 +273,9 @@ impl Editor {
     }
 
     /// Moves the cursor to the text on screen nearest to the given fraction
-    /// of the viewport height. With no text on screen, such as on a scanned
-    /// figure, the cursor stays where it is.
-    fn cursor_to_screen(&mut self, fy: f32) {
+    /// of the viewport height, and says whether there was any. With no text
+    /// on screen, such as on a scanned figure, the cursor stays where it is.
+    fn cursor_to_screen(&mut self, fy: f32) -> bool {
         let v = self.view.viewport();
         let x = self.cursor_world().map_or(v.center().x, |r| r.center().x).clamp(v.min.x, v.max.x);
         let w = Vec2::new(x, v.max.y - v.height() * fy);
@@ -290,9 +290,10 @@ impl Editor {
         });
         // Text on screen first, as on pages beside one another the
         // nearest on a page may be off the side of the screen.
-        if let Some((_, p)) = candidates.min_by(|a, b| a.0.0.cmp(&b.0.0).then(a.0.1.total_cmp(&b.0.1))) {
-            self.cursor = p;
-        }
+        let nearest = candidates.min_by(|a, b| a.0.0.cmp(&b.0.0).then(a.0.1.total_cmp(&b.0.1)));
+        let Some((_, p)) = nearest else { return false };
+        self.cursor = p;
+        true
     }
 
     /// Scrolls by `by` world units and keeps the cursor at the same place on
@@ -372,7 +373,9 @@ impl Editor {
                     Key::Char('M') => 0.5,
                     _ => 0.9,
                 };
-                self.cursor_to_screen(f);
+                if !self.cursor_to_screen(f) {
+                    self.refused += 1;
+                }
                 follow = false;
                 self.cursor
             }
@@ -393,9 +396,13 @@ impl Editor {
         if follow {
             self.follow_cursor();
         }
-        // Those that go to a place, as `0`, `G` and `n` do, are there
-        // already.
-        let to_place = matches!(k, Key::Char('0' | '^' | '$' | 'G' | 'H' | 'M' | 'L' | 'n' | 'N'));
+        // Those that go to text, as `0` and `G` do, may be at it already,
+        // where there is any; H, M, L, n and N are refused finding none.
+        let to_place = match k {
+            Key::Char('0' | '^' | '$' | 'G') => self.text.is_valid(self.cursor),
+            Key::Char('H' | 'M' | 'L' | 'n' | 'N') => true,
+            _ => false,
+        };
         if !to_place && (self.cursor, self.view.center, self.view.zoom) == before {
             self.refused += 1;
         }
@@ -1424,6 +1431,17 @@ mod tests {
         assert_eq!((e.cursor, e.matches_shown), (Pos { page: 0, idx: 11 }, true));
         assert_eq!(refused(&mut e, "?nowhere\n?\n"), 2);
         assert_eq!(e.message, "pattern not found: nowhere");
+    }
+
+    #[test]
+    fn motions_to_text_with_none_to_go_to_are_refused() {
+        // A figure fills the screen, with the text on the page after.
+        let mut e = editor_pages(&[false, true]);
+        assert_eq!(refused(&mut e, "HML"), 3);
+        assert_eq!(refused(&mut e, "JHH"), 0);
+        // With no text at all, nor is there a line or a last glyph.
+        let mut e = editor_pages(&[false]);
+        assert_eq!(refused(&mut e, "0$GM"), 4);
     }
 
     #[test]
