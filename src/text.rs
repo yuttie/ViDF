@@ -114,14 +114,19 @@ fn class_of(c: char) -> Class {
 #[derive(Default)]
 pub struct DocText {
     pub pages: Vec<Option<PageText>>,
-    /// Pages left out of the layout, whose text is passed over as if
-    /// they had none.
+    /// Pages left out of the layout, whose text is as if they had none.
+    /// Text reads on across pages without text, but not across these:
+    /// the text on either side is not shown as going on.
     pub hidden: Vec<bool>,
 }
 
 impl DocText {
+    fn is_hidden(&self, page: usize) -> bool {
+        self.hidden.get(page) == Some(&true)
+    }
+
     pub fn page(&self, page: usize) -> Option<&PageText> {
-        if self.hidden.get(page) == Some(&true) {
+        if self.is_hidden(page) {
             return None;
         }
         self.pages.get(page)?.as_ref().filter(|t| !t.glyphs.is_empty())
@@ -150,14 +155,28 @@ impl DocText {
             .find_map(|i| self.page(i).map(|t| Pos { page: i, idx: t.glyphs.len() - 1 }))
     }
 
-    /// The next glyph and whether a line boundary was crossed to reach it.
+    /// The first glyph after `page` that its text reads on to, short of
+    /// a hidden page.
+    fn read_on(&self, page: usize) -> Option<Pos> {
+        let next = (page + 1..self.pages.len()).take_while(|&i| !self.is_hidden(i)).last()?;
+        self.first_from(page + 1).filter(|q| q.page <= next)
+    }
+
+    /// The last glyph before `page` whose text reads on to it.
+    fn read_back(&self, page: usize) -> Option<Pos> {
+        let prev = (0..page).rev().take_while(|&i| !self.is_hidden(i)).last()?;
+        self.last_until(page.checked_sub(1)?).filter(|q| q.page >= prev)
+    }
+
+    /// The next glyph and whether a line boundary was crossed to reach it,
+    /// none past the text that reads on.
     pub fn next(&self, p: Pos) -> Option<(Pos, bool)> {
         let t = self.page(p.page)?;
         if p.idx + 1 < t.glyphs.len() {
             let crossed = t.line_of[p.idx] != t.line_of[p.idx + 1];
             Some((Pos { idx: p.idx + 1, ..p }, crossed))
         } else {
-            self.first_from(p.page + 1).map(|q| (q, true))
+            self.read_on(p.page).map(|q| (q, true))
         }
     }
 
@@ -167,7 +186,7 @@ impl DocText {
             let crossed = t.line_of[p.idx] != t.line_of[p.idx - 1];
             Some((Pos { idx: p.idx - 1, ..p }, crossed))
         } else {
-            self.last_until(p.page.checked_sub(1)?).map(|q| (q, true))
+            self.read_back(p.page).map(|q| (q, true))
         }
     }
 
@@ -267,7 +286,7 @@ impl DocText {
         if li + 1 < t.lines.len() {
             self.closest_in_line(p.page, li + 1, x)
         } else {
-            self.first_from(p.page + 1).map_or(p, |q| self.closest_in_line(q.page, 0, x))
+            self.read_on(p.page).map_or(p, |q| self.closest_in_line(q.page, 0, x))
         }
     }
 
@@ -277,7 +296,7 @@ impl DocText {
         if li > 0 {
             self.closest_in_line(p.page, li - 1, x)
         } else {
-            match p.page.checked_sub(1).and_then(|pg| self.last_until(pg)) {
+            match self.read_back(p.page) {
                 Some(q) => {
                     let last = self.page(q.page).unwrap().lines.len() - 1;
                     self.closest_in_line(q.page, last, x)
@@ -572,15 +591,21 @@ mod tests {
     }
 
     #[test]
-    fn passes_over_hidden_pages() {
+    fn stops_at_hidden_pages() {
         let mut d = doc();
         d.pages[1] = Some(page(&["hidden"]));
         d.hidden = vec![false, true, false];
         let last = d.last_until(0).unwrap();
-        assert_eq!(d.word_fwd(last), p(2, 0));
-        assert_eq!(d.first_from(1), Some(p(2, 0)));
-        assert_eq!(d.last_until(1), Some(last));
+        for (from, to) in [(d.word_fwd(last), last), (d.char_back(p(2, 0)), p(2, 0))] {
+            assert_eq!(from, to);
+        }
+        assert_eq!(d.line_down(last, 0.0), last);
+        assert_eq!(d.line_up(p(2, 3), 0.0), p(2, 3));
+        assert_eq!((d.block_fwd(last), d.block_back(p(2, 0))), (last, p(2, 0)));
+        // Gone to, though, and searched past.
+        assert_eq!((d.first_from(1), d.last_until(1)), (Some(p(2, 0)), Some(last)));
         assert_eq!(d.search(p(0, 0), "hidden", true), None);
+        assert_eq!(d.search(p(0, 0), "second", true), Some((p(2, 0), p(2, 5))));
     }
 
     #[test]

@@ -409,13 +409,15 @@ impl Editor {
     fn step_preview(&mut self, next: bool) {
         let (Mode::Search { forward }, Some((a, _))) = (self.mode, self.preview) else { return };
         let Some(m) = self.text.search(a, &self.line, next) else { return };
-        // From the glyph before it as the search goes, around the ends,
-        // so that typing on finds it again while it still matches.
+        // From the glyph before it as the search goes, past hidden pages
+        // and around the ends, so that typing on finds it again while it
+        // still matches.
         let t = &self.text;
         let before = if forward {
-            t.prev(m.0).map(|(p, _)| p).or_else(|| t.last_until(usize::MAX))
+            let back = || m.0.page.checked_sub(1).and_then(|p| t.last_until(p));
+            t.prev(m.0).map(|(p, _)| p).or_else(back).or_else(|| t.last_until(usize::MAX))
         } else {
-            t.next(m.0).map(|(p, _)| p).or_else(|| t.first_from(0))
+            t.next(m.0).map(|(p, _)| p).or_else(|| t.first_from(m.0.page + 1)).or_else(|| t.first_from(0))
         };
         self.line_from = before.unwrap_or(m.0);
         self.preview = Some(m);
@@ -1363,7 +1365,7 @@ mod tests {
     }
 
     #[test]
-    fn pages_left_out_are_passed_over() {
+    fn pages_left_out_are_gone_past() {
         let mut e = editor_pages(&[true, true, true, true]);
         keys(&mut e, "J");
         // The cursor on a page left out goes to the next one laid out.
@@ -1374,8 +1376,12 @@ mod tests {
         assert_eq!(e.cursor.page, 0);
         keys(&mut e, "J");
         assert_eq!(e.cursor.page, 2);
-        keys(&mut e, "gg}");
-        assert_eq!(e.cursor.page, 2);
+        // Text does not read on across them.
+        keys(&mut e, "gg}}");
+        assert_eq!(e.cursor, e.text.last_until(0).unwrap());
+        keys(&mut e, "J");
+        keys(&mut e, "{{");
+        assert_eq!(e.cursor, Pos { page: 2, idx: 0 });
         keys(&mut e, ":2\n");
         assert_eq!(e.cursor, Pos { page: 2, idx: 0 });
         keys(&mut e, "2gg");
@@ -1388,6 +1394,17 @@ mod tests {
         assert_eq!(e.cursor, Pos { page: 0, idx: 0 });
         keys(&mut e, ":layout v\n");
         assert!(e.view.laid_out(1) && e.text.is_valid(Pos { page: 1, idx: 0 }));
+    }
+
+    #[test]
+    fn searches_typed_on_keep_to_a_match_after_a_hidden_page() {
+        let mut e = editor_pages(&[true, true, true]);
+        keys(&mut e, ":layout 1 3\n/alp");
+        assert_eq!(e.preview.map(|m| m.0), Some(Pos { page: 2, idx: 0 }));
+        e.key(Key::Ctrl('g'));
+        e.key(Key::Ctrl('t'));
+        keys(&mut e, "h");
+        assert_eq!(e.preview.map(|m| m.0), Some(Pos { page: 2, idx: 0 }));
     }
 
     #[test]
