@@ -481,22 +481,42 @@ impl Viewer {
             // Each time over the ones before by 1/(k+1), so all weigh the same.
             let tint = Color32::WHITE.gamma_multiply(1.0 / (k + 1) as f32);
             let to_screen = screen(d);
+            // The background where no page is drawn, each time as the pages
+            // are, so that the edges of pages blur on both sides.
+            let (mut bare, background) = (egui::Mesh::default(), BACKGROUND.gamma_multiply(1.0 / (k + 1) as f32));
+            let mut fill = |min: Pos2, max: Pos2| {
+                if samples > 1 && min.x < max.x && min.y < max.y {
+                    bare.add_colored_rect(egui::Rect::from_min_max(min, max), background);
+                }
+            };
+            let mut above = area.top();
             for (page, pt) in self.pages.iter().enumerate() {
                 let r = view.page_rect(page);
                 let rect = egui::Rect::from_two_pos(to_screen(r.min), to_screen(r.max));
                 if !rect.intersects(area) {
                     continue;
                 }
-                match &pt.shown {
+                let at = match &pt.shown {
                     Some((tex, scale)) => {
                         let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
                         let at = page_image_rect(rect, tex.size(), *scale, view.zoom * d.scale * ppp, ppp);
                         painter.image(tex.id(), at, uv, tint);
+                        at
                     }
                     None => {
                         painter.rect_filled(rect, 0.0, tint);
+                        rect
                     }
-                }
+                };
+                // Above the page and beside it.
+                fill(Pos2::new(area.left(), above), Pos2::new(area.right(), at.top()));
+                fill(Pos2::new(area.left(), at.top()), at.left_bottom());
+                fill(at.right_top(), Pos2::new(area.right(), at.bottom()));
+                above = at.bottom();
+            }
+            fill(Pos2::new(area.left(), above), area.right_bottom());
+            if !bare.is_empty() {
+                painter.add(bare);
             }
         }
         let mut shapes = self.ed.shapes(drawn);
@@ -802,8 +822,8 @@ mod tests {
         v.ed.open(vec![page], annots, Vec2::new(800.0, 600.0));
         let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
         let ctx = egui::Context::default();
-        // What is drawn, in order: h for a set of highlights, r for a rect
-        // and t for text.
+        // What is drawn, in order: h for a set of highlights, r for a rect,
+        // t for text and b for the background beside the page.
         // Drawn as the view is, or moving 40 points down to it.
         let drawn_moving = |v: &Viewer, moved: f32| -> String {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -819,6 +839,7 @@ mod tests {
                 }
                 EShape::Rect(_) => 'r',
                 EShape::Text(_) => 't',
+                EShape::Mesh(_) => 'b',
                 _ => '?',
             };
             out.shapes.iter().map(|s| kind(&s.shape)).collect()
@@ -826,10 +847,10 @@ mod tests {
         let drawn = |v: &Viewer| drawn_moving(v, 0.0);
         // The page, both highlights in one callback, then the note.
         assert_eq!(drawn(&v), "rhrrt");
-        // Blurred, the page every 2 pixels of the 40 moved and what is over
-        // it 8 times, the highlights still at once.
+        // Blurred, the page and the background every 2 pixels of the 40
+        // moved and what is over it 8 times, the highlights still at once.
         let over = format!("{}{}{}", "r".repeat(8), "r".repeat(8), "t".repeat(8));
-        assert_eq!(drawn_moving(&v, 40.0), format!("{}h{over}", "r".repeat(20)));
+        assert_eq!(drawn_moving(&v, 40.0), format!("{}h{over}", "rb".repeat(20)));
         // Highlights drawn last are drawn too.
         v.ed.annots.remove(1);
         assert_eq!(drawn(&v), "rh");
@@ -905,6 +926,49 @@ mod tests {
                     let weight = alphas[k + 1..].iter().fold(alphas[k], |w, alpha| w * (1.0 - alpha));
                     assert!((weight - a / n as f32).abs() < 1e-5, "{a} {k} {n}: {weight}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_background_is_blurred_with_the_pages() {
+        // Where no page is drawn some time, the background is drawn that
+        // time instead: between the pages and beside them.
+        let mut v = viewer();
+        v.pages.push(PageTexture::default());
+        let page = crate::pdf::PageInfo { size: Vec2::new(500.0, 800.0), origin: Vec2::ZERO };
+        v.ed.open(vec![page; 2], Vec::new(), Vec2::new(800.0, 600.0));
+        v.ed.view.set_zoom(1.0);
+        v.ed.view.center.y = v.ed.view.page_rect(0).min.y;
+        let ctx = egui::Context::default();
+        let area = egui::Rect::from_min_size(Pos2::new(0.0, 10.0), egui::vec2(800.0, 600.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let drawn = Drawn::still(v.ed.view.center);
+            let trail = Drawn::still(v.ed.view.center + Vec2::new(0.0, 40.0));
+            v.draw_pages(&ui.painter_at(area), area, 1.0, drawn, trail, None);
+        });
+        out.textures_delta.clear();
+        // What each time covers: the pages, then the background.
+        let mut times = vec![Vec::new()];
+        for s in &out.shapes {
+            match &s.shape {
+                EShape::Rect(r) => times.last_mut().unwrap().push(r.rect),
+                EShape::Mesh(m) => {
+                    let corners = m.vertices.chunks(4).map(|q| q.iter().map(|v| v.pos).collect::<Vec<_>>());
+                    times.last_mut().unwrap().extend(corners.map(|c| egui::Rect::from_points(&c)));
+                    times.push(Vec::new());
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(times.pop(), Some(Vec::new()));
+        assert_eq!(times.len(), 20);
+        for rects in &times {
+            // The area, each place once.
+            let covered: f32 = rects.iter().map(|r| r.intersect(area).area()).sum();
+            assert!((covered - area.area()).abs() < 1e-2, "{covered} {rects:?}");
+            for (i, r) in rects.iter().enumerate() {
+                assert!(rects[..i].iter().all(|q| !q.intersect(*r).is_positive()), "{rects:?}");
             }
         }
     }
