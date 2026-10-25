@@ -69,7 +69,7 @@ pub const SECTIONS: &[Section] = &[
         keys: &[
             ("a", "highlight it; also s, Enter"),
             ("y", "copy its text to the clipboard"),
-            ("x d", "delete what it touches; cg makes it green"),
+            ("x d", "delete what it touches; cg makes that green"),
             ("o", "go to its other end"),
             ("/ ?", "extend it to a match"),
             ("Esc", "cancel"),
