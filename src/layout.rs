@@ -130,6 +130,11 @@ impl Layout {
         found
     }
 
+    /// The pages of each row, left to right.
+    pub fn rows(&self) -> impl Iterator<Item = impl Iterator<Item = usize>> {
+        self.rows.iter().map(|row| row.iter().flatten().copied())
+    }
+
     /// The number of columns.
     pub fn width(&self) -> usize {
         self.rows.iter().map(Vec::len).max().unwrap_or(0)

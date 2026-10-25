@@ -31,6 +31,8 @@ pub struct View {
     /// size of the layout.
     at: Vec<Option<Vec2>>,
     extent: Vec2,
+    /// The rows with pages laid out in them, top to bottom.
+    rows: Vec<Row>,
     /// Bumped each time the pages are laid out, after which world
     /// positions are of other places.
     layouts: u64,
@@ -62,6 +64,15 @@ impl View {
     pub fn set_layout(&mut self, layout: Layout) {
         let sizes: Vec<_> = self.pages.iter().map(|p| p.size).collect();
         (self.at, self.extent) = layout.place(&sizes, PAGE_GAP);
+        self.rows = layout
+            .rows()
+            .filter_map(|pages| {
+                let pages: Vec<usize> = pages.collect();
+                let top = self.at(*pages.first()?).y;
+                let bottom = pages.iter().map(|&p| top + self.pages[p].size.y).fold(top, f32::max);
+                Some(Row { top, bottom, pages })
+            })
+            .collect();
         self.layout = layout;
         self.layouts += 1;
         self.clamp();
@@ -115,16 +126,51 @@ impl View {
         local + info.origin
     }
 
+    /// The corners of `page` with the least and the most x and y, in
+    /// points from the middle of the top edge of the layout, y down.
+    fn bounds(&self, page: usize) -> (Vec2, Vec2) {
+        let (at, size) = (self.at(page), self.pages[page].size);
+        let min = Vec2::new(at.x - size.x / 2.0, at.y);
+        (min, min + size)
+    }
+
+    /// How far `page` is from `p`, in points from the middle of the top
+    /// edge of the layout, y down, squared.
+    fn away(&self, page: usize, p: Vec2) -> f32 {
+        let (min, max) = self.bounds(page);
+        (p - p.clamp(min, max)).length_squared()
+    }
+
     /// The page laid out under world position `w` (the nearest one off
     /// the pages, the first of those as near) and the point on it nearest
     /// to `w`.
     pub fn from_world(&self, w: Vec2) -> Option<(usize, Vec2)> {
-        let away = |page: usize| {
-            let info = &self.pages[page];
-            let p = self.to_page(page, w);
-            (p - p.clamp(info.origin, info.origin + info.size)).length_squared()
-        };
-        let page = (0..self.pages.len()).filter(|&p| self.laid_out(p)).min_by(|&a, &b| away(a).total_cmp(&away(b)))?;
+        let p = Vec2::new(w.x, -w.y) / self.zoom;
+        // From the row at `p` out, and in each from the page at `p` out,
+        // until none further could be as near as the nearest yet.
+        let mut nearest: Option<(f32, usize)> = None;
+        let beyond = |d: f32, nearest: Option<(f32, usize)>| nearest.is_some_and(|(n, _)| d > n);
+        let row_away = |r: usize| (self.rows[r].top - p.y).max(p.y - self.rows[r].bottom).max(0.0);
+        for (r, dy) in outwards(self.rows.len(), self.rows.partition_point(|row| row.bottom < p.y), row_away) {
+            if beyond(dy * dy, nearest) {
+                break;
+            }
+            let pages = &self.rows[r].pages;
+            let page_away = |i: usize| {
+                let (min, max) = self.bounds(pages[i]);
+                (min.x - p.x).max(p.x - max.x).max(0.0)
+            };
+            for (i, dx) in outwards(pages.len(), pages.partition_point(|&q| self.bounds(q).1.x < p.x), page_away) {
+                if beyond(dx * dx + dy * dy, nearest) {
+                    break;
+                }
+                let found = (self.away(pages[i], p), pages[i]);
+                if nearest.is_none_or(|n| found < n) {
+                    nearest = Some(found);
+                }
+            }
+        }
+        let page = nearest?.1;
         let info = &self.pages[page];
         Some((page, self.to_page(page, w).clamp(info.origin, info.origin + info.size)))
     }
@@ -289,6 +335,32 @@ impl View {
     pub fn current_page(&self) -> usize {
         self.from_world(self.center).map_or(0, |(p, _)| p)
     }
+}
+
+/// A row of pages laid out: its top and bottom, in points from the top
+/// of the layout, and its pages, left to right.
+struct Row {
+    top: f32,
+    bottom: f32,
+    pages: Vec<usize>,
+}
+
+/// Spans `0..n`, one after another without overlapping, nearest to a
+/// point first, and how far each is as `away` gives it: out either way
+/// from `split`, the first not wholly before the point.
+fn outwards(n: usize, split: usize, away: impl Fn(usize) -> f32) -> impl Iterator<Item = (usize, f32)> {
+    let (mut before, mut after) = (split, split);
+    std::iter::from_fn(move || {
+        let back = before.checked_sub(1).map(|i| (i, away(i)));
+        let on = (after < n).then(|| (after, away(after)));
+        let next = match (back, on) {
+            (Some(b), Some(a)) if b.1 < a.1 => b,
+            (_, Some(a)) => a,
+            (b, None) => b?,
+        };
+        if next.0 < split { before -= 1 } else { after += 1 }
+        Some(next)
+    })
 }
 
 /// How the viewport is drawn: centred on a world position, at a scale
@@ -639,6 +711,44 @@ mod tests {
         // Off the pages, the nearest page, at its nearest point.
         let below = v.to_world(2, Vec2::new(500.0, 900.0));
         assert_eq!(v.from_world(below), Some((2, Vec2::new(500.0, 800.0))));
+    }
+
+    #[test]
+    fn the_page_found_is_the_nearest_laid_out() {
+        // Pages of mixed sizes and origins, in layouts with gaps and pages
+        // left out.
+        let page = |i: usize| PageInfo {
+            size: Vec2::new(300.0 + 97.0 * (i % 4) as f32, 400.0 + 131.0 * (i % 3) as f32),
+            origin: Vec2::new(10.0 * i as f32, -5.0 * i as f32),
+        };
+        let mut v = View::new((0..9).map(page).collect(), Vec2::new(624.0, 400.0));
+        let specs = ["1-9", "_ 9 | 1-3 _ 7 | | 8 _ 5", "4-2 6 | _ _ _ 1", "9-1"];
+        let specs = specs.map(|s| Layout::parse(s, 9).unwrap());
+        for layout in specs.into_iter().chain([Layout::columns(9, 4), Layout::vertical(9)]) {
+            v.set_layout(layout);
+            // On a grid around the layout, and between and at the corners of
+            // pages, where several may be as near.
+            let mut points = vec![];
+            for x in -30..=30 {
+                for y in -10..=50 {
+                    points.push(Vec2::new(x as f32 * 41.0 + 0.5, y as f32 * 59.0));
+                }
+            }
+            let laid_out: Vec<usize> = (0..9).filter(|&p| v.laid_out(p)).collect();
+            for &a in &laid_out {
+                let (min, max) = v.bounds(a);
+                points.extend([min, max, Vec2::new(min.x, max.y), Vec2::new(max.x, min.y)]);
+                for &b in &laid_out {
+                    let (c, d) = v.bounds(b);
+                    points.extend([(min + d) / 2.0, (max + c) / 2.0, (min + max + c + d) / 4.0]);
+                }
+            }
+            for p in points {
+                let nearest = laid_out.iter().copied().min_by(|&a, &b| v.away(a, p).total_cmp(&v.away(b, p)));
+                let w = Vec2::new(p.x, -p.y) * v.zoom;
+                assert_eq!(v.from_world(w).map(|(page, _)| page), nearest, "{p:?} in {:?}", v.layout().spec());
+            }
+        }
     }
 
     #[test]
