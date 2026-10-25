@@ -276,9 +276,11 @@ impl Editor {
         let x = self.cursor_world().map_or(v.center().x, |r| r.center().x).clamp(v.min.x, v.max.x);
         let w = Vec2::new(x, v.max.y - v.height() * fy);
         let candidates = (0..self.view.pages.len()).filter(|&page| self.view.shows(page)).filter_map(|page| {
-            // Page y grows downwards, world y upwards.
-            let (top, bottom) = (self.view.to_page(page, v.max).y, self.view.to_page(page, v.min).y);
-            let p = self.text.nearest_in(page, self.view.to_page(page, w), top, bottom)?;
+            let area = Rect::from_corners(self.view.to_page(page, v.min), self.view.to_page(page, v.max));
+            let at = self.view.to_page(page, w);
+            // On the lines down the screen, across it if any are.
+            let down = Rect { min: Vec2::new(f32::MIN, area.min.y), max: Vec2::new(f32::MAX, area.max.y) };
+            let p = self.text.nearest_in(page, at, area).or_else(|| self.text.nearest_in(page, at, down))?;
             let at = self.glyph_world(p)?.center();
             Some(((!v.contains(at), (at - w).length()), p))
         });
@@ -1398,6 +1400,18 @@ mod tests {
             let (layout, written) = (e.view.layout().clone(), e.message.replace("layout: ", ""));
             keys(&mut e, &format!(":layout v\n:layout {written}\n"));
             assert_eq!(e.view.layout(), &layout, "{spec} written as {written}");
+        }
+    }
+
+    #[test]
+    fn scrolled_sideways_the_cursor_stays_on_screen_at_any_zoom() {
+        // A short line, and further down one across the page.
+        let long = "x".repeat(90);
+        let mut e = editor_with(&[("ab", 50.0, 100.0), (&long, 50.0, 150.0)]);
+        keys(&mut e, ":zoom 300\n");
+        for k in ["zL", "zL", "zl", "zH", "zh", "zH"] {
+            keys(&mut e, k);
+            assert!(e.view.viewport().contains(e.cursor_world().unwrap().center()), "{k}");
         }
     }
 
