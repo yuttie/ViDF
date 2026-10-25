@@ -720,7 +720,7 @@ impl eframe::App for Viewer {
             let shake = self.shake.step(ui.input(|i| i.time));
             let shaken = |d: Drawn| Drawn { center: d.center - Vec2::new(shake.unwrap_or(0.0) / d.scale, 0.0), ..d };
             let view = &self.ed.view;
-            if shake.is_some() || self.glide.moving(view) || self.page_glide.moving(view) || self.cursor.moving(corners) {
+            if self.shake.moving() || self.glide.moving(view) || self.page_glide.moving(view) || self.cursor.moving(corners) {
                 ui.ctx().request_repaint();
             } else if let Some(t) = change {
                 // Each frame as it fades.
@@ -1343,7 +1343,8 @@ mod e2e {
             && v.pages.iter().all(|p| p.requested.is_none())
             && !v.glide.moving(&v.ed.view)
             && !v.page_glide.moving(&v.ed.view)
-            && !v.cursor.moving(cursor);
+            && !v.cursor.moving(cursor)
+            && !v.shake.moving();
         script.frames += 1;
         match script.stage {
             0 if settled => {

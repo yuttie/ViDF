@@ -680,6 +680,12 @@ impl Shake {
         let swing = (t * SHAKE_SWINGS * std::f64::consts::TAU).sin();
         Some(SHAKE_WIDTH * ((1.0 - t) * (1.0 - t) * swing) as f32)
     }
+
+    /// Whether the pages are shaking, or are yet to be drawn still after a
+    /// shake.
+    pub fn moving(&self) -> bool {
+        self.since.is_some()
+    }
 }
 
 #[cfg(test)]
