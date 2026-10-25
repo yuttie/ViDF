@@ -1010,17 +1010,23 @@ impl Editor {
     /// glides to its own: as `drawn`, blurred back to `trail`.
     pub fn shapes(&self, drawn: Drawn, trail: Drawn) -> Vec<Shape> {
         let mut out = Vec::new();
+        // Only what is shown, as each is drawn as many times as it blurs.
+        let shows = |page: usize, r: Rect| self.view.shows_rect_from(self.view.rect_to_world(page, r), drawn, trail);
         for (i, a) in self.annots.iter().enumerate() {
             if self.editing == Some(i) {
                 continue;
             }
             match &a.kind {
-                AnnotKind::Highlight { quads } => {
+                AnnotKind::Highlight { quads } if self.view.shows_from(a.page, drawn, trail) => {
                     for q in quads {
                         out.push(Shape::Highlight { page: a.page, quad: *q, color: a.color, z: 1.0 });
                     }
                 }
-                AnnotKind::Note { at, text, size } => note_shapes(&mut out, a.page, *at, text, *size, a.color),
+                // A note may reach past the bottom of its page.
+                AnnotKind::Note { at, text, size } if shows(a.page, note_rect(*at, text, *size)) => {
+                    note_shapes(&mut out, a.page, *at, text, *size, a.color)
+                }
+                _ => {}
             }
         }
         // A search being typed shows its matches instead.
@@ -1325,6 +1331,28 @@ mod tests {
         // Blurred back to page 0, over page 1 on the way.
         let pages = outlined_between(&e, e.view.center, top);
         assert_eq!(pages, [[0; 6], [1; 6], [2; 6]].concat());
+    }
+
+    #[test]
+    fn annotations_are_drawn_only_where_shown() {
+        let mut e = editor_pages(&[true; 3]);
+        let v = |x, y| Vec2::new(x, y);
+        let quad = Quad { ul: v(50.0, 100.0), ur: v(90.0, 100.0), ll: v(50.0, 110.0), lr: v(90.0, 110.0) };
+        let highlight = |page| Annot { page, color: [1.0, 0.9, 0.2], kind: AnnotKind::Highlight { quads: vec![quad] } };
+        let note = |page, y| {
+            let kind = AnnotKind::Note { at: v(50.0, y), text: "a\nb\nc\nd\ne".into(), size: NOTE_SIZE };
+            Annot { page, color: [0.0; 3], kind }
+        };
+        // The note on page 0 reaches past its bottom into page 1.
+        e.annots = vec![highlight(0), highlight(1), highlight(2), note(0, 780.0), note(2, 100.0)];
+        e.view.place(e.view.page_top(1), 0.0);
+        let still = Drawn::still(e.view.center);
+        let drawn = e.shapes(still, still).into_iter().filter_map(|s| match s {
+            Shape::Highlight { page, .. } => Some(('h', page)),
+            Shape::Text { page, .. } => Some(('n', page)),
+            _ => None,
+        });
+        assert_eq!(drawn.collect::<Vec<_>>(), [('h', 1), ('n', 0)]);
     }
 
     #[test]

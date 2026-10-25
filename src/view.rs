@@ -106,7 +106,12 @@ impl View {
     /// its centre moves evenly and its height changes by the same factor
     /// over each step of the way.
     pub fn shows_from(&self, page: usize, drawn: Drawn, trail: Drawn) -> bool {
-        let r = self.page_rect(page);
+        self.shows_rect_from(self.page_rect(page), drawn, trail)
+    }
+
+    /// Whether some of `r`, in world units, is between the top and bottom
+    /// of the viewport anywhere as it is drawn from `drawn` back to `trail`.
+    pub fn shows_rect_from(&self, r: Rect, drawn: Drawn, trail: Drawn) -> bool {
         let [a, b] = [drawn, trail].map(|d| Rect::from_center_size(d.center, self.size / d.scale));
         r.max.y >= a.min.y.min(b.min.y) && r.min.y <= a.max.y.max(b.max.y)
     }
