@@ -224,6 +224,31 @@ fn convert_key(key: EguiKey, ctrl: bool) -> Option<Key> {
     })
 }
 
+/// The parts of `area` that none of `pages`, which do not overlap, cover:
+/// in bands between their tops and bottoms, the gaps between those across
+/// each band.
+fn bare_rects(area: egui::Rect, pages: &[egui::Rect]) -> Vec<egui::Rect> {
+    let mut ys: Vec<f32> = pages.iter().flat_map(|r| [r.top(), r.bottom()]).chain([area.top(), area.bottom()]).collect();
+    ys.retain(|&y| (area.top()..=area.bottom()).contains(&y));
+    ys.sort_by(f32::total_cmp);
+    ys.dedup();
+    let mut out = Vec::new();
+    for band in ys.windows(2) {
+        let (top, bottom) = (band[0], band[1]);
+        let mut across: Vec<_> = pages.iter().filter(|r| r.top() < bottom && r.bottom() > top).collect();
+        across.sort_by(|a, b| a.left().total_cmp(&b.left()));
+        let mut x = area.left();
+        for r in across.into_iter().map(|r| r.x_range()).chain([egui::Rangef::point(area.right())]) {
+            let right = r.min.min(area.right());
+            if x < right {
+                out.push(egui::Rect::from_min_max(Pos2::new(x, top), Pos2::new(right, bottom)));
+            }
+            x = x.max(r.max);
+        }
+    }
+    out
+}
+
 /// Where to draw a page texture of `size` texels rendered at `scale`
 /// pixels per point over the page's `rect`. At the current zoom, `current`
 /// pixels per point, it goes at whole physical pixels with one texel per
@@ -491,12 +516,7 @@ impl Viewer {
             // The background where no page is drawn, each time as the pages
             // are, so that the edges of pages blur on both sides.
             let (mut bare, background) = (egui::Mesh::default(), BACKGROUND.gamma_multiply(1.0 / (k + 1) as f32));
-            let mut fill = |min: Pos2, max: Pos2| {
-                if samples > 1 && min.x < max.x && min.y < max.y {
-                    bare.add_colored_rect(egui::Rect::from_min_max(min, max), background);
-                }
-            };
-            let mut above = area.top();
+            let mut drawn_at = Vec::new();
             for (page, pt) in self.pages.iter().enumerate() {
                 let r = view.page_rect(page);
                 let rect = egui::Rect::from_two_pos(to_screen(r.min), to_screen(r.max));
@@ -515,13 +535,13 @@ impl Viewer {
                         rect
                     }
                 };
-                // Above the page and beside it.
-                fill(Pos2::new(area.left(), above), Pos2::new(area.right(), at.top()));
-                fill(Pos2::new(area.left(), at.top()), at.left_bottom());
-                fill(at.right_top(), Pos2::new(area.right(), at.bottom()));
-                above = at.bottom();
+                drawn_at.push(at);
             }
-            fill(Pos2::new(area.left(), above), area.right_bottom());
+            if samples > 1 {
+                for r in bare_rects(area, &drawn_at) {
+                    bare.add_colored_rect(r, background);
+                }
+            }
             if !bare.is_empty() {
                 painter.add(bare);
             }
@@ -687,6 +707,23 @@ impl eframe::App for Viewer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn background_fills_around_pages_wherever_they_are() {
+        let area = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(100.0, 100.0));
+        let rect = |x0, y0, x1, y1| egui::Rect::from_min_max(Pos2::new(x0, y0), Pos2::new(x1, y1));
+        // Side by side, one off the left edge, and one below them.
+        let pages = [rect(-20.0, 10.0, 30.0, 50.0), rect(40.0, 20.0, 90.0, 60.0), rect(20.0, 70.0, 60.0, 130.0)];
+        let bare = bare_rects(area, &pages);
+        for x in 0..100 {
+            for y in 0..100 {
+                let p = Pos2::new(x as f32 + 0.5, y as f32 + 0.5);
+                let covers = bare.iter().chain(&pages).filter(|r| r.contains(p)).count();
+                assert_eq!(covers, 1, "{p:?}");
+            }
+        }
+        assert!(bare.iter().all(|r| area.contains_rect(*r)));
+    }
 
     /// The texts the overview draws over `area` at `ppp` pixels per point,
     /// and where, scrolled to `scroll`, which it keeps in range.
