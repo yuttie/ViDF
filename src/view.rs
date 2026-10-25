@@ -706,6 +706,9 @@ mod tests {
         assert_eq!(swings.len(), 30);
         assert!(swings.iter().any(|&x| x > 2.0) && swings.iter().any(|&x| x < -2.0));
         assert!(swings.iter().all(|x| x.abs() <= SHAKE_WIDTH));
+        // Each swing, of 0.1 s, less far than the one before.
+        let far = |swing: usize| swings[swing * 10..][..10].iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(far(0) > far(1) && far(1) > far(2), "{swings:?}");
         assert_eq!(s.step(1.0 + SHAKE_TIME), None);
         assert_eq!(s.step(1.0), None);
     }
