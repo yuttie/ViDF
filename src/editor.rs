@@ -256,15 +256,18 @@ impl Editor {
     /// figure, the cursor stays where it is.
     fn cursor_to_screen(&mut self, fy: f32) {
         let v = self.view.viewport();
-        let x = self.cursor_world().map_or(v.center().x, |r| r.center().x);
+        let x = self.cursor_world().map_or(v.center().x, |r| r.center().x).clamp(v.min.x, v.max.x);
         let w = Vec2::new(x, v.max.y - v.height() * fy);
         let candidates = (0..self.view.pages.len()).filter(|&page| self.view.shows(page)).filter_map(|page| {
             // Page y grows downwards, world y upwards.
             let (top, bottom) = (self.view.to_page(page, v.max).y, self.view.to_page(page, v.min).y);
             let p = self.text.nearest_in(page, self.view.to_page(page, w), top, bottom)?;
-            Some(((self.glyph_world(p)?.center() - w).length(), p))
+            let at = self.glyph_world(p)?.center();
+            Some(((!v.contains(at), (at - w).length()), p))
         });
-        if let Some((_, p)) = candidates.min_by(|a, b| a.0.total_cmp(&b.0)) {
+        // Text on screen first, as on pages beside one another the
+        // nearest on a page may be off the side of the screen.
+        if let Some((_, p)) = candidates.min_by(|a, b| a.0.0.cmp(&b.0.0).then(a.0.1.total_cmp(&b.0.1))) {
             self.cursor = p;
         }
     }
@@ -518,6 +521,14 @@ impl Editor {
                 let page = if self.text.is_valid(self.cursor) { self.cursor.page } else { self.view.current_page() };
                 self.view.fit_page(page);
             }
+            ("z", Key::Char(c @ ('h' | 'l' | 'H' | 'L'))) => {
+                let by = match c {
+                    'h' | 'l' => 3.0 * 12.0 * self.view.zoom * n as f32,
+                    _ => self.view.size.x / 2.0,
+                };
+                self.view.scroll(Vec2::new(if c.eq_ignore_ascii_case(&'h') { -by } else { by }, 0.0));
+                self.keep_cursor_on_screen();
+            }
             ("]", Key::Char('a')) => (0..n).for_each(|_| self.jump_annot(true)),
             ("[", Key::Char('a')) => (0..n).for_each(|_| self.jump_annot(false)),
             ("\"", Key::Char(c)) => match swatch_by_key(c) {
@@ -547,6 +558,8 @@ impl Editor {
             self.cursor_to_screen(0.05);
         } else if r.min.y < v.min.y {
             self.cursor_to_screen(0.95);
+        } else if r.max.x < v.min.x || r.min.x > v.max.x {
+            self.cursor_to_screen((v.max.y - r.center().y) / v.height());
         }
     }
 
@@ -1260,6 +1273,25 @@ mod tests {
         assert_eq!((e.view.layout(), e.message.starts_with("layout: v")), (&Layout::columns(3, 2), true));
         keys(&mut e, ":layout v\n");
         assert_eq!(e.view.layout(), &Layout::vertical(3));
+    }
+
+    #[test]
+    fn pages_side_by_side_are_gone_to_and_scrolled_to() {
+        let mut e = editor_pages(&[true, true, true]);
+        keys(&mut e, ":layout h\n");
+        // Motions keep to the order of pages.
+        keys(&mut e, "G");
+        assert_eq!(e.cursor.page, 2);
+        assert!(e.view.shows(2) && !e.view.shows(0));
+        keys(&mut e, "2K");
+        assert!(e.view.shows(0) && !e.view.shows(2));
+        // Scrolled sideways, the cursor stays on screen.
+        keys(&mut e, "zLzLzL");
+        assert!(!e.view.shows(0));
+        assert!(e.view.viewport().contains(e.cursor_world().unwrap().center()));
+        let center = e.view.center;
+        keys(&mut e, "zh");
+        assert_eq!(e.view.center, center - Vec2::new(36.0, 0.0));
     }
 
     #[test]
