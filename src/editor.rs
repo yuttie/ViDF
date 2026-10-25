@@ -122,6 +122,7 @@ impl Default for Mode {
 impl Editor {
     pub fn open(&mut self, pages: Vec<PageInfo>, annots: Vec<Annot>, viewport: Vec2) {
         self.text.pages = vec![None; pages.len()];
+        self.text.hidden.clear();
         self.view = View::new(pages, viewport);
         self.saved = annots.clone();
         self.annots = annots;
@@ -317,9 +318,8 @@ impl Editor {
                 None => t.last_until(usize::MAX).unwrap_or(c),
             },
             Key::Char('J') | Key::Char('K') => {
-                let cur = if t.is_valid(c) { c.page } else { self.view.current_page() };
-                let last = self.view.pages.len().saturating_sub(1);
-                let page = if k == Key::Char('J') { (cur + n).min(last) } else { cur.saturating_sub(n) };
+                let n = if k == Key::Char('J') { n as isize } else { -(n as isize) };
+                let page = self.view.laid_out_from(self.page(), n);
                 let p = self.goto_page(page);
                 self.view.show_page(page);
                 p
@@ -507,7 +507,7 @@ impl Editor {
                 let page = self.count.map_or(0, |c| c.saturating_sub(1));
                 self.count = None;
                 self.cursor = self.goto_page(page);
-                self.view.show_page(page.min(self.view.pages.len().saturating_sub(1)));
+                self.view.show_page(self.view.nearest_laid_out(page.min(self.view.pages.len().saturating_sub(1))));
                 self.follow_cursor();
             }
             ("z", Key::Char('z')) => self.place_cursor(0.5),
@@ -1040,6 +1040,7 @@ impl Editor {
             _ => match name.parse::<usize>() {
                 Ok(page) => {
                     let page = page.saturating_sub(1).min(self.view.pages.len().saturating_sub(1));
+                    let page = self.view.nearest_laid_out(page);
                     self.cursor = self.goto_page(page);
                     self.view.show_page(page);
                     self.follow_cursor();
@@ -1049,35 +1050,60 @@ impl Editor {
         }
     }
 
-    /// Lays the pages out by `name`, keeping the cursor where it is on
-    /// screen; with no name, says how they are laid out.
-    fn set_layout(&mut self, name: &str) {
+    /// Lays the pages out by `spec`, a preset or as `Layout::parse` reads
+    /// it, keeping the cursor where it is on screen, or moving it to the
+    /// nearest page laid out; with no spec, says how they are laid out.
+    fn set_layout(&mut self, spec: &str) {
         let n = self.view.pages.len();
-        let layout = match name {
+        let layout = match spec {
+            "" => {
+                self.message = format!("layout: {}", self.layout_name());
+                return;
+            }
             "v" | "vertical" => Layout::vertical(n),
             "h" | "horizontal" => Layout::horizontal(n),
-            _ => match name.parse::<usize>() {
-                Ok(k) if k > 0 => Layout::columns(n, k),
-                _ => {
-                    self.message = match self.view.layout() {
-                        l if name.is_empty() && *l == Layout::vertical(n) => "layout: vertical".into(),
-                        l if name.is_empty() && *l == Layout::horizontal(n) => "layout: horizontal".into(),
-                        l if name.is_empty() => format!("layout: {} columns", l.width()),
-                        _ => "layout: v[ertical], h[orizontal] or a number of columns".into(),
-                    };
-                    return;
-                }
+            _ => match spec.parse::<usize>().ok().filter(|&k| k > 0) {
+                Some(k) => Layout::columns(n, k),
+                None => match Layout::parse(spec, n) {
+                    Ok(layout) => layout,
+                    Err(e) => {
+                        self.message = format!("layout: {e}");
+                        return;
+                    }
+                },
             },
         };
         let on_screen = self.cursor_world().map(|r| r.center() - self.view.center);
         self.view.set_layout(layout);
-        match on_screen {
-            Some(off) => {
-                self.view.center = self.cursor_world().unwrap().center() - off;
+        self.text.hidden = (0..n).map(|p| !self.view.laid_out(p)).collect();
+        if !self.text.is_valid(self.anchor) {
+            self.anchor = self.cursor;
+        }
+        match on_screen.zip(self.cursor_world()) {
+            Some((off, r)) => {
+                self.view.center = r.center() - off;
                 self.view.scroll(Vec2::ZERO);
-                self.follow_cursor();
+            }
+            None if on_screen.is_some() => {
+                self.cursor = self.goto_page(self.cursor.page);
+                self.anchor = self.cursor;
+                self.view.show_page(self.page());
             }
             None => self.view.show_page(self.view.current_page()),
+        }
+        self.follow_cursor();
+    }
+
+    fn layout_name(&self) -> String {
+        let (n, layout) = (self.view.pages.len(), self.view.layout());
+        if *layout == Layout::vertical(n) {
+            "vertical".into()
+        } else if *layout == Layout::horizontal(n) {
+            "horizontal".into()
+        } else if *layout == Layout::columns(n, layout.width()) {
+            format!("{} columns", layout.width())
+        } else {
+            layout.spec()
         }
     }
 
@@ -1086,7 +1112,9 @@ impl Editor {
     pub fn shapes(&self, drawn: Drawn, trail: Drawn) -> Vec<Shape> {
         let mut out = Vec::new();
         // Only what is shown, as each is drawn as many times as it blurs.
-        let shows = |page: usize, r: Rect| self.view.shows_rect_from(self.view.rect_to_world(page, r), drawn, trail);
+        let shows = |page: usize, r: Rect| {
+            self.view.laid_out(page) && self.view.shows_rect_from(self.view.rect_to_world(page, r), drawn, trail)
+        };
         for (i, a) in self.annots.iter().enumerate() {
             if self.editing == Some(i) {
                 continue;
@@ -1278,7 +1306,9 @@ mod tests {
         keys(&mut e, ":layout\n");
         assert_eq!(e.message, "layout: 2 columns");
         keys(&mut e, ":layout x\n");
-        assert_eq!((e.view.layout(), e.message.starts_with("layout: v")), (&Layout::columns(3, 2), true));
+        assert_eq!((e.view.layout(), e.message.as_str()), (&Layout::columns(3, 2), "layout: not a page: x"));
+        keys(&mut e, ":layout 3 | 1-2\n:layout\n");
+        assert_eq!(e.message, "layout: 3 | 1-2");
         keys(&mut e, ":layout v\n");
         assert_eq!(e.view.layout(), &Layout::vertical(3));
     }
@@ -1300,6 +1330,34 @@ mod tests {
         let center = e.view.center;
         keys(&mut e, "zh");
         assert_eq!(e.view.center, center - Vec2::new(36.0, 0.0));
+    }
+
+    #[test]
+    fn pages_left_out_are_passed_over() {
+        let mut e = editor_pages(&[true, true, true, true]);
+        keys(&mut e, "J");
+        // The cursor on a page left out goes to the next one laid out.
+        keys(&mut e, ":layout 1 3-4\n");
+        assert_eq!(e.cursor, Pos { page: 2, idx: 0 });
+        assert!(!e.view.laid_out(1) && e.view.shows(2));
+        keys(&mut e, "K");
+        assert_eq!(e.cursor.page, 0);
+        keys(&mut e, "J");
+        assert_eq!(e.cursor.page, 2);
+        keys(&mut e, "gg}");
+        assert_eq!(e.cursor.page, 2);
+        keys(&mut e, ":2\n");
+        assert_eq!(e.cursor, Pos { page: 2, idx: 0 });
+        keys(&mut e, "2gg");
+        assert_eq!(e.cursor, Pos { page: 2, idx: 0 });
+        // Or with none after it, the one before.
+        keys(&mut e, "G:layout 1-3\n");
+        assert_eq!(e.cursor.page, 2);
+        assert_eq!(e.cursor, e.text.last_until(2).unwrap());
+        keys(&mut e, "/alpha\n");
+        assert_eq!(e.cursor, Pos { page: 0, idx: 0 });
+        keys(&mut e, ":layout v\n");
+        assert!(e.view.laid_out(1) && e.text.is_valid(Pos { page: 1, idx: 0 }));
     }
 
     #[test]

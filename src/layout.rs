@@ -4,6 +4,12 @@
 //! cells, each holding a page or nothing, and lined up in columns. Each
 //! column is as wide as its widest page and each row as tall as its
 //! tallest; a page is centred in its column and at the top of its row.
+//! A column or row of empty cells is as wide or tall as the widest or
+//! tallest page, as a space or a blank line takes room in text.
+//!
+//! A layout is written as text too: pages in a row by number or range,
+//! `_` for an empty cell, and `|` between rows, as in `1-6 8 | _ _ 7 | 9-`.
+//! Pages left out are not shown.
 
 use crate::geom::Vec2;
 
@@ -29,6 +35,72 @@ impl Layout {
         Layout { rows: pages.chunks(k.max(1)).map(<[_]>::to_vec).collect() }
     }
 
+    /// The layout `spec` writes, of `n` pages, or why it is none.
+    pub fn parse(spec: &str, n: usize) -> Result<Self, String> {
+        let mut rows = vec![vec![]];
+        let mut seen = vec![false; n];
+        for word in spec.replace('|', " | ").split_whitespace() {
+            let page = |s: &str| match s.parse::<usize>() {
+                Ok(p) if (1..=n).contains(&p) => Ok(p - 1),
+                Ok(p) => Err(format!("no page {p}")),
+                Err(_) => Err(format!("not a page: {word}")),
+            };
+            let cells: Vec<Option<usize>> = match word {
+                "|" => {
+                    rows.push(vec![]);
+                    continue;
+                }
+                "_" => vec![None],
+                _ => match word.split_once('-') {
+                    Some((a, b)) => {
+                        let a = if a.is_empty() { 0 } else { page(a)? };
+                        let b = if b.is_empty() { n.saturating_sub(1) } else { page(b)? };
+                        if a <= b { (a..=b).map(Some).collect() } else { (b..=a).rev().map(Some).collect() }
+                    }
+                    None => vec![Some(page(word)?)],
+                },
+            };
+            for p in cells.iter().flatten() {
+                if std::mem::replace(&mut seen[*p], true) {
+                    return Err(format!("page {} twice", p + 1));
+                }
+            }
+            rows.last_mut().unwrap().extend(cells);
+        }
+        if !seen.contains(&true) {
+            return Err("no pages".into());
+        }
+        Ok(Layout { rows })
+    }
+
+    /// The layout written as `parse` reads it, with runs of pages up or
+    /// down as ranges.
+    pub fn spec(&self) -> String {
+        let mut words = Vec::new();
+        for (i, row) in self.rows.iter().enumerate() {
+            if i > 0 {
+                words.push("|".to_owned());
+            }
+            let mut cells = row.iter().peekable();
+            while let Some(&cell) = cells.next() {
+                let Some(a) = cell else {
+                    words.push("_".into());
+                    continue;
+                };
+                let (mut b, mut up) = (a, None);
+                while let Some(&&Some(c)) = cells.peek() {
+                    if !(c == b + 1 || c + 1 == b) || up.is_some_and(|up| up != (c > b)) {
+                        break;
+                    }
+                    (b, up) = (c, Some(c > b));
+                    cells.next();
+                }
+                words.push(if a == b { format!("{}", a + 1) } else { format!("{}-{}", a + 1, b + 1) });
+            }
+        }
+        words.join(" ")
+    }
+
     /// The number of columns.
     pub fn width(&self) -> usize {
         self.rows.iter().map(Vec::len).max().unwrap_or(0)
@@ -40,11 +112,17 @@ impl Layout {
     /// the rows and columns.
     pub fn place(&self, sizes: &[Vec2], gap: f32) -> (Vec<Option<Vec2>>, Vec2) {
         let size = |cell: &Option<usize>| cell.map_or(Vec2::ZERO, |p| sizes[p]);
+        let largest = self.rows.iter().flatten().map(size).fold(Vec2::ZERO, Vec2::max);
         let n = self.width();
         let mut widths = vec![0.0f32; n];
         for row in &self.rows {
             for (w, cell) in widths.iter_mut().zip(row) {
                 *w = w.max(size(cell).x);
+            }
+        }
+        for (c, w) in widths.iter_mut().enumerate() {
+            if self.rows.iter().all(|row| row.get(c).is_none_or(Option::is_none)) {
+                *w = largest.x;
             }
         }
         let gaps = |n: usize| n.saturating_sub(1) as f32 * gap;
@@ -63,7 +141,8 @@ impl Layout {
                     at[p] = Some(Vec2::new(lefts[c] + widths[c] / 2.0, y));
                 }
             }
-            y += row.iter().map(|c| size(c).y).fold(0.0, f32::max) + gap;
+            let height = row.iter().map(|c| size(c).y).fold(0.0, f32::max);
+            y += if row.iter().all(Option::is_none) { largest.y } else { height } + gap;
         }
         (at, Vec2::new(width, y - if self.rows.is_empty() { 0.0 } else { gap }))
     }
@@ -97,6 +176,40 @@ mod tests {
         let (at, size) = Layout::columns(3, 2).place(&sizes, 10.0);
         assert_eq!(at, [(-55.0, 0.0), (155.0, 0.0), (-55.0, 110.0)].map(|(x, y)| Some(Vec2::new(x, y))).to_vec());
         assert_eq!(size, Vec2::new(410.0, 210.0));
+    }
+
+    #[test]
+    fn empty_cells_take_the_room_of_the_largest_page() {
+        // 1 _ 3
+        //
+        // 4
+        let sizes = [Vec2::new(100.0, 200.0), Vec2::new(50.0, 300.0), Vec2::new(100.0, 100.0), Vec2::new(100.0, 100.0)];
+        let (at, size) = Layout::parse("1 _ 3 | | 4", 4).unwrap().place(&sizes, 10.0);
+        assert_eq!(at, vec![Some(Vec2::new(-110.0, 0.0)), None, Some(Vec2::new(110.0, 0.0)), Some(Vec2::new(-110.0, 420.0))]);
+        assert_eq!(size, Vec2::new(320.0, 520.0));
+    }
+
+    #[test]
+    fn specs_read_pages_ranges_gaps_and_rows() {
+        let rows = |s: &str| Layout::parse(s, 9).map(|l| l.rows);
+        let cells = |r: &[&[usize]]| r.iter().map(|r| r.iter().map(|&p| p.checked_sub(1)).collect()).collect();
+        assert_eq!(rows("1-6 8 | _ _ 7 | 9-"), Ok(cells(&[&[1, 2, 3, 4, 5, 6, 8], &[0, 0, 7], &[9]])));
+        assert_eq!(rows("-2|3  5-4"), Ok(cells(&[&[1, 2], &[3, 5, 4]])));
+        assert_eq!(rows("1 |"), Ok(cells(&[&[1], &[]])));
+        assert_eq!(rows("1 10"), Err("no page 10".into()));
+        assert_eq!(rows("0"), Err("no page 0".into()));
+        assert_eq!(rows("1-3 2"), Err("page 2 twice".into()));
+        assert_eq!(rows("1 x"), Err("not a page: x".into()));
+        assert_eq!(rows("1-x"), Err("not a page: 1-x".into()));
+        assert_eq!(rows("_ |"), Err("no pages".into()));
+    }
+
+    #[test]
+    fn specs_write_what_they_read() {
+        for spec in ["1-6 8 | _ _ 7 | 9", "1 | 2 | 3-9", "9-1", "_ 1 | 2-3 | 4-5 | 6-7 | 8-9", "3 | | _", "1-3 5-4"] {
+            assert_eq!(Layout::parse(spec, 9).unwrap().spec(), spec);
+        }
+        assert_eq!(Layout::columns(5, 2).spec(), "1-2 | 3-4 | 5");
     }
 
     #[test]

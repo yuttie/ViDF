@@ -93,6 +93,7 @@ pub const SECTIONS: &[Section] = &[
             (":color red", "choose a color by name"),
             (":zoom N", "zoom to N percent"),
             (":layout h", "pages side by side; v stacks, N columns"),
+            (":layout 1 | 3", "| breaks a row, _ is a gap; 2 is hidden"),
             (":N", "go to page N"),
             (":help", "show this; also :h"),
         ],
