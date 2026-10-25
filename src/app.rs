@@ -19,7 +19,7 @@ use crate::editor::{CURSOR, Editor, Effect, Key, Shape};
 use crate::help::{self, Row};
 use crate::geom::{Rect, Vec2};
 use crate::multiply::{self, Highlights};
-use crate::view::{Blink, CursorTrail, Drawn, Glide, PageGlide};
+use crate::view::{Blink, CursorTrail, Drawn, Glide, PageGlide, Shake};
 use crate::worker::{self, Request, Response, Waker, Worker};
 
 // Compiles only if the egui-winit that ViDF depends on for the clipboard
@@ -76,6 +76,7 @@ struct Viewer {
     page_glide: PageGlide,
     cursor: CursorTrail,
     blink: Blink,
+    shake: Shake,
     /// Set when the document cannot be opened; reported after the window closes.
     failure: Arc<Mutex<Option<String>>>,
     #[cfg(feature = "e2e")]
@@ -149,6 +150,7 @@ fn open(
                 page_glide: PageGlide::default(),
                 cursor: CursorTrail::default(),
                 blink: Blink::default(),
+                shake: Shake::default(),
                 failure: fail,
                 #[cfg(feature = "e2e")]
                 script: e2e::Script::from_env(),
@@ -405,8 +407,13 @@ impl Viewer {
     }
 
     fn press(&mut self, ctx: &egui::Context, k: Key) {
-        self.blink.reset(ctx.input(|i| i.time));
+        let now = ctx.input(|i| i.time);
+        self.blink.reset(now);
+        let refused = self.ed.refused;
         let fx = self.ed.key(k);
+        if self.ed.refused != refused {
+            self.shake.start(now);
+        }
         self.apply(ctx, fx);
     }
 
@@ -709,15 +716,19 @@ impl eframe::App for Viewer {
             let seen = corners.filter(|_| !self.ed.help_shown());
             let (shown, change) = self.blink.step(seen, ui.input(|i| i.time));
             let cursor = corners.map(|c| (c, end, shown));
+            // Shaken all together, so not blurred.
+            let shake = self.shake.step(ui.input(|i| i.time));
+            let shaken = |d: Drawn| Drawn { center: d.center - Vec2::new(shake.unwrap_or(0.0) / d.scale, 0.0), ..d };
             let view = &self.ed.view;
-            if self.glide.moving(view) || self.page_glide.moving(view) || self.cursor.moving(corners) {
+            if shake.is_some() || self.glide.moving(view) || self.page_glide.moving(view) || self.cursor.moving(corners) {
                 ui.ctx().request_repaint();
             } else if let Some(t) = change {
                 // Each frame as it fades.
                 ui.ctx().request_repaint_after_secs(t as f32);
             }
             let ppp = ui.ctx().pixels_per_point();
-            self.draw_pages(&ui.painter_at(area), area, ppp, drawn, self.glide.trail(drawn), cursor);
+            let (drawn, trail) = (shaken(drawn), shaken(self.glide.trail(drawn)));
+            self.draw_pages(&ui.painter_at(area), area, ppp, drawn, trail, cursor);
             if self.ed.help_shown() {
                 draw_help(&mut self.ed, &ui.painter_at(area), area);
             }
@@ -875,6 +886,7 @@ mod tests {
             page_glide: PageGlide::default(),
             cursor: CursorTrail::default(),
             blink: Blink::default(),
+            shake: Shake::default(),
             failure: Arc::default(),
             #[cfg(feature = "e2e")]
             script: None,

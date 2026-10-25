@@ -115,6 +115,9 @@ pub struct Editor {
     line_back: Mode,
     /// Bumped whenever what is drawn over the pages changes.
     pub generation: u64,
+    /// Bumped whenever a motion is refused, where Vim would ring the
+    /// bell: it goes nowhere, or would select across a hidden page.
+    pub refused: u64,
 }
 
 impl Default for Mode {
@@ -234,6 +237,7 @@ impl Editor {
                 self.message = "a page between is hidden".into();
                 self.view.center = center;
                 self.view.scroll(Vec2::ZERO);
+                self.refused += 1;
             }
         }
         if (self.cursor, self.mode, self.view.zoom) != before {
@@ -306,6 +310,7 @@ impl Editor {
         let n = self.count.unwrap_or(1);
         let repeat = |p: Pos, f: &dyn Fn(Pos) -> Pos| (0..n).fold(p, |p, _| f(p));
         let c = self.cursor;
+        let before = (c, self.view.center, self.view.zoom);
         // Commands that put the cursor on screen leave the view alone.
         let mut follow = true;
         let new = match k {
@@ -375,6 +380,7 @@ impl Editor {
                 let Some((needle, fwd)) = self.last_search.clone() else {
                     self.message = "no previous search".into();
                     self.count = None;
+                    self.refused += 1;
                     return true;
                 };
                 self.search(&needle, fwd == (k == Key::Char('n')));
@@ -386,6 +392,11 @@ impl Editor {
         self.cursor = new;
         if follow {
             self.follow_cursor();
+        }
+        // Those that go to a place, as `0` and `G` do, are there already.
+        let to_place = matches!(k, Key::Char('0' | '^' | '$' | 'G' | 'H' | 'M' | 'L'));
+        if !to_place && (self.cursor, self.view.center, self.view.zoom) == before {
+            self.refused += 1;
         }
         true
     }
@@ -599,7 +610,10 @@ impl Editor {
             _ if on_screen => self.cursor.page,
             _ => self.view.current_page(),
         };
-        let Some(page) = self.view.layout().beside(from, rows, cols) else { return };
+        let Some(page) = self.view.layout().beside(from, rows, cols) else {
+            self.refused += 1;
+            return;
+        };
         // From the corner of each page, which need not be at 0, 0.
         let origin = |page: usize| self.view.pages[page].origin;
         let at = self.text.glyph(self.cursor).map(|g| g.quad.center() - origin(self.cursor.page) + origin(page));
@@ -863,7 +877,10 @@ impl Editor {
                 self.cursor = p;
                 self.follow_cursor();
             }
-            None => self.message = "no annotations".into(),
+            None => {
+                self.message = "no annotations".into();
+                self.refused += 1;
+            }
         }
     }
 
@@ -1369,6 +1386,23 @@ mod tests {
     }
 
     #[test]
+    fn motions_going_nowhere_are_refused() {
+        let mut e = editor();
+        let refused = |e: &mut Editor, s: &str| {
+            let before = e.refused;
+            keys(e, s);
+            e.refused - before
+        };
+        assert_eq!(refused(&mut e, "h"), 1);
+        assert_eq!(refused(&mut e, "l"), 0);
+        // Already where they go.
+        assert_eq!(refused(&mut e, "00gg"), 0);
+        assert_eq!(refused(&mut e, "n]a"), 2);
+        assert_eq!(refused(&mut e, "/nowhere\nn"), 1);
+        assert_eq!(refused(&mut e, "G$l"), 1);
+    }
+
+    #[test]
     fn layouts_keep_the_cursor_where_it_is_on_screen() {
         let mut e = editor_pages(&[true, true, true]);
         keys(&mut e, "J");
@@ -1506,7 +1540,7 @@ mod tests {
         keys(&mut e, ":layout 1 3 | 4\nv");
         let (first, center) = (e.cursor, e.view.center);
         keys(&mut e, "J");
-        assert_eq!((e.cursor, e.view.center), (first, center));
+        assert_eq!((e.cursor, e.view.center, e.refused), (first, center, 1));
         // Where a search began, not where it showed the match.
         keys(&mut e, "/alpha");
         assert_ne!(e.view.center, center);

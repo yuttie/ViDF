@@ -648,9 +648,56 @@ impl Blink {
     }
 }
 
+/// Seconds a shake lasts, as it dies down.
+const SHAKE_TIME: f64 = 0.3;
+/// How far a shake first goes either way, in logical pixels.
+const SHAKE_WIDTH: f32 = 8.0;
+/// Times a shake goes back and forth.
+const SHAKE_SWINGS: f64 = 3.0;
+
+/// Shakes the pages from side to side when a motion is refused, as a
+/// login box shakes its head at a wrong password, rather than ring a
+/// bell.
+#[derive(Default)]
+pub struct Shake {
+    since: Option<f64>,
+}
+
+impl Shake {
+    /// Starts over from `now`.
+    pub fn start(&mut self, now: f64) {
+        self.since = Some(now);
+    }
+
+    /// How far right of where they are the pages are drawn at `now`, in
+    /// logical pixels; none once the shake is over.
+    pub fn step(&mut self, now: f64) -> Option<f32> {
+        let t = (now - self.since?) / SHAKE_TIME;
+        if !(0.0..1.0).contains(&t) {
+            self.since = None;
+            return None;
+        }
+        let swing = (t * SHAKE_SWINGS * std::f64::consts::TAU).sin();
+        Some(SHAKE_WIDTH * ((1.0 - t) * (1.0 - t) * swing) as f32)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shakes_die_down_and_end() {
+        let mut s = Shake::default();
+        assert_eq!(s.step(0.0), None);
+        s.start(1.0);
+        let swings: Vec<f32> = (0..30).filter_map(|i| s.step(1.0 + i as f64 * 0.01)).collect();
+        assert_eq!(swings.len(), 30);
+        assert!(swings.iter().any(|&x| x > 2.0) && swings.iter().any(|&x| x < -2.0));
+        assert!(swings.iter().all(|x| x.abs() <= SHAKE_WIDTH));
+        assert_eq!(s.step(1.0 + SHAKE_TIME), None);
+        assert_eq!(s.step(1.0), None);
+    }
 
     fn view() -> View {
         let page = PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
