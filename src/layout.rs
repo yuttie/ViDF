@@ -136,7 +136,7 @@ impl Layout {
     }
 
     /// The number of columns.
-    pub fn width(&self) -> usize {
+    pub fn column_count(&self) -> usize {
         self.rows.iter().map(Vec::len).max().unwrap_or(0)
     }
 
@@ -147,7 +147,7 @@ impl Layout {
     pub fn place(&self, sizes: &[Vec2], gap: f32) -> (Vec<Option<Vec2>>, Vec2) {
         let size = |cell: &Option<usize>| cell.map_or(Vec2::ZERO, |p| sizes[p]);
         let largest = self.rows.iter().flatten().map(size).fold(Vec2::ZERO, Vec2::max);
-        let n = self.width();
+        let n = self.column_count();
         let mut widths = vec![0.0f32; n];
         for row in &self.rows {
             for (w, cell) in widths.iter_mut().zip(row) {

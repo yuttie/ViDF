@@ -1180,8 +1180,8 @@ impl Editor {
             "vertical".into()
         } else if *layout == Layout::horizontal(n) {
             "horizontal".into()
-        } else if *layout == Layout::columns(n, layout.width()) {
-            format!("{} columns", layout.width())
+        } else if *layout == Layout::columns(n, layout.column_count()) {
+            format!("{} columns", layout.column_count())
         } else {
             // A page alone as a range, as a number alone is of columns.
             let spec = layout.spec();
