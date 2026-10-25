@@ -1960,27 +1960,29 @@ mod tests {
     #[test]
     fn recolor_at_cursor_and_in_selection() {
         let mut e = editor();
-        keys(&mut e, "vea\"rwihi\x1b");
+        keys(&mut e, "vea\"rihi\x1b");
         assert_eq!(e.color, 3);
         // The note at the cursor, not the highlight under it, and the
         // color for new annotations stays.
-        keys(&mut e, "ggwcb");
+        keys(&mut e, "cb");
         assert_eq!(e.annots[1].color, PALETTE[2].ink);
         assert_eq!(e.annots[0].color, PALETTE[0].highlight);
         assert_eq!(e.color, 3);
-        keys(&mut e, "ggcg");
+        // Past the note, the highlight.
+        keys(&mut e, "ecg");
         assert_eq!(e.annots[0].color, PALETTE[1].highlight);
+        assert_eq!(e.annots[1].color, PALETTE[2].ink);
         keys(&mut e, "u");
         assert_eq!(e.annots[0].color, PALETTE[0].highlight);
         // A selection recolors every annotation it touches.
-        keys(&mut e, "vjco");
+        keys(&mut e, "ggvjco");
         assert_eq!(e.mode, Mode::Normal);
         assert_eq!(e.annots[0].color, PALETTE[5].highlight);
         assert_eq!(e.annots[1].color, PALETTE[5].ink);
         assert_eq!(e.message, "2 annotations orange");
-        // Nothing to undo when nothing changed.
+        // Nothing to undo when nothing changed, which is no error.
         let undo = e.undo.len();
-        keys(&mut e, "vjco");
+        assert_eq!(refused(&mut e, "ggvjco"), 0);
         assert_eq!(e.undo.len(), undo);
         keys(&mut e, "Gcg");
         assert_eq!(e.message, "no annotation here");
