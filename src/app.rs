@@ -77,6 +77,8 @@ struct Viewer {
     cursor: CursorTrail,
     blink: Blink,
     shake: Shake,
+    /// The editor's `refused` as last shaken for.
+    refused: u64,
     /// Set when the document cannot be opened; reported after the window closes.
     failure: Arc<Mutex<Option<String>>>,
     #[cfg(feature = "e2e")]
@@ -154,6 +156,7 @@ fn open(
                 cursor: CursorTrail::default(),
                 blink: Blink::default(),
                 shake: Shake::default(),
+                refused: 0,
                 failure: fail,
                 #[cfg(feature = "e2e")]
                 script: e2e::Script::from_env(),
@@ -404,19 +407,14 @@ impl Viewer {
                     *self.failure.lock().unwrap() = Some(e);
                     self.quit(ctx);
                 }
-                Response::Failed(e) => self.ed.message = e,
+                Response::Failed(e) => self.ed.fail(e),
             }
         }
     }
 
     fn press(&mut self, ctx: &egui::Context, k: Key) {
-        let now = ctx.input(|i| i.time);
-        self.blink.reset(now);
-        let refused = self.ed.refused;
+        self.blink.reset(ctx.input(|i| i.time));
         let fx = self.ed.key(k);
-        if self.ed.refused != refused {
-            self.shake.start(now);
-        }
         self.apply(ctx, fx);
     }
 
@@ -729,6 +727,11 @@ impl eframe::App for Viewer {
         self.keyboard(&ctx);
         #[cfg(feature = "e2e")]
         e2e::step(self, &ctx);
+        // Whether refused by a key or not, as when a write fails.
+        if self.ed.refused != self.refused {
+            self.refused = self.ed.refused;
+            self.shake.start(ctx.input(|i| i.time));
+        }
 
         egui::Panel::bottom("status").exact_size(STATUS_HEIGHT).frame(egui::Frame::NONE).show(ui, |ui| {
             self.status_bar(ui);
@@ -929,6 +932,7 @@ mod tests {
             cursor: CursorTrail::default(),
             blink: Blink::default(),
             shake: Shake::default(),
+            refused: 0,
             failure: Arc::default(),
             #[cfg(feature = "e2e")]
             script: None,
@@ -1134,6 +1138,44 @@ mod tests {
         let (page, at, _) = run(&mut v, 0.3);
         assert_eq!((page, at), (still, cursor));
         assert_ne!(run(&mut v, 0.32).2, std::time::Duration::ZERO);
+    }
+
+    #[test]
+    fn errors_that_come_from_no_key_shake_the_pages_too() {
+        use eframe::App;
+        let mut v = viewer_on_a_glyph();
+        let (tx, rx) = std::sync::mpsc::channel();
+        v.worker.rx = Mutex::new(rx);
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        // Whether the pages shake after a frame at `time`, as eframe runs
+        // it, asked to close the window or not.
+        let mut shakes = |v: &mut Viewer, time: f64, close: bool| {
+            let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0 + STATUS_HEIGHT)));
+            let mut input = egui::RawInput { screen_rect, time: Some(time), ..Default::default() };
+            if close {
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                v.logic(ui.ctx(), &mut frame);
+                v.ui(ui, &mut frame);
+            });
+            out.textures_delta.clear();
+            v.shake.moving()
+        };
+        // A write, which the worker says later is done or has failed.
+        tx.send(Response::Saved(Ok(Vec::new()))).unwrap();
+        assert!(!shakes(&mut v, 0.0, false));
+        tx.send(Response::Saved(Err("disk full".into()))).unwrap();
+        assert!(shakes(&mut v, 0.0, false));
+        assert_eq!(v.ed.status().0, "write failed: disk full");
+        // Closing the window, as the window manager asks, with an
+        // annotation unsaved.
+        v.ed.key(Key::Char('v'));
+        v.ed.key(Key::Char('a'));
+        assert!(!shakes(&mut v, 1.0, false));
+        assert!(shakes(&mut v, 1.0, true));
+        assert!(v.ed.status().0.starts_with("unsaved annotations"), "{:?}", v.ed.status());
     }
 
     #[test]

@@ -655,9 +655,9 @@ const SHAKE_WIDTH: f32 = 8.0;
 /// Times a shake goes back and forth.
 const SHAKE_SWINGS: f64 = 3.0;
 
-/// Shakes the pages from side to side when a motion is refused, as a
-/// login box shakes its head at a wrong password, rather than ring a
-/// bell.
+/// Shakes the pages from side to side when a key is refused or an error
+/// comes, as a login box shakes its head at a wrong password, rather
+/// than ring a bell.
 #[derive(Default)]
 pub struct Shake {
     since: Option<f64>,
