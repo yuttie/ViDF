@@ -1313,7 +1313,13 @@ impl Editor {
         let anchor = Vec2::new(b.min.x, b.max.y);
         let size = note_rect(Vec2::ZERO, text, NOTE_SIZE).size();
         let page = &self.view.pages[about.page];
-        let glyphs = self.text.page(about.page)?.glyphs.iter().map(|g| g.quad.bbox());
+        // Text set sideways, such as the identifier arXiv prints down the
+        // margin, is not where the margin ends.
+        let level = |g: &&crate::text::Glyph| {
+            let along = g.quad.ur - g.quad.ul;
+            along.x.abs() > along.y.abs()
+        };
+        let glyphs = self.text.page(about.page)?.glyphs.iter().filter(level).map(|g| g.quad.bbox());
         let (left, right) = glyphs.fold((f32::MAX, f32::MIN), |(l, r), g| (l.min(g.min.x), r.max(g.max.x)));
         let fits_left = left - NOTE_GAP - size.x >= page.origin.x + NOTE_EDGE;
         let fits_right = right + NOTE_GAP + size.x <= page.origin.x + page.size.x - NOTE_EDGE;
@@ -2825,6 +2831,22 @@ mod tests {
         let still = Drawn::still(e.view.center);
         let lines = e.shapes(still, still).into_iter().filter(|s| matches!(s, Shape::Line { .. })).count();
         assert_eq!(lines, 3);
+    }
+
+    #[test]
+    fn sideways_text_leaves_the_margin_free() {
+        let mut e = editor_with(&[("alpha beta", 100.0, 100.0)]);
+        // A line read upwards down the left edge, as arXiv stamps papers.
+        let mut t = e.text.page(0).unwrap().clone();
+        let v = |x, y| Vec2::new(x, y);
+        t.push_line(1, (0..5).map(|i| {
+            let y = 300.0 - i as f32 * 6.0;
+            Glyph { c: 'x', quad: Quad { ul: v(20.0, y), ur: v(20.0, y - 6.0), ll: v(30.0, y), lr: v(30.0, y - 6.0) } }
+        }));
+        e.set_text(0, t);
+        keys(&mut e, "ihi\x1b");
+        let r = note_rect(note_at(&e, 0).0, "hi", NOTE_SIZE);
+        assert_eq!(r.max.x, 100.0 - NOTE_GAP);
     }
 
     #[test]
