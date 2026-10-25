@@ -1154,9 +1154,15 @@ impl Editor {
                 self.view.scroll(Vec2::ZERO);
             }
             None if on_screen.is_some() => {
-                self.cursor = self.goto_page(self.cursor.page);
+                // To the page laid out next, and to the text from there once
+                // it is read, or with none after, to the text before.
+                let page = self.view.nearest_laid_out(self.cursor.page);
+                let text = if page < self.cursor.page { self.text.last_until(page) } else { self.text_from(page) };
+                if let Some(p) = text {
+                    self.cursor = p;
+                }
                 self.anchor = self.cursor;
-                self.view.show_page(self.page());
+                self.view.show_page(if self.text.is_valid(self.cursor) { self.cursor.page } else { page });
             }
             None => self.view.show_page(self.view.current_page()),
         }
@@ -1444,6 +1450,22 @@ mod tests {
         assert_eq!(e.cursor, Pos { page: 0, idx: 0 });
         keys(&mut e, ":layout v\n");
         assert!(e.view.laid_out(1) && e.text.is_valid(Pos { page: 1, idx: 0 }));
+    }
+
+    #[test]
+    fn layouts_hiding_the_cursor_wait_for_the_text_after_it() {
+        // As when :layout is typed before the text of the pages after the
+        // cursor is read.
+        let mut e = Editor::default();
+        let page = PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+        e.open(vec![page; 4], vec![], Vec2::new(624.0, 400.0));
+        e.set_text(0, sample_text());
+        e.set_text(1, sample_text());
+        keys(&mut e, "J:layout 1 | 3-\n");
+        assert!(e.view.shows(2) && !e.text.is_valid(e.cursor));
+        e.set_text(2, PageText::default());
+        e.set_text(3, sample_text());
+        assert_eq!(e.cursor, Pos { page: 3, idx: 0 });
     }
 
     #[test]
