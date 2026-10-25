@@ -1,6 +1,7 @@
 mod annot;
 mod app;
 mod editor;
+mod fonts;
 mod geom;
 mod help;
 mod layout;

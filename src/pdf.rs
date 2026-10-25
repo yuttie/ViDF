@@ -19,7 +19,7 @@ use mupdf::color::AnnotationColor;
 use mupdf::pdf::{PdfAnnotationType, PdfDocument, PdfObject, PdfWriteOptions};
 use mupdf::{Buffer, Colorspace, Matrix, TextPageFlags};
 
-use crate::annot::{note_rect, Annot, AnnotKind};
+use crate::annot::{cjk, note_rect, Annot, AnnotKind};
 use crate::text::{Glyph, PageText, Quad};
 
 const BASE_KEY: &str = "ViDFBase";
@@ -319,24 +319,8 @@ impl Drop for TempFile {
 /// Note text that MuPDF can draw. It draws a dot for a letter Helvetica
 /// lacks, but Chinese, Japanese and Korean need a font that ViDF is built
 /// without, and MuPDF then fails to draw the note at all; so these get the
-/// dot here. The blocks are wider than those scripts, but Helvetica lacks
-/// every letter in them.
+/// dot here.
 fn drawable(text: &str) -> String {
-    let cjk = |c: char| {
-        matches!(c as u32,
-            0x2EA..=0x2EB // Bopomofo tone marks
-            | 0x1100..=0x11FF // Hangul Jamo
-            | 0x2E80..=0xA4CF // CJK radicals to Yi
-            | 0xA960..=0xA97F // Hangul Jamo Extended-A
-            | 0xAC00..=0xD7FF // Hangul syllables, Hangul Jamo Extended-B
-            | 0xF900..=0xFAFF // CJK compatibility ideographs
-            | 0xFF00..=0xFFEF // halfwidth and fullwidth forms
-            | 0x16FE0..=0x16FFF // ideographic symbols
-            | 0x1AFF0..=0x1B2FF // kana supplements and Nushu
-            | 0x1F200..=0x1F2FF // enclosed ideographs
-            | 0x20000..=0x3FFFF // the ideographic planes
-        )
-    };
     text.chars().map(|c| if cjk(c) { '·' } else { c }).collect()
 }
 

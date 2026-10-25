@@ -1,0 +1,123 @@
+//! Fonts of the system for what the UI's own fonts lack, such as the
+//! Chinese, Japanese and Korean of notes.
+
+use eframe::egui::{FallbackRequest, FontData, FontDefinitions, FontFamily, FontInsert, FontProvider};
+use egui_system_font_provider::SystemFontProvider;
+use skrifa::MetadataProvider;
+use skrifa::instance::{LocationRef, Size};
+
+/// Ascent and row height of a font, relative to its size.
+#[derive(Clone, Copy, Debug)]
+struct Metrics {
+    ascent: f32,
+    row_height: f32,
+}
+
+impl Metrics {
+    /// As egui reads them.
+    fn of(data: &FontData) -> Option<Metrics> {
+        let font = skrifa::FontRef::from_index((*data.font).as_ref(), data.index).ok()?;
+        let m = font.metrics(Size::unscaled(), LocationRef::default());
+        let em = f32::from(m.units_per_em);
+        Some(Metrics { ascent: m.ascent / em, row_height: (m.ascent - m.descent + m.leading) / em })
+    }
+
+    /// The first font of `family` in egui's own.
+    fn first_of(family: &FontFamily) -> Option<Metrics> {
+        let defs = FontDefinitions::default();
+        Metrics::of(&defs.font_data[defs.families.get(family)?.first()?])
+    }
+}
+
+/// Fonts of the system, each moved up or down onto the baseline of the
+/// first font of its family. egui centres a font for other letters on the
+/// row the first font sets: one with a large line gap, as some for Chinese
+/// and Japanese have, would ride high above the rest of a line.
+pub struct Aligned<P = SystemFontProvider> {
+    fonts: P,
+    monospace: Option<Metrics>,
+    proportional: Option<Metrics>,
+}
+
+impl Aligned {
+    pub fn system() -> Self {
+        Aligned::new(SystemFontProvider::new())
+    }
+}
+
+impl<P> Aligned<P> {
+    fn new(fonts: P) -> Self {
+        let monospace = Metrics::first_of(&FontFamily::Monospace);
+        let proportional = Metrics::first_of(&FontFamily::Proportional);
+        Aligned { fonts, monospace, proportional }
+    }
+}
+
+impl<P: FontProvider> FontProvider for Aligned<P> {
+    fn font_for(&self, request: &FallbackRequest<'_>) -> Option<FontInsert> {
+        let mut insert = self.fonts.font_for(request)?;
+        let first = match request.family {
+            FontFamily::Monospace => self.monospace,
+            _ => self.proportional,
+        };
+        if let (Some(first), Some(own)) = (first, Metrics::of(&insert.data)) {
+            // egui puts its baseline at its ascent and half the difference
+            // of the rows below the top.
+            let baseline = own.ascent + 0.5 * (first.row_height - own.row_height);
+            insert.data.tweak.y_offset_factor = first.ascent - baseline;
+            // Moved for one family, so named apart from the same font
+            // moved for another.
+            insert.name = format!("{}:{:?}", insert.name, request.family);
+        }
+        Some(insert)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Color32, FontId, InsertFontFamily, FontPriority};
+
+    /// Gives the font named `name` among egui's own for any letter.
+    struct Gives(&'static str);
+
+    impl FontProvider for Gives {
+        fn font_for(&self, request: &FallbackRequest<'_>) -> Option<FontInsert> {
+            let data = FontDefinitions::default().font_data[self.0].as_ref().clone();
+            let family = InsertFontFamily { family: request.family.clone(), priority: FontPriority::Lowest };
+            Some(FontInsert::new(self.0, data, vec![family]))
+        }
+    }
+
+    #[test]
+    fn fonts_found_stand_on_the_baseline_of_the_first() {
+        // Ubuntu, first for proportional text, lacks box drawing, which
+        // Hack has. Ubuntu's row is 0.015 em shorter and its ascent
+        // 0.004 em taller, so centred on Ubuntu's row Hack would ride
+        // 0.011 em, 11 pixels here, above Ubuntu's baseline.
+        let ctx = eframe::egui::Context::default();
+        ctx.add_font_provider(std::sync::Arc::new(Aligned::new(Gives("Hack"))));
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            let glyphs = |text: &str, family| {
+                let font = FontId::new(1000.0, family);
+                ui.fonts_mut(|f| f.layout_no_wrap(text.into(), font, Color32::WHITE)).rows[0].row.glyphs.clone()
+            };
+            // How far above its baseline Hack draws it as the first font.
+            let above = glyphs("─", FontFamily::Monospace)[0].uv_rect.offset.y;
+            let [x, found] = &glyphs("x─", FontFamily::Proportional)[..] else { panic!("not two glyphs") };
+            let baseline = found.pos.y + found.uv_rect.offset.y - above;
+            assert!((baseline - x.pos.y).abs() <= 1.0, "{baseline} for {}", x.pos.y);
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_font_found_for_two_families_is_moved_for_each() {
+        let aligned = Aligned::new(Gives("Ubuntu-Light"));
+        let [mono, prop] = [FontFamily::Monospace, FontFamily::Proportional]
+            .map(|family| aligned.font_for(&FallbackRequest { cluster: "日", family: &family }).unwrap());
+        assert_ne!(mono.data.tweak, prop.data.tweak);
+        // egui keeps the first font given a name, however moved.
+        assert_ne!(mono.name, prop.name);
+    }
+}

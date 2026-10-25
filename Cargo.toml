@@ -8,7 +8,9 @@ eframe = { version = "0.37", default-features = false, features = ["wgpu", "wayl
 # Only for its Wayland clipboard: eframe's "clipboard" feature would also
 # build arboard. Must be the egui-winit that eframe uses; src/app.rs checks.
 egui-winit = { version = "0.37", default-features = false, features = ["smithay-clipboard"] }
+egui_system_font_provider = "0.37"
 glam = "0.33"
+skrifa = "0.44"
 mupdf = { version = "0.8", default-features = false, features = ["base14-fonts"] }
 
 [features]

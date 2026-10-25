@@ -2,6 +2,7 @@
 //!
 //! All coordinates are MuPDF page coordinates in points (y grows downwards).
 
+use crate::annot::cjk;
 use crate::geom::{Rect, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -445,12 +446,14 @@ impl DocText {
         out
     }
 
-    /// Case-insensitive search for `needle`, starting after (or before) `from`.
-    /// Matches may span line breaks within a page, which read as a space, or
-    /// as nothing after a hyphen. Wraps around the document. Like Vim, with
-    /// 'c' in its default 'cpoptions', it goes only to the matches shown.
+    /// Case-insensitive search for `needle`, starting after (or before) `from`,
+    /// that finds full-width letters by their ASCII ones. Matches may span
+    /// line breaks within a page, which read as a space, as nothing after a
+    /// hyphen, or as either beside Chinese, Japanese or Korean. Wraps around
+    /// the document. Like Vim, with 'c' in its default 'cpoptions', it goes
+    /// only to the matches shown.
     pub fn search(&self, from: Pos, needle: &str, forward: bool) -> Option<(Pos, Pos)> {
-        let needle: Vec<char> = needle.to_lowercase().chars().collect();
+        let needle = folded(needle);
         if needle.is_empty() || self.pages.is_empty() {
             return None;
         }
@@ -479,14 +482,14 @@ impl DocText {
     /// `search` does. As Vim shows them, each starts after the end of the
     /// one before, so none overlap.
     pub fn matches(&self, page: usize, needle: &str) -> Vec<(Pos, Pos)> {
-        let needle: Vec<char> = needle.to_lowercase().chars().collect();
+        let needle = folded(needle);
         if needle.is_empty() {
             return vec![];
         }
         self.hits_on(page, &needle)
     }
 
-    /// Matches of a lowercased, non-empty `needle` on `page`, each
+    /// Matches of a folded, non-empty `needle` on `page`, each
     /// starting after the end of the one before.
     fn hits_on(&self, page: usize, needle: &[char]) -> Vec<(Pos, Pos)> {
         let Some(t) = self.page(page) else { return vec![] };
@@ -494,16 +497,21 @@ impl DocText {
         let mut chars: Vec<Flat> = Vec::with_capacity(t.glyphs.len());
         for (i, g) in t.glyphs.iter().enumerate() {
             if i > 0 && t.line_of[i] != t.line_of[i - 1] {
+                // As printed, not as folded: "（" is Japanese, and "－" no hyphen.
+                let prev = t.glyphs[i - 1].c;
                 match chars.last_mut() {
                     // Either hyphenated ("con-tinuous") or a real hyphen ("state-of-the-art").
-                    Some(last) if last.c == '-' => last.optional = true,
-                    Some(last) if !last.c.is_whitespace() && !g.c.is_whitespace() => {
-                        chars.push(Flat { c: ' ', glyph: i - 1, optional: false, line_break: true })
+                    Some(last) if prev == '-' => last.optional = true,
+                    Some(_) if !prev.is_whitespace() && !g.c.is_whitespace() => {
+                        // Chinese, Japanese and Korean run on to the next line,
+                        // but a search may have a space there.
+                        let optional = cjk(prev) || cjk(g.c);
+                        chars.push(Flat { c: ' ', glyph: i - 1, optional, line_break: true })
                     }
                     _ => {}
                 }
             }
-            chars.extend(g.c.to_lowercase().map(|c| Flat { c, glyph: i, optional: false, line_break: false }));
+            chars.extend(g.c.to_lowercase().map(|c| Flat { c: fold(c), glyph: i, optional: false, line_break: false }));
         }
         let mut hits: Vec<(Pos, Pos)> = Vec::new();
         for s in 0..chars.len() {
@@ -528,10 +536,26 @@ impl DocText {
 struct Flat {
     c: char,
     glyph: usize,
-    /// A hyphen before a line break, which a match may skip.
+    /// A hyphen before a line break, or the space of one between Chinese,
+    /// Japanese or Korean, which a match may skip.
     optional: bool,
     /// The space a line break reads as, put on the glyph before it.
     line_break: bool,
+}
+
+/// `needle` as it is matched: lowercase and folded.
+fn folded(needle: &str) -> Vec<char> {
+    needle.to_lowercase().chars().map(fold).collect()
+}
+
+/// Full-width letters, digits and signs as the ASCII ones, and the
+/// ideographic space as a space, so that a search finds either.
+fn fold(c: char) -> char {
+    match c {
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap(),
+        '\u{3000}' => ' ',
+        _ => c,
+    }
 }
 
 /// The end of a match of `needle` that continues at `chars[at]`.
@@ -664,6 +688,48 @@ mod tests {
         assert_eq!(d.search(p(0, 0), " the", true), Some((p(0, 6), p(0, 8))));
         // A line break alone is no match, as no glyph shows it.
         assert_eq!(d.matches(0, " "), [(p(0, 3), p(0, 3)), (p(0, 9), p(0, 9))]);
+    }
+
+    #[test]
+    fn chinese_japanese_and_korean_run_on_to_the_next_line() {
+        let lines = ["操作を前提", "としており", "한국어 문", "단", "end", "next", "PDF", "を開く", "PDF"];
+        let d = DocText { pages: vec![Some(page(&lines))], ..Default::default() };
+        assert_eq!(d.matches(0, "前提として"), [(p(0, 3), p(0, 7))]);
+        // With a space where the line breaks, too.
+        assert_eq!(d.matches(0, "前提 として"), [(p(0, 3), p(0, 7))]);
+        assert_eq!(d.matches(0, "문단"), [(p(0, 14), p(0, 15))]);
+        // Others still read a space there.
+        assert_eq!(d.matches(0, "endnext"), []);
+        assert_eq!(d.search(p(0, 0), "end next", true), Some((p(0, 16), p(0, 22))));
+        // Either side of the line break will do.
+        assert_eq!(d.matches(0, "pdfを開くpdf"), [(p(0, 23), p(0, 31))]);
+    }
+
+    #[test]
+    fn spaces_at_line_breaks_are_not_doubled() {
+        // MuPDF gives a full-width space, such as one starting a paragraph, as a space.
+        let d = DocText { pages: vec![Some(page(&["前提 ", "として", "前提", " として"]))], ..Default::default() };
+        assert_eq!(d.matches(0, "前提 として"), [(p(0, 0), p(0, 5)), (p(0, 6), p(0, 11))]);
+        assert_eq!(d.matches(0, "前提  として"), []);
+    }
+
+    #[test]
+    fn full_width_letters_match_ascii_ones() {
+        let d = DocText { pages: vec![Some(page(&["ＰＤＦ　ビューア", "a PDF"]))], ..Default::default() };
+        assert_eq!(d.matches(0, "pdf"), [(p(0, 0), p(0, 2)), (p(0, 10), p(0, 12))]);
+        assert_eq!(d.matches(0, "ＰＤＦ ビ"), [(p(0, 0), p(0, 4))]);
+        // As typed through an input method, though MuPDF gives a space.
+        assert_eq!(d.matches(0, "ａ　ｐｄｆ"), [(p(0, 8), p(0, 12))]);
+    }
+
+    #[test]
+    fn full_width_signs_run_on_to_the_next_line() {
+        // As the Japanese they are, not the ASCII they are found by.
+        let d = DocText { pages: vec![Some(page(&["文献（", "Smith", "番号０２０８－", "１９９７"]))], ..Default::default() };
+        assert_eq!(d.matches(0, "（smith"), [(p(0, 2), p(0, 7))]);
+        // Nor is "－" a hyphen there.
+        assert_eq!(d.matches(0, "０２０８－ １９９７"), [(p(0, 10), p(0, 18))]);
+        assert_eq!(d.matches(0, "０２０８１９９７"), []);
     }
 
     #[test]

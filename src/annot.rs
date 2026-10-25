@@ -36,6 +36,24 @@ const HELVETICA: [u16; 95] = [
     556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
 ];
 
+/// Whether `c` is Chinese, Japanese or Korean. The blocks are wider than
+/// those scripts, but Helvetica lacks every letter in them.
+pub fn cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x2EA..=0x2EB // Bopomofo tone marks
+        | 0x1100..=0x11FF // Hangul Jamo
+        | 0x2E80..=0xA4CF // CJK radicals to Yi
+        | 0xA960..=0xA97F // Hangul Jamo Extended-A
+        | 0xAC00..=0xD7FF // Hangul syllables, Hangul Jamo Extended-B
+        | 0xF900..=0xFAFF // CJK compatibility ideographs
+        | 0xFF00..=0xFFEF // halfwidth and fullwidth forms
+        | 0x16FE0..=0x16FFF // ideographic symbols
+        | 0x1AFF0..=0x1B2FF // kana supplements and Nushu
+        | 0x1F200..=0x1F2FF // enclosed ideographs
+        | 0x20000..=0x3FFFF // the ideographic planes
+    )
+}
+
 /// Width of a line of note text relative to the font size: in the UI or
 /// in the PDF, whichever is wider. Other characters count as 1, as wide as
 /// the widest ones Helvetica has.
