@@ -220,6 +220,15 @@ impl Editor {
                 self.help_key(k);
             }
         }
+        // A selection is of text that reads on, not across a hidden page.
+        if self.selecting().is_some() {
+            let (a, b) = self.selection();
+            if self.text.hidden_between(a, b) {
+                self.cursor = before.0;
+                self.message = "a page between is hidden".into();
+                self.follow_cursor();
+            }
+        }
         if (self.cursor, self.mode, self.view.zoom) != before {
             self.changed();
         }
@@ -1394,6 +1403,26 @@ mod tests {
         assert_eq!(e.cursor, Pos { page: 0, idx: 0 });
         keys(&mut e, ":layout v\n");
         assert!(e.view.laid_out(1) && e.text.is_valid(Pos { page: 1, idx: 0 }));
+    }
+
+    #[test]
+    fn selections_stop_short_of_hidden_pages() {
+        let mut e = editor_pages(&[true, true, true, true]);
+        keys(&mut e, ":layout 1 3 | 4\nvJ");
+        let first = Pos { page: 0, idx: 0 };
+        assert_eq!((e.cursor, e.message.as_str()), (first, "a page between is hidden"));
+        e.key(Key::Ctrl('w'));
+        keys(&mut e, "l");
+        assert_eq!(e.cursor, first);
+        keys(&mut e, "/second\n");
+        keys(&mut e, "/alpha\n");
+        assert_eq!(e.cursor, first);
+        keys(&mut e, "G");
+        assert_eq!(e.cursor, first);
+        // Across pages shown one after the other, it reads on.
+        let effects = keys(&mut e, "\x1bggJvJ$y");
+        let Some(Effect::Yank(text)) = effects.last() else { panic!("{effects:?}") };
+        assert_eq!(text, "alpha beta gamma delta epsilon alpha beta gamma");
     }
 
     #[test]

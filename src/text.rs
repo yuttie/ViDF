@@ -125,6 +125,12 @@ impl DocText {
         self.hidden.get(page) == Some(&true)
     }
 
+    /// Whether a page from `a` to `b` is hidden, so that text between
+    /// them does not read on.
+    pub fn hidden_between(&self, a: Pos, b: Pos) -> bool {
+        (a.page.min(b.page)..=a.page.max(b.page)).any(|p| self.is_hidden(p))
+    }
+
     pub fn page(&self, page: usize) -> Option<&PageText> {
         if self.is_hidden(page) {
             return None;
@@ -602,6 +608,7 @@ mod tests {
         assert_eq!(d.line_down(last, 0.0), last);
         assert_eq!(d.line_up(p(2, 3), 0.0), p(2, 3));
         assert_eq!((d.block_fwd(last), d.block_back(p(2, 0))), (last, p(2, 0)));
+        assert!(d.hidden_between(p(0, 0), p(2, 0)) && !d.hidden_between(p(2, 0), p(2, 3)));
         // Gone to, though, and searched past.
         assert_eq!((d.first_from(1), d.last_until(1)), (Some(p(2, 0)), Some(last)));
         assert_eq!(d.search(p(0, 0), "hidden", true), None);
