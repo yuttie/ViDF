@@ -41,8 +41,9 @@ impl View {
         let mut v = View { pages, zoom: 1.0, size, ..Default::default() };
         v.set_layout(layout);
         v.fit_layout_width();
-        // At the top left.
-        v.center = (v.size / 2.0 - PAGE_GAP * v.zoom) * Vec2::new(1.0, -1.0) - Vec2::new(v.extent.x * v.zoom / 2.0, 0.0);
+        // At the top left, as far in from the left as fitting the width
+        // leaves, so that the layout is centred across the screen.
+        v.center = Vec2::new(v.size.x / 2.0 - PAGE_GAP - v.extent.x * v.zoom / 2.0, PAGE_GAP * v.zoom - v.size.y / 2.0);
         v.clamp();
         v
     }
@@ -486,6 +487,23 @@ mod tests {
         assert!((v.zoom - 1.0).abs() < 1e-6);
         assert!(v.viewport().max.y > v.page_top(0));
         assert_eq!(v.current_page(), 0);
+    }
+
+    /// As `view`, in a window three times as wide as a page and the gaps
+    /// beside it, so at a zoom of 3.
+    fn wide_view() -> View {
+        let page = PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+        View::new(vec![page; 3], Vec2::new(1824.0, 600.0))
+    }
+
+    #[test]
+    fn opens_with_the_page_centred_at_any_zoom() {
+        let v = wide_view();
+        assert!((v.zoom - 3.0).abs() < 1e-6);
+        let (page, view) = (v.page_rect(0), v.viewport());
+        assert!((page.min.x - view.min.x - PAGE_GAP).abs() < 1e-3, "{page:?} {view:?}");
+        assert!((view.max.x - page.max.x - PAGE_GAP).abs() < 1e-3, "{page:?} {view:?}");
+        assert!((view.max.y - v.page_top(0) - PAGE_GAP * v.zoom).abs() < 1e-3);
     }
 
     #[test]
