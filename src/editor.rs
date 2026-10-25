@@ -352,6 +352,7 @@ impl Editor {
             Key::Char('n') | Key::Char('N') => {
                 let Some((needle, fwd)) = self.last_search.clone() else {
                     self.message = "no previous search".into();
+                    self.count = None;
                     return true;
                 };
                 self.search(&needle, fwd == (k == Key::Char('n')));
@@ -1658,6 +1659,18 @@ mod tests {
         keys(&mut e, "wwvea");
         keys(&mut e, "ggv]a");
         assert_eq!((e.mode, e.anchor, e.cursor.idx), (Mode::Visual { line: false }, Pos { page: 0, idx: 0 }, 11));
+    }
+
+    #[test]
+    fn a_count_ends_with_a_search_never_made() {
+        for start in ["", "v"] {
+            let mut e = editor();
+            keys(&mut e, start);
+            keys(&mut e, "3n");
+            assert_eq!(e.message, "no previous search", "{start:?}");
+            keys(&mut e, "w");
+            assert_eq!(e.cursor, Pos { page: 0, idx: 6 }, "{start:?}");
+        }
     }
 
     #[test]
