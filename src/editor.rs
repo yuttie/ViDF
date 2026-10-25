@@ -1140,7 +1140,7 @@ impl Editor {
             .filter(|(_, a)| a.page == p.page)
             .filter(|(_, a)| match &a.kind {
                 AnnotKind::Highlight { quads } => quads.iter().any(|q| q.bbox().contains(c)),
-                AnnotKind::Note { at, text, size } => {
+                AnnotKind::Note { at, text, size, .. } => {
                     // A note sits below the glyph it was attached to.
                     let mut r = note_rect(*at, text, *size);
                     r.min.y -= size * 1.5;
@@ -1359,7 +1359,7 @@ impl Editor {
             None if text.is_empty() => {}
             None => {
                 self.snapshot();
-                self.annots.push(Annot { page, color, kind: AnnotKind::Note { at, text, size: NOTE_SIZE } });
+                self.annots.push(Annot { page, color, kind: AnnotKind::Note { at, text, size: NOTE_SIZE, anchor: None } });
             }
         }
         self.changed();
@@ -1770,7 +1770,7 @@ impl Editor {
                     }
                 }
                 // A note may reach past the bottom of its page.
-                AnnotKind::Note { at, text, size } if shows(a.page, note_rect(*at, text, *size)) => {
+                AnnotKind::Note { at, text, size, .. } if shows(a.page, note_rect(*at, text, *size)) => {
                     note_shapes(&mut out, a.page, *at, text, *size, a.color)
                 }
                 _ => {}
@@ -2871,7 +2871,7 @@ mod tests {
         let quad = Quad { ul: v(50.0, 100.0), ur: v(90.0, 100.0), ll: v(50.0, 110.0), lr: v(90.0, 110.0) };
         let highlight = |page| Annot { page, color: [1.0, 0.9, 0.2], kind: AnnotKind::Highlight { quads: vec![quad] } };
         let note = |page, y| {
-            let kind = AnnotKind::Note { at: v(50.0, y), text: "a\nb\nc\nd\ne".into(), size: NOTE_SIZE };
+            let kind = AnnotKind::Note { at: v(50.0, y), text: "a\nb\nc\nd\ne".into(), size: NOTE_SIZE, anchor: None };
             Annot { page, color: [0.0; 3], kind }
         };
         // The note on page 0 reaches past its bottom into page 1.

@@ -7,8 +7,9 @@ use crate::text::Quad;
 #[derive(Clone, Debug, PartialEq)]
 pub enum AnnotKind {
     Highlight { quads: Vec<Quad> },
-    /// Free text whose top-left corner is at `at`.
-    Note { at: Vec2, text: String, size: f32 },
+    /// Free text whose top-left corner is at `at`, with a line to
+    /// `anchor`, the point in the text it is about, if it has one.
+    Note { at: Vec2, text: String, size: f32, anchor: Option<Vec2> },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -69,6 +70,12 @@ pub fn note_rect(at: Vec2, text: &str, size: f32) -> Rect {
     let w = width * size + 2.0 * NOTE_PADDING;
     let h = rows as f32 * size * LINE_HEIGHT + 2.0 * NOTE_PADDING;
     Rect::from_corners(at, at + Vec2::new(w, h))
+}
+
+/// The point on the edge of a note's `rect` nearest to its anchor, where
+/// the line from the anchor ends.
+pub fn leader_end(rect: Rect, anchor: Vec2) -> Vec2 {
+    anchor.clamp(rect.min, rect.max)
 }
 
 pub struct Swatch {

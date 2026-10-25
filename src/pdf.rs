@@ -16,10 +16,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::geom::Vec2;
 use mupdf::color::AnnotationColor;
-use mupdf::pdf::{PdfAnnotationType, PdfDocument, PdfObject, PdfWriteOptions};
+use mupdf::pdf::{Intent, PdfAnnotationType, PdfDocument, PdfObject, PdfWriteOptions};
 use mupdf::{Buffer, Colorspace, Matrix, TextPageFlags};
 
-use crate::annot::{cjk, note_rect, Annot, AnnotKind};
+use crate::annot::{cjk, leader_end, note_rect, Annot, AnnotKind};
 use crate::text::{Glyph, PageText, Quad};
 
 const BASE_KEY: &str = "ViDFBase";
@@ -162,7 +162,8 @@ fn load_annots(doc: &PdfDocument) -> Result<Vec<(Option<Base>, Annot)>, String> 
                     let size = da.as_ref().map_or(crate::annot::NOTE_SIZE, |d| d.size);
                     let color = from_annot_color(da.and_then(|d| d.color));
                     let at = Vec2::new(r.x0, r.y0);
-                    out.push((base, Annot { page, color, kind: AnnotKind::Note { at, text, size } }));
+                    let anchor = callout_start(&obj, &p.ctm().map_err(err)?)?;
+                    out.push((base, Annot { page, color, kind: AnnotKind::Note { at, text, size, anchor } }));
                 }
                 _ => {}
             }
@@ -272,8 +273,36 @@ pub fn extract_text(doc: &PdfDocument, page: usize) -> Result<PageText, String> 
     Ok(text)
 }
 
+/// Where the callout line of a FreeText starts, in page coordinates: the
+/// point that it is about.
+fn callout_start(annot: &PdfObject, ctm: &Matrix) -> Result<Option<Vec2>, String> {
+    let intent = annot.get_dict("IT").map_err(err)?.map(|it| it.as_name()).transpose().map_err(err)?;
+    let Some(cl) = annot.get_dict("CL").map_err(err)?.filter(|_| intent.as_deref() == Some(b"FreeTextCallout")) else {
+        return Ok(None);
+    };
+    let coord = |i| cl.get_array(i).ok().flatten().and_then(|v| v.as_float().ok());
+    let (Some(x), Some(y)) = (coord(0), coord(1)) else { return Ok(None) };
+    let (x, y) = ctm.transform_xy(x, y);
+    Ok(Some(Vec2::new(x, y)))
+}
+
+/// Draws a line from `anchor` to the edge of the note in `rect`, both in
+/// page coordinates, as the callout line of the FreeText `an`.
+fn set_callout(an: &mut mupdf::pdf::PdfAnnotation, page: &mupdf::pdf::PdfPage, doc: &PdfDocument, rect: crate::geom::Rect, anchor: Vec2) -> Result<(), String> {
+    let to_pdf = page.ctm().map_err(err)?.invert().ok_or("the page cannot be drawn")?;
+    let mut cl = doc.new_array().map_err(err)?;
+    for p in [anchor, leader_end(rect, anchor)] {
+        let (x, y) = to_pdf.transform_xy(p.x, p.y);
+        cl.array_push(PdfObject::new_real(x).map_err(err)?).map_err(err)?;
+        cl.array_push(PdfObject::new_real(y).map_err(err)?).map_err(err)?;
+    }
+    an.set_intent(Intent::FreetextCallout).map_err(err)?;
+    an.object().dict_put("CL", cl).map_err(err)
+}
+
 /// MuPDF ignores /IC for FreeText, so paint an opaque box under the text
 /// ourselves; it keeps the note readable over body text in any viewer.
+/// The box is the text's, without the callout line around it.
 fn fill_note_background(annot: &PdfObject) -> Result<(), String> {
     let missing = || "note has no appearance stream".to_string();
     let ap = annot.get_dict("AP").map_err(err)?.ok_or_else(missing)?;
@@ -282,6 +311,12 @@ fn fill_note_background(annot: &PdfObject) -> Result<(), String> {
     let mut b = [0.0; 4];
     for (i, v) in b.iter_mut().enumerate() {
         *v = bbox.get_array(i as i32).map_err(err)?.ok_or_else(missing)?.as_float().map_err(err)?;
+    }
+    if let Some(rd) = annot.get_dict("RD").map_err(err)? {
+        for (i, v) in b.iter_mut().enumerate() {
+            let d = rd.get_array(i as i32).map_err(err)?.ok_or_else(missing)?.as_float().map_err(err)?;
+            *v += if i < 2 { d } else { -d };
+        }
     }
     let [r, g, bl] = NOTE_FILL;
     let fill = format!("q {r} {g} {bl} rg {} {} {} {} re f Q\n", b[0], b[1], b[2] - b[0], b[3] - b[1]);
@@ -346,7 +381,7 @@ fn with_annots(base: &[u8], annots: &[Annot]) -> Result<Vec<u8>, String> {
                 an.set_quad_points(quads.iter().map(to_mupdf_quad).collect::<Vec<_>>()).map_err(err)?;
                 an
             }
-            AnnotKind::Note { at, text, size } => {
+            AnnotKind::Note { at, text, size, anchor } => {
                 let mut an = page.create_annotation(PdfAnnotationType::FreeText).map_err(err)?;
                 let r = note_rect(*at, text, *size);
                 an.set_rect(mupdf::Rect::new(r.min.x, r.min.y, r.max.x, r.max.y)).map_err(err)?;
@@ -354,8 +389,11 @@ fn with_annots(base: &[u8], annots: &[Annot]) -> Result<Vec<u8>, String> {
                 an.set_contents(&drawable(text)).map_err(err)?;
                 an.set_default_appearance(NOTE_FONT, *size, Some(rgb(a.color))).map_err(err)?;
                 an.set_border_width(0.0).map_err(err)?;
-                // MuPDF adds a callout line when the rect is set; notes have none.
-                an.object().dict_delete("CL").map_err(err)?;
+                // MuPDF adds a callout line from nowhere when the rect is set.
+                match anchor {
+                    Some(anchor) => set_callout(&mut an, page, &doc, r, *anchor)?,
+                    None => an.object().dict_delete("CL").map_err(err)?,
+                }
                 an
             }
         };
@@ -479,7 +517,7 @@ mod tests {
         Annot {
             page: 0,
             color: [0.8, 0.1, 0.1],
-            kind: AnnotKind::Note { at: Vec2::new(50.0, 60.0), text: text.into(), size: 9.0 },
+            kind: AnnotKind::Note { at: Vec2::new(50.0, 60.0), text: text.into(), size: 9.0, anchor: None },
         }
     }
 
@@ -568,6 +606,30 @@ mod tests {
         let drawn = "see ··· and ···, ×·next";
         assert!(shown.contains(drawn), "{drawn:?} not drawn; got {:?}", &shown[shown.len().saturating_sub(80)..]);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn notes_keep_a_line_to_their_anchor() {
+        let base = classic_pdf(0);
+        let anchor = Vec2::new(40.0, 180.0);
+        let kind = AnnotKind::Note { at: Vec2::new(200.0, 150.0), text: "why?".into(), size: 9.0, anchor: Some(anchor) };
+        let annots = [Annot { page: 0, color: [0.8, 0.1, 0.1], kind }];
+        let out = with_annots(&base, &annots).unwrap();
+        let doc = PdfDocument::from_bytes(&out).unwrap();
+        assert_eq!(own_update(&doc, &out).unwrap().1, annots);
+        // Drawn by MuPDF as by other viewers, from the anchor to the note,
+        // whose box alone is filled. With no border, the line is a hairline.
+        let scale = 4.0;
+        let (w, _, px) = render(&doc, 0, scale, |p| p).unwrap();
+        let at = |x: f32, y: f32| px[(y * scale) as usize * w as usize + (x * scale) as usize];
+        let rect = note_rect(Vec2::new(200.0, 150.0), "why?", 9.0);
+        let end = leader_end(rect, anchor);
+        let mid = (anchor + end) / 2.0;
+        let near = (-2..=2).flat_map(|dx| (-2..=2).map(move |dy| (dx as f32 / scale, dy as f32 / scale)));
+        assert!(near.map(|(dx, dy)| at(mid.x + dx, mid.y + dy)).any(|p| p[1] < 230), "no line at {mid}");
+        assert_eq!(at(mid.x, mid.y - 10.0), [255; 3]);
+        // Past the end of the text.
+        assert_eq!(at(rect.max.x - 1.0, rect.max.y - 1.0)[2], (NOTE_FILL[2] * 255.0).round() as u8);
     }
 
     #[test]

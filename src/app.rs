@@ -1388,7 +1388,7 @@ mod tests {
             crate::text::Quad { ul: p(50.0, y), ur: p(90.0, y), ll: p(50.0, y + 10.0), lr: p(90.0, y + 10.0) }
         };
         let highlight = |y| Annot { page: 0, color: [1.0, 0.9, 0.2], kind: AnnotKind::Highlight { quads: vec![quad(y)] } };
-        let note = AnnotKind::Note { at: Vec2::new(60.0, 105.0), text: "hi".into(), size: NOTE_SIZE };
+        let note = AnnotKind::Note { at: Vec2::new(60.0, 105.0), text: "hi".into(), size: NOTE_SIZE, anchor: None };
         // A note listed between highlights still goes over both.
         let annots = vec![highlight(100.0), Annot { page: 0, color: [0.0; 3], kind: note }, highlight(110.0)];
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
@@ -1435,7 +1435,7 @@ mod tests {
         // out at.
         use crate::annot::{Annot, AnnotKind, NOTE_SIZE};
         let mut v = viewer();
-        let note = AnnotKind::Note { at: Vec2::new(60.0, 105.0), text: "hi".into(), size: NOTE_SIZE };
+        let note = AnnotKind::Note { at: Vec2::new(60.0, 105.0), text: "hi".into(), size: NOTE_SIZE, anchor: None };
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
         v.ed.open(vec![page], vec![Annot { page: 0, color: [0.0; 3], kind: note }], Vec2::new(800.0, 600.0));
         let ctx = egui::Context::default();
