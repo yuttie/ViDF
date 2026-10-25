@@ -2,6 +2,7 @@
 //!
 //! All coordinates are MuPDF page coordinates in points (y grows downwards).
 
+use crate::annot::cjk;
 use crate::geom::{Rect, Vec2};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -450,7 +451,7 @@ impl DocText {
     /// as nothing after a hyphen. Wraps around the document. Like Vim, with
     /// 'c' in its default 'cpoptions', it goes only to the matches shown.
     pub fn search(&self, from: Pos, needle: &str, forward: bool) -> Option<(Pos, Pos)> {
-        let needle: Vec<char> = needle.to_lowercase().chars().collect();
+        let needle = folded(needle);
         if needle.is_empty() || self.pages.is_empty() {
             return None;
         }
@@ -479,7 +480,7 @@ impl DocText {
     /// `search` does. As Vim shows them, each starts after the end of the
     /// one before, so none overlap.
     pub fn matches(&self, page: usize, needle: &str) -> Vec<(Pos, Pos)> {
-        let needle: Vec<char> = needle.to_lowercase().chars().collect();
+        let needle = folded(needle);
         if needle.is_empty() {
             return vec![];
         }
@@ -497,6 +498,11 @@ impl DocText {
                 match chars.last_mut() {
                     // Either hyphenated ("con-tinuous") or a real hyphen ("state-of-the-art").
                     Some(last) if last.c == '-' => last.optional = true,
+                    // Chinese, Japanese and Korean run on to the next line,
+                    // but a search may have a space there.
+                    Some(last) if cjk(last.c) || cjk(g.c) => {
+                        chars.push(Flat { c: ' ', glyph: i - 1, optional: true, line_break: true })
+                    }
                     Some(last) if !last.c.is_whitespace() && !g.c.is_whitespace() => {
                         chars.push(Flat { c: ' ', glyph: i - 1, optional: false, line_break: true })
                     }
@@ -528,10 +534,16 @@ impl DocText {
 struct Flat {
     c: char,
     glyph: usize,
-    /// A hyphen before a line break, which a match may skip.
+    /// A hyphen before a line break, or the space of one between Chinese,
+    /// Japanese or Korean, which a match may skip.
     optional: bool,
     /// The space a line break reads as, put on the glyph before it.
     line_break: bool,
+}
+
+/// `needle` as it is matched: lowercase.
+fn folded(needle: &str) -> Vec<char> {
+    needle.to_lowercase().chars().collect()
 }
 
 /// The end of a match of `needle` that continues at `chars[at]`.
@@ -664,6 +676,18 @@ mod tests {
         assert_eq!(d.search(p(0, 0), " the", true), Some((p(0, 6), p(0, 8))));
         // A line break alone is no match, as no glyph shows it.
         assert_eq!(d.matches(0, " "), [(p(0, 3), p(0, 3)), (p(0, 9), p(0, 9))]);
+    }
+
+    #[test]
+    fn chinese_japanese_and_korean_run_on_to_the_next_line() {
+        let d = DocText { pages: vec![Some(page(&["操作を前提", "としており", "한국어 문", "단", "end", "next"]))], ..Default::default() };
+        assert_eq!(d.matches(0, "前提として"), [(p(0, 3), p(0, 7))]);
+        // With a space where the line breaks, too.
+        assert_eq!(d.matches(0, "前提 として"), [(p(0, 3), p(0, 7))]);
+        assert_eq!(d.matches(0, "문단"), [(p(0, 14), p(0, 15))]);
+        // Others still read a space there.
+        assert_eq!(d.matches(0, "endnext"), []);
+        assert_eq!(d.search(p(0, 0), "end next", true), Some((p(0, 16), p(0, 22))));
     }
 
     #[test]
