@@ -19,6 +19,9 @@ const GLIDE_LANDS: f32 = 0.25;
 /// shutter open half the frame.
 const SHUTTER: f32 = 0.5;
 
+/// The corners of a quad, in world positions.
+type Corners = [Vec2; 4];
+
 #[derive(Default)]
 pub struct View {
     pub pages: Vec<PageInfo>,
@@ -28,6 +31,9 @@ pub struct View {
     /// size of the layout.
     at: Vec<Option<Vec2>>,
     extent: Vec2,
+    /// Bumped each time the pages are laid out, after which world
+    /// positions are of other places.
+    layouts: u64,
     pub zoom: f32,
     /// World position at the centre of the viewport.
     pub center: Vec2,
@@ -57,6 +63,7 @@ impl View {
         let sizes: Vec<_> = self.pages.iter().map(|p| p.size).collect();
         (self.at, self.extent) = layout.place(&sizes, PAGE_GAP);
         self.layout = layout;
+        self.layouts += 1;
         self.clamp();
     }
 
@@ -300,27 +307,27 @@ impl Drawn {
 #[derive(Default)]
 pub struct Glide {
     /// How far the centre drawn is from the view's, the scale drawn at,
-    /// and the centre, zoom and size of the view it was drawn for; none
-    /// before the first frame. The offset is kept apart from the centre,
-    /// which far down a long document is too coarse to hold it to a
-    /// quarter of a pixel.
-    shown: Option<(Vec2, f32, Vec2, f32, Vec2)>,
+    /// and the centre, zoom, size and layout of the view it was drawn
+    /// for; none before the first frame. The offset is kept apart from
+    /// the centre, which far down a long document is too coarse to hold
+    /// it to a quarter of a pixel.
+    shown: Option<(Vec2, f32, Vec2, f32, Vec2, u64)>,
     /// How the viewport was drawn as the shutter opened this frame.
     trail: Option<Drawn>,
 }
 
 impl Glide {
     /// Moves the viewport drawn `dt` seconds on towards `view` and returns
-    /// it. A change of size lands at once, as the centre drawn would mean
-    /// another place. A glide starts at most twice or half the zoom away,
-    /// and at most a screen away, less where drawn smaller, so that the
-    /// viewport drawn reaches at most a screen past the view's, as far as
-    /// pages are rendered ahead of it: every page it passes is rendered or
-    /// being rendered.
+    /// it. A change of size or layout lands at once, as the centre drawn
+    /// would mean another place. A glide starts at most twice or half the
+    /// zoom away, and at most a screen away, less where drawn smaller, so
+    /// that the viewport drawn reaches at most a screen past the view's,
+    /// as far as pages are rendered ahead of it: every page it passes is
+    /// rendered or being rendered.
     pub fn step(&mut self, view: &View, dt: f32) -> Drawn {
         let decay = (-dt / GLIDE_TIME).exp();
         let (from, off, scale) = match self.shown {
-            Some((off, scale, center, zoom, size)) if size == view.size => {
+            Some((off, scale, center, zoom, size, layouts)) if size == view.size && layouts == view.layouts => {
                 // The centre drawn, in world positions at the view's zoom.
                 let ratio = view.zoom / zoom;
                 let from_scale = (scale / ratio).clamp(0.5, 2.0);
@@ -335,7 +342,7 @@ impl Glide {
             }
             _ => ((Vec2::ZERO, 1.0), Vec2::ZERO, 1.0),
         };
-        self.shown = Some((off, scale, view.center, view.zoom, view.size));
+        self.shown = Some((off, scale, view.center, view.zoom, view.size, view.layouts));
         let drawn = Drawn { center: view.center + off, scale };
         let from = Drawn { center: view.center + from.0, scale: from.1 };
         self.trail = Some(drawn).filter(|&d| d != from).map(|d| d.lerp(from, SHUTTER));
@@ -352,7 +359,7 @@ impl Glide {
     /// as it landed, so that a sharp frame follows.
     pub fn moving(&self, view: &View) -> bool {
         self.trail.is_some()
-            || self.shown.is_some_and(|(off, scale, center, zoom, _)| {
+            || self.shown.is_some_and(|(off, scale, center, zoom, ..)| {
                 off != Vec2::ZERO || scale != 1.0 || center != view.center || zoom != view.zoom
             })
     }
@@ -364,9 +371,9 @@ impl Glide {
 #[derive(Default)]
 pub struct CursorTrail {
     /// How far each corner of the end of the trail is from the cursor's,
-    /// and the cursor's corners and the zoom and size of the view it was
-    /// drawn for; none while no cursor is shown.
-    shown: Option<([Vec2; 4], [Vec2; 4], f32, Vec2)>,
+    /// and the cursor's corners and the zoom, size and layout of the view
+    /// it was drawn for; none while no cursor is shown.
+    shown: Option<(Corners, Corners, f32, Vec2, u64)>,
     /// Whether a trail was drawn this frame.
     trailed: bool,
 }
@@ -375,8 +382,8 @@ impl CursorTrail {
     /// Moves the end of the trail `dt` seconds on towards `cursor`, in
     /// world positions, and returns where it was drawn from this frame,
     /// so that the trail first reaches back to where the cursor was; none
-    /// once it is in the cursor. A cursor shown again, or a change of zoom
-    /// or size, leaves no trail, and a trail reaches at most a screen
+    /// once it is in the cursor. A cursor shown again, or a change of
+    /// zoom, size or layout, leaves no trail, and a trail reaches at most a screen
     /// back, as far as a glide of the view starts.
     pub fn step(&mut self, view: &View, cursor: Option<[Vec2; 4]>, dt: f32) -> Option<[Vec2; 4]> {
         let Some(to) = cursor else {
@@ -385,7 +392,7 @@ impl CursorTrail {
             return None;
         };
         let from = match self.shown {
-            Some((off, at, zoom, size)) if zoom == view.zoom && size == view.size => {
+            Some((off, at, zoom, size, layouts)) if zoom == view.zoom && size == view.size && layouts == view.layouts => {
                 std::array::from_fn(|i| (off[i] + (at[i] - to[i])).clamp(-view.size, view.size))
             }
             _ => [Vec2::ZERO; 4],
@@ -394,7 +401,7 @@ impl CursorTrail {
         if off.iter().all(|o| o.abs().max_element() < GLIDE_LANDS) {
             off = [Vec2::ZERO; 4];
         }
-        self.shown = Some((off, to, view.zoom, view.size));
+        self.shown = Some((off, to, view.zoom, view.size, view.layouts));
         self.trailed = from != [Vec2::ZERO; 4];
         self.trailed.then(|| std::array::from_fn(|i| to[i] + from[i]))
     }
@@ -826,6 +833,22 @@ mod tests {
         g.step(&v, corners(&v, 50.0, 100.0), 0.0);
         assert_eq!(g.step(&v, None, 0.016), None);
         assert_eq!(g.step(&v, corners(&v, 50.0, 300.0), 0.016), None);
+    }
+
+    #[test]
+    fn a_new_layout_lands_at_once() {
+        // World positions are of other places then, so neither the view nor
+        // the cursor goes there from where it was.
+        let mut v = view();
+        let (mut g, mut c) = (Glide::default(), CursorTrail::default());
+        g.step(&v, 0.0);
+        c.step(&v, corners(&v, 50.0, 100.0), 0.0);
+        v.set_layout(Layout::horizontal(3));
+        v.scroll(Vec2::new(300.0, -200.0));
+        let d = g.step(&v, 0.016);
+        assert_eq!((d, g.trail(d)), (Drawn::still(v.center), Drawn::still(v.center)));
+        assert!(!g.moving(&v));
+        assert_eq!(c.step(&v, corners(&v, 50.0, 300.0), 0.016), None);
     }
 
     #[test]
