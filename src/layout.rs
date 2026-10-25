@@ -35,9 +35,10 @@ impl Layout {
     }
 
     /// The centre x and the top of each page, in points from the middle
-    /// of the top edge of what is laid out, and the size of that, for
-    /// pages of `sizes` with `gap` points between the rows and columns.
-    pub fn place(&self, sizes: &[Vec2], gap: f32) -> (Vec<Vec2>, Vec2) {
+    /// of the top edge of what is laid out, none for pages left out, and
+    /// the size of that, for pages of `sizes` with `gap` points between
+    /// the rows and columns.
+    pub fn place(&self, sizes: &[Vec2], gap: f32) -> (Vec<Option<Vec2>>, Vec2) {
         let size = |cell: &Option<usize>| cell.map_or(Vec2::ZERO, |p| sizes[p]);
         let n = self.width();
         let mut widths = vec![0.0f32; n];
@@ -54,12 +55,12 @@ impl Layout {
             lefts.push(x);
             x += w + gap;
         }
-        let mut at = vec![Vec2::ZERO; sizes.len()];
+        let mut at = vec![None; sizes.len()];
         let mut y = 0.0;
         for row in &self.rows {
             for (c, cell) in row.iter().enumerate() {
                 if let Some(p) = *cell {
-                    at[p] = Vec2::new(lefts[c] + widths[c] / 2.0, y);
+                    at[p] = Some(Vec2::new(lefts[c] + widths[c] / 2.0, y));
                 }
             }
             y += row.iter().map(|c| size(c).y).fold(0.0, f32::max) + gap;
@@ -76,7 +77,7 @@ mod tests {
     fn vertical_stacks_pages_centred() {
         let sizes = [Vec2::new(600.0, 800.0), Vec2::new(400.0, 300.0)];
         let (at, size) = Layout::vertical(2).place(&sizes, 10.0);
-        assert_eq!(at, vec![Vec2::new(0.0, 0.0), Vec2::new(0.0, 810.0)]);
+        assert_eq!(at, vec![Some(Vec2::new(0.0, 0.0)), Some(Vec2::new(0.0, 810.0))]);
         assert_eq!(size, Vec2::new(600.0, 1110.0));
     }
 
@@ -84,7 +85,7 @@ mod tests {
     fn horizontal_puts_pages_side_by_side() {
         let sizes = [Vec2::new(600.0, 800.0), Vec2::new(400.0, 300.0)];
         let (at, size) = Layout::horizontal(2).place(&sizes, 10.0);
-        assert_eq!(at, vec![Vec2::new(-205.0, 0.0), Vec2::new(305.0, 0.0)]);
+        assert_eq!(at, vec![Some(Vec2::new(-205.0, 0.0)), Some(Vec2::new(305.0, 0.0))]);
         assert_eq!(size, Vec2::new(1010.0, 800.0));
     }
 
@@ -94,7 +95,7 @@ mod tests {
         // 2
         let sizes = [Vec2::new(100.0, 100.0), Vec2::new(100.0, 50.0), Vec2::new(300.0, 100.0)];
         let (at, size) = Layout::columns(3, 2).place(&sizes, 10.0);
-        assert_eq!(at, vec![Vec2::new(-55.0, 0.0), Vec2::new(155.0, 0.0), Vec2::new(-55.0, 110.0)]);
+        assert_eq!(at, [(-55.0, 0.0), (155.0, 0.0), (-55.0, 110.0)].map(|(x, y)| Some(Vec2::new(x, y))).to_vec());
         assert_eq!(size, Vec2::new(410.0, 210.0));
     }
 

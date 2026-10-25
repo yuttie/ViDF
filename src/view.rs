@@ -24,8 +24,9 @@ pub struct View {
     pub pages: Vec<PageInfo>,
     layout: Layout,
     /// The centre x and the top of each page in points from the middle
-    /// of the top edge of the layout, and the size of the layout.
-    at: Vec<Vec2>,
+    /// of the top edge of the layout, none for pages left out, and the
+    /// size of the layout.
+    at: Vec<Option<Vec2>>,
     extent: Vec2,
     pub zoom: f32,
     /// World position at the centre of the viewport.
@@ -62,30 +63,60 @@ impl View {
         self.pages.is_empty()
     }
 
+    /// Whether `page` is in the layout rather than left out.
+    pub fn laid_out(&self, page: usize) -> bool {
+        self.at.get(page).is_some_and(Option::is_some)
+    }
+
+    /// The first page in the layout from `page` on, or the last before
+    /// it; `page` itself if none is.
+    pub fn nearest_laid_out(&self, page: usize) -> usize {
+        (page..self.pages.len()).chain((0..page).rev()).find(|&p| self.laid_out(p)).unwrap_or(page)
+    }
+
+    /// The pages in the layout `n` on from `page`, back if `n` is negative,
+    /// as far as there are.
+    pub fn laid_out_from(&self, page: usize, n: isize) -> usize {
+        let (k, laid_out) = (n.unsigned_abs(), |p: &usize| self.laid_out(*p));
+        let found = if n < 0 {
+            (0..page).rev().filter(laid_out).take(k).last()
+        } else {
+            (page + 1..self.pages.len()).filter(laid_out).take(k).last()
+        };
+        found.unwrap_or(page)
+    }
+
+    /// Where a page is, at the top of the layout if it is left out, so
+    /// that what is on it should be drawn only if `laid_out`.
+    fn at(&self, page: usize) -> Vec2 {
+        self.at[page].unwrap_or_default()
+    }
+
     pub fn to_world(&self, page: usize, p: Vec2) -> Vec2 {
         let info = &self.pages[page];
         let local = p - info.origin;
-        let at = self.at[page];
+        let at = self.at(page);
         Vec2::new((at.x + local.x - info.size.x / 2.0) * self.zoom, -(at.y + local.y) * self.zoom)
     }
 
     /// The point of `page` at world position `w`, which may be off the page.
     pub fn to_page(&self, page: usize, w: Vec2) -> Vec2 {
         let info = &self.pages[page];
-        let at = self.at[page];
+        let at = self.at(page);
         let local = Vec2::new(w.x / self.zoom - at.x + info.size.x / 2.0, -w.y / self.zoom - at.y);
         local + info.origin
     }
 
-    /// The page under world position `w` (the nearest one off the pages,
-    /// the first of those as near) and the point on it nearest to `w`.
+    /// The page laid out under world position `w` (the nearest one off
+    /// the pages, the first of those as near) and the point on it nearest
+    /// to `w`.
     pub fn from_world(&self, w: Vec2) -> Option<(usize, Vec2)> {
         let away = |page: usize| {
             let info = &self.pages[page];
             let p = self.to_page(page, w);
             (p - p.clamp(info.origin, info.origin + info.size)).length_squared()
         };
-        let page = (0..self.pages.len()).min_by(|&a, &b| away(a).total_cmp(&away(b)))?;
+        let page = (0..self.pages.len()).filter(|&p| self.laid_out(p)).min_by(|&a, &b| away(a).total_cmp(&away(b)))?;
         let info = &self.pages[page];
         Some((page, self.to_page(page, w).clamp(info.origin, info.origin + info.size)))
     }
@@ -105,7 +136,7 @@ impl View {
         Rect::from_center_size(self.center, self.size)
     }
 
-    /// Whether some of `page` is in the viewport.
+    /// Whether some of `page` is in the viewport; never if it is left out.
     pub fn shows(&self, page: usize) -> bool {
         let still = Drawn::still(self.center);
         self.shows_from(page, still, still)
@@ -116,7 +147,7 @@ impl View {
     /// further than at the two ends, as its centre moves evenly and its
     /// size changes by the same factor over each step of the way.
     pub fn shows_from(&self, page: usize, drawn: Drawn, trail: Drawn) -> bool {
-        self.shows_rect_from(self.page_rect(page), drawn, trail)
+        self.laid_out(page) && self.shows_rect_from(self.page_rect(page), drawn, trail)
     }
 
     /// Whether some of `r`, in world units, is in the viewport anywhere

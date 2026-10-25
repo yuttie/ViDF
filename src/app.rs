@@ -464,7 +464,7 @@ impl Viewer {
         let far = Rect::from_center_size(vp.center(), vp.size() * 5.0);
         for (page, pt) in self.pages.iter_mut().enumerate() {
             let r = view.page_rect(page);
-            let overlaps = |a: Rect| r.max.cmpge(a.min).all() && r.min.cmple(a.max).all();
+            let overlaps = |a: Rect| view.laid_out(page) && r.max.cmpge(a.min).all() && r.min.cmple(a.max).all();
             if overlaps(near) {
                 let info = &view.pages[page];
                 let scale = (view.zoom * dpr).min(MAX_TEXTURE / info.size.max_element());
@@ -517,7 +517,7 @@ impl Viewer {
             // are, so that the edges of pages blur on both sides.
             let (mut bare, background) = (egui::Mesh::default(), BACKGROUND.gamma_multiply(1.0 / (k + 1) as f32));
             let mut drawn_at = Vec::new();
-            for (page, pt) in self.pages.iter().enumerate() {
+            for (page, pt) in self.pages.iter().enumerate().filter(|&(page, _)| view.laid_out(page)) {
                 let r = view.page_rect(page);
                 let rect = egui::Rect::from_two_pos(to_screen(r.min), to_screen(r.max));
                 if !rect.intersects(area) {

@@ -114,10 +114,16 @@ fn class_of(c: char) -> Class {
 #[derive(Default)]
 pub struct DocText {
     pub pages: Vec<Option<PageText>>,
+    /// Pages left out of the layout, whose text is passed over as if
+    /// they had none.
+    pub hidden: Vec<bool>,
 }
 
 impl DocText {
     pub fn page(&self, page: usize) -> Option<&PageText> {
+        if self.hidden.get(page) == Some(&true) {
+            return None;
+        }
         self.pages.get(page)?.as_ref().filter(|t| !t.glyphs.is_empty())
     }
 
@@ -536,7 +542,8 @@ mod tests {
     }
 
     fn doc() -> DocText {
-        DocText { pages: vec![Some(page(&["foo bar,baz", "qux quux", "next block"])), None, Some(page(&["second"]))] }
+        let pages = vec![Some(page(&["foo bar,baz", "qux quux", "next block"])), None, Some(page(&["second"]))];
+        DocText { pages, ..Default::default() }
     }
 
     fn p(page: usize, idx: usize) -> Pos {
@@ -562,6 +569,18 @@ mod tests {
         assert_eq!(d.word_fwd(last), p(2, 0));
         assert_eq!(d.char_back(p(2, 0)), last);
         assert_eq!(d.line_down(p(0, 20), 0.0), p(2, 0));
+    }
+
+    #[test]
+    fn passes_over_hidden_pages() {
+        let mut d = doc();
+        d.pages[1] = Some(page(&["hidden"]));
+        d.hidden = vec![false, true, false];
+        let last = d.last_until(0).unwrap();
+        assert_eq!(d.word_fwd(last), p(2, 0));
+        assert_eq!(d.first_from(1), Some(p(2, 0)));
+        assert_eq!(d.last_until(1), Some(last));
+        assert_eq!(d.search(p(0, 0), "hidden", true), None);
     }
 
     #[test]
@@ -594,7 +613,7 @@ mod tests {
 
     #[test]
     fn search_joins_line_breaks() {
-        let d = DocText { pages: vec![Some(page(&["foo ", "bar con-", "tinuous state-of-the-", "art"]))] };
+        let d = DocText { pages: vec![Some(page(&["foo ", "bar con-", "tinuous state-of-the-", "art"]))], ..Default::default() };
         assert_eq!(d.search(p(0, 0), "foo bar", true), Some((p(0, 0), p(0, 6))));
         assert_eq!(d.search(p(0, 0), "continuous", true), Some((p(0, 8), p(0, 18))));
         assert_eq!(d.search(p(0, 0), "con- tinuous", true), None);
@@ -603,7 +622,7 @@ mod tests {
 
     #[test]
     fn matches_start_after_line_breaks() {
-        let d = DocText { pages: vec![Some(page(&["one of", "the end"]))] };
+        let d = DocText { pages: vec![Some(page(&["one of", "the end"]))], ..Default::default() };
         // On the next line, not on the "f" before the line break.
         assert_eq!(d.matches(0, " the"), [(p(0, 6), p(0, 8))]);
         assert_eq!(d.search(p(0, 0), " the", true), Some((p(0, 6), p(0, 8))));
@@ -613,7 +632,7 @@ mod tests {
 
     #[test]
     fn matches_do_not_overlap() {
-        let d = DocText { pages: vec![Some(page(&["a ... aaaa"]))] };
+        let d = DocText { pages: vec![Some(page(&["a ... aaaa"]))], ..Default::default() };
         assert_eq!(d.matches(0, ".."), [(p(0, 2), p(0, 3))]);
         assert_eq!(d.matches(0, "aa"), [(p(0, 6), p(0, 7)), (p(0, 8), p(0, 9))]);
         // Nor does the search go to one inside another, as in Vim.
@@ -632,7 +651,7 @@ mod tests {
         // "x²", as with a footnote marker at the end of a line.
         let mut t = PageText::default();
         t.push_line(0, [glyph('x', 0.0, 2.0, 10.0), glyph('2', 5.0, 0.0, 5.0)]);
-        let d = DocText { pages: vec![Some(t)] };
+        let d = DocText { pages: vec![Some(t)], ..Default::default() };
         let q = d.line_quads(p(0, 0), p(0, 1));
         assert_eq!(q[0].1, Quad { ul: v(0.0, 0.0), ur: v(10.0, 0.0), ll: v(0.0, 10.0), lr: v(10.0, 10.0) });
         // Text rotated to run down the page keeps its orientation.
