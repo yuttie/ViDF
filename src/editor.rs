@@ -91,8 +91,7 @@ pub struct Editor {
     insert: Option<(usize, Vec2)>,
     editing: Option<usize>,
     /// What the input method composes for the command line, shown after
-    /// its text, or for the letter `f`, `F`, `t` or `T` waits for, until
-    /// it comes as keys or is dropped.
+    /// its text until it comes as keys or is dropped.
     preedit: String,
     pub color: usize,
     pub message: String,
@@ -238,9 +237,8 @@ impl Editor {
                 self.help_key(k);
             }
         }
-        // What is composed is for the mode it was composed in, and for a
-        // letter to find, for the key it waits for.
-        if self.mode != before.1 || self.status_preedit().is_none() {
+        // What is composed is for the mode it was composed in.
+        if self.mode != before.1 {
             self.preedit.clear();
         }
         // A selection is of text that reads on, not across a hidden page.
@@ -999,10 +997,8 @@ impl Editor {
                 self.preview_search();
             }
             Mode::Normal | Mode::Visual { .. } => {
-                // Like a key that no command takes, it ends one begun, and
-                // with it what is composed for a letter to find.
+                // Like a key that no command takes, it ends one begun.
                 self.pending.clear();
-                self.preedit.clear();
                 self.count = None;
                 self.message = "paste into a note (i) or the command line (:)".into();
             }
@@ -1033,27 +1029,19 @@ impl Editor {
         self.changed();
     }
 
-    /// What the input method composes, for the command line or a letter
-    /// to find. It comes as keys once composed.
+    /// What the input method composes, for the command line. It comes
+    /// as keys once composed.
     pub fn compose(&mut self, text: &str) {
-        if self.status_preedit().is_some() && self.preedit != text {
+        if self.line_preedit().is_some() && self.preedit != text {
             self.preedit = text.to_owned();
             self.changed();
         }
     }
 
-    /// What the input method composes, at the end of the left of the
-    /// status: on the command line, and for the letter `f`, `F`, `t` or
-    /// `T` waits for, which in Chinese, Japanese or Korean no key types.
-    /// Elsewhere keys are commands.
-    pub fn status_preedit(&self) -> Option<&str> {
-        let line = matches!(self.mode, Mode::Command | Mode::Search { .. });
-        (line || self.awaits_letter()).then_some(self.preedit.as_str())
-    }
-
-    /// Whether the next key is the letter for `f`, `F`, `t` or `T` to find.
-    fn awaits_letter(&self) -> bool {
-        matches!(self.pending.as_str(), "f" | "F" | "t" | "T")
+    /// On the command line, what the input method composes for it, at
+    /// the end of the left of the status.
+    pub fn line_preedit(&self) -> Option<&str> {
+        matches!(self.mode, Mode::Command | Mode::Search { .. }).then_some(self.preedit.as_str())
     }
 
     fn start_line(&mut self, mode: Mode) {
@@ -1356,7 +1344,7 @@ impl Editor {
     }
 
     pub fn status(&self) -> (String, String) {
-        let mut left = match self.mode {
+        let left = match self.mode {
             Mode::Command => format!(":{}{}", self.line, self.preedit),
             Mode::Search { forward } => format!("{}{}{}", if forward { '/' } else { '?' }, self.line, self.preedit),
             _ if !self.message.is_empty() => self.message.clone(),
@@ -1366,14 +1354,6 @@ impl Editor {
             Mode::Insert => "-- INSERT -- (Esc to finish)".into(),
             Mode::Normal => String::new(),
         };
-        // A letter to find being composed goes after the mode, as what is
-        // composed on the command line goes after what is typed.
-        if self.awaits_letter() && !self.preedit.is_empty() {
-            if !left.is_empty() {
-                left.push(' ');
-            }
-            left.push_str(&self.preedit);
-        }
         let page = self.page();
         let pending = format!("{}{}", self.count.map(|c| c.to_string()).unwrap_or_default(), self.pending);
         let right = format!(
@@ -2465,11 +2445,11 @@ mod tests {
         let mut e = editor();
         // Only for the command line.
         e.compose("に");
-        assert_eq!(e.status_preedit(), None);
+        assert_eq!(e.line_preedit(), None);
         keys(&mut e, "/de");
         e.compose("ル");
         assert_eq!(e.status().0, "/deル");
-        assert_eq!(e.status_preedit(), Some("ル"));
+        assert_eq!(e.line_preedit(), Some("ル"));
         // Not searched for until it comes.
         assert_eq!(e.line, "de");
         e.compose("");
@@ -2478,35 +2458,9 @@ mod tests {
         // Dropped as the search runs.
         keys(&mut e, "\n");
         assert_eq!(e.cursor, Pos { page: 0, idx: 16 });
-        assert_eq!(e.status_preedit(), None);
+        assert_eq!(e.line_preedit(), None);
         keys(&mut e, ":");
         assert_eq!(e.status().0, ":");
-    }
-
-    #[test]
-    fn a_letter_to_find_shows_what_is_composed_until_it_comes() {
-        let mut e = editor_with(&[("前提（ＰＤＦ）", 50.0, 100.0)]);
-        keys(&mut e, "$");
-        e.compose("て");
-        assert_eq!(e.status_preedit(), None);
-        // Only while F waits for its letter.
-        keys(&mut e, "F");
-        e.compose("て");
-        assert_eq!((e.status().0.as_str(), e.status_preedit()), ("て", Some("て")));
-        e.compose("");
-        keys(&mut e, "提");
-        assert_eq!((e.cursor.idx, e.status_preedit()), (1, None));
-        // After the mode, in a selection; dropped as the find is left.
-        keys(&mut e, "vt");
-        e.compose("ぴ");
-        assert_eq!(e.status().0, "-- VISUAL -- ぴ");
-        keys(&mut e, "\x1bt");
-        assert_eq!((e.mode, e.status().0.as_str()), (Mode::Visual { line: false }, "-- VISUAL --"));
-        // So as a paste ends it, as a key would.
-        e.compose("ぴ");
-        e.paste("x");
-        keys(&mut e, "t");
-        assert_eq!(e.status().0, "-- VISUAL --");
     }
 
     #[test]
