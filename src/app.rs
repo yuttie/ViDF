@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui::{
     self, Align2, Color32, Event, FontId, Key as EguiKey, Pos2, Shape as EShape, Stroke, TextureHandle,
-    TextureOptions,
+    TextureOptions, emath::TSTransform, epaint::TextShape,
 };
 
 use crate::editor::{CURSOR, Editor, Effect, Key, Shape};
@@ -497,6 +497,16 @@ impl Viewer {
                 let done = std::mem::replace(&mut highlights, Highlights::times(samples as u32));
                 painter.add(done.shape(painter.clip_rect()));
             }
+            // Text is laid out once, at the view's zoom, and scaled each time:
+            // at a size of its own each time, egui would render its glyphs
+            // again at every size.
+            let galley = match shape {
+                Shape::Text { text, size, color: [r, g, b], .. } => {
+                    let (font, ink) = (FontId::monospace(size * view.zoom), color([*r, *g, *b, 1.0]));
+                    Some((painter.layout_no_wrap(text.clone(), font, ink), ink))
+                }
+                _ => None,
+            };
             // Each shape is blurred with the pages.
             for (k, &d) in times.iter().enumerate() {
                 let to_page = |page: usize, p: Vec2| screen(d)(view.to_world(page, p));
@@ -517,9 +527,16 @@ impl Viewer {
                         let r = egui::Rect::from_two_pos(to_page(*page, rect.min), to_page(*page, rect.max));
                         painter.rect_filled(r, 0.0, fade(*c));
                     }
-                    Shape::Text { page, at, text, size, color: [r, g, b], .. } => {
-                        let font = FontId::monospace(size * view.zoom * d.scale);
-                        painter.text(to_page(*page, *at), Align2::LEFT_TOP, text, font, fade([*r, *g, *b, 1.0]));
+                    Shape::Text { page, at, .. } => {
+                        let Some((galley, ink)) = &galley else { continue };
+                        let pos = to_page(*page, *at);
+                        let mut text = TextShape::new(pos, galley.clone(), *ink)
+                            .with_opacity_factor(blur_alpha(1.0, k, samples));
+                        if d.scale != 1.0 {
+                            // Scaled about where it starts.
+                            text.transform(TSTransform::new(pos.to_vec2() * (1.0 - d.scale), d.scale));
+                        }
+                        painter.add(text);
                     }
                 }
             }
@@ -796,6 +813,36 @@ mod tests {
         // Highlights drawn last are drawn too.
         v.ed.annots.remove(1);
         assert_eq!(drawn(&v), "rh");
+    }
+
+    #[test]
+    fn notes_are_laid_out_at_one_size_as_they_zoom() {
+        // egui renders the glyphs of text again for each size it is laid
+        // out at.
+        use crate::annot::{Annot, AnnotKind, NOTE_SIZE};
+        let mut v = viewer();
+        let note = AnnotKind::Note { at: Vec2::new(60.0, 105.0), text: "hi".into(), size: NOTE_SIZE };
+        let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+        v.ed.open(vec![page], vec![Annot { page: 0, color: [0.0; 3], kind: note }], Vec2::new(800.0, 600.0));
+        let ctx = egui::Context::default();
+        let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let drawn = Drawn::still(v.ed.view.center);
+            let trail = Drawn { scale: 0.9, ..drawn };
+            v.draw_pages(&ui.painter_at(area), area, 1.0, drawn, trail, None);
+        });
+        out.textures_delta.clear();
+        let texts = out.shapes.iter().filter_map(|s| match &s.shape {
+            EShape::Text(t) => Some((t.galley.job.sections[0].format.font_id.size, t.galley.rect.width())),
+            _ => None,
+        });
+        let texts: Vec<(f32, f32)> = texts.collect();
+        assert!(texts.len() > 1);
+        for (k, &(size, width)) in texts.iter().enumerate() {
+            assert_eq!(size, NOTE_SIZE * v.ed.view.zoom);
+            // But drawn smaller each time.
+            assert!(k == 0 || width < texts[k - 1].1, "{texts:?}");
+        }
     }
 
     #[test]
