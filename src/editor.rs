@@ -5,7 +5,7 @@ use crate::geom::{Rect, Vec2};
 use crate::annot::{note_rect, swatch_by_key, swatch_by_name, Annot, AnnotKind, NOTE_SIZE, PALETTE};
 use crate::pdf::PageInfo;
 use crate::text::{DocText, PageText, Pos, Quad};
-use crate::view::View;
+use crate::view::{Drawn, View};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
@@ -51,7 +51,9 @@ pub enum Shape {
 }
 
 const SELECTION: [f32; 4] = [0.25, 0.45, 1.0, 0.3];
-const CURSOR: [f32; 4] = [0.95, 0.25, 0.1, 0.45];
+/// Drawn over everything else, as is the streak it leaves from glyph to
+/// glyph.
+pub const CURSOR: [f32; 4] = [0.95, 0.25, 0.1, 0.45];
 /// Matches of the search are outlined, so that they do not pass for
 /// highlights.
 const MATCH: [f32; 4] = [0.9, 0.45, 0.0, 1.0];
@@ -1005,21 +1007,27 @@ impl Editor {
         }
     }
 
-    /// Everything to draw over the pages, seen from world position
-    /// `center`, where the view is drawn as it glides to its own.
-    pub fn shapes(&self, center: Vec2) -> Vec<Shape> {
+    /// Everything to draw over the pages, seen as the view is drawn as it
+    /// glides to its own: as `drawn`, blurred back to `trail`.
+    pub fn shapes(&self, drawn: Drawn, trail: Drawn) -> Vec<Shape> {
         let mut out = Vec::new();
+        // Only what is shown, as each is drawn as many times as it blurs.
+        let shows = |page: usize, r: Rect| self.view.shows_rect_from(self.view.rect_to_world(page, r), drawn, trail);
         for (i, a) in self.annots.iter().enumerate() {
             if self.editing == Some(i) {
                 continue;
             }
             match &a.kind {
-                AnnotKind::Highlight { quads } => {
+                AnnotKind::Highlight { quads } if self.view.shows_from(a.page, drawn, trail) => {
                     for q in quads {
                         out.push(Shape::Highlight { page: a.page, quad: *q, color: a.color, z: 1.0 });
                     }
                 }
-                AnnotKind::Note { at, text, size } => note_shapes(&mut out, a.page, *at, text, *size, a.color),
+                // A note may reach past the bottom of its page.
+                AnnotKind::Note { at, text, size } if shows(a.page, note_rect(*at, text, *size)) => {
+                    note_shapes(&mut out, a.page, *at, text, *size, a.color)
+                }
+                _ => {}
             }
         }
         // A search being typed shows its matches instead.
@@ -1032,7 +1040,7 @@ impl Editor {
             let at_cursor = |&(a, b): &(Pos, Pos)| a <= self.cursor && self.cursor <= b;
             let current = self.preview.or_else(|| self.text.matches(self.cursor.page, needle).into_iter().find(at_cursor));
             // Over highlights, under notes, which hide the text below them.
-            for page in (0..self.view.pages.len()).filter(|&p| self.view.shows_from(p, center)) {
+            for page in (0..self.view.pages.len()).filter(|&p| self.view.shows_from(p, drawn, trail)) {
                 for m @ (a, b) in self.text.matches(page, needle) {
                     let fill = if Some(m) == current { CURRENT_MATCH_FILL } else { MATCH_FILL };
                     for (page, quad) in self.text.line_quads(a, b) {
@@ -1051,12 +1059,13 @@ impl Editor {
                 out.push(Shape::Quad { page, quad, color: SELECTION, z: 4.0 });
             }
         }
-        if self.mode != Mode::Insert {
-            if let Some(g) = self.text.glyph(self.cursor) {
-                out.push(Shape::Quad { page: self.cursor.page, quad: g.quad, color: CURSOR, z: 5.0 });
-            }
-        }
         out
+    }
+
+    /// The page and quad of the glyph at the cursor, if it is shown.
+    pub fn cursor_quad(&self) -> Option<(usize, Quad)> {
+        let g = self.text.glyph(self.cursor).filter(|_| self.mode != Mode::Insert)?;
+        Some((self.cursor.page, g.quad))
     }
 
     pub fn status(&self) -> (String, String) {
@@ -1247,8 +1256,14 @@ mod tests {
     /// The page of each outline drawn from world position `center`, in
     /// page order.
     fn outlined_from(e: &Editor, center: Vec2) -> Vec<usize> {
+        outlined_between(e, center, center)
+    }
+
+    /// The page of each outline drawn from world position `center`, blurred
+    /// back to `trail`, in page order.
+    fn outlined_between(e: &Editor, center: Vec2, trail: Vec2) -> Vec<usize> {
         let mut pages: Vec<usize> = e
-            .shapes(center)
+            .shapes(Drawn::still(center), Drawn::still(trail))
             .iter()
             .filter_map(|s| if let Shape::Outline { page, .. } = s { Some(*page) } else { None })
             .collect();
@@ -1262,7 +1277,8 @@ mod tests {
             Shape::Quad { page, color, .. } if *color == CURRENT_MATCH_FILL => Some(*page),
             _ => None,
         };
-        e.shapes(e.view.center).iter().filter_map(filled).collect()
+        let still = Drawn::still(e.view.center);
+        e.shapes(still, still).iter().filter_map(filled).collect()
     }
 
     #[test]
@@ -1307,6 +1323,40 @@ mod tests {
     }
 
     #[test]
+    fn matches_are_outlined_on_the_pages_blurred_over() {
+        let mut e = editor_pages(&[true; 3]);
+        keys(&mut e, "/a\n");
+        let top = e.view.center;
+        e.view.place(e.view.page_top(2), 0.0);
+        assert_eq!(outlined(&e), [2; 6]);
+        // Blurred back to page 0, over page 1 on the way.
+        let pages = outlined_between(&e, e.view.center, top);
+        assert_eq!(pages, [[0; 6], [1; 6], [2; 6]].concat());
+    }
+
+    #[test]
+    fn annotations_are_drawn_only_where_shown() {
+        let mut e = editor_pages(&[true; 3]);
+        let v = |x, y| Vec2::new(x, y);
+        let quad = Quad { ul: v(50.0, 100.0), ur: v(90.0, 100.0), ll: v(50.0, 110.0), lr: v(90.0, 110.0) };
+        let highlight = |page| Annot { page, color: [1.0, 0.9, 0.2], kind: AnnotKind::Highlight { quads: vec![quad] } };
+        let note = |page, y| {
+            let kind = AnnotKind::Note { at: v(50.0, y), text: "a\nb\nc\nd\ne".into(), size: NOTE_SIZE };
+            Annot { page, color: [0.0; 3], kind }
+        };
+        // The note on page 0 reaches past its bottom into page 1.
+        e.annots = vec![highlight(0), highlight(1), highlight(2), note(0, 780.0), note(2, 100.0)];
+        e.view.place(e.view.page_top(1), 0.0);
+        let still = Drawn::still(e.view.center);
+        let drawn = e.shapes(still, still).into_iter().filter_map(|s| match s {
+            Shape::Highlight { page, .. } => Some(('h', page)),
+            Shape::Text { page, .. } => Some(('n', page)),
+            _ => None,
+        });
+        assert_eq!(drawn.collect::<Vec<_>>(), [('h', 1), ('n', 0)]);
+    }
+
+    #[test]
     fn the_match_at_the_cursor_stands_out() {
         let mut e = editor();
         keys(&mut e, "/gamma delta\n");
@@ -1330,7 +1380,8 @@ mod tests {
         let mut e = editor_with(&[("a ... aaaa", 50.0, 100.0)]);
         // The cursor and whether the current match is filled from it.
         let current = |e: &Editor| {
-            let filled = e.shapes(e.view.center).iter().find_map(|s| match s {
+            let still = Drawn::still(e.view.center);
+            let filled = e.shapes(still, still).iter().find_map(|s| match s {
                 Shape::Quad { quad, color, .. } if *color == CURRENT_MATCH_FILL => Some(quad.ul),
                 _ => None,
             });

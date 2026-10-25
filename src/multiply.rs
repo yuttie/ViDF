@@ -97,10 +97,19 @@ pub fn install(rs: &RenderState) {
 #[derive(Default)]
 pub struct Highlights {
     quads: Vec<([Pos2; 4], [f32; 3])>,
+    /// How many times each place is drawn, to blur it; 0 means once.
+    times: u32,
     vertices: OnceLock<(wgpu::Buffer, u32)>,
 }
 
 impl Highlights {
+    /// Highlights each drawn `times` times, by the colour's `times`th
+    /// root, so that where all cover a place it is multiplied by the
+    /// colour once.
+    pub fn times(times: u32) -> Self {
+        Highlights { times, ..Default::default() }
+    }
+
     pub fn push(&mut self, corners: [Pos2; 4], color: [f32; 3]) {
         self.quads.push((corners, color));
     }
@@ -132,8 +141,19 @@ impl CallbackTrait for Highlights {
         let [w, h] = screen.size_in_pixels.map(|v| v as f32 / screen.pixels_per_point);
         let clip = |q: Pos2| [q.x / w * 2.0 - 1.0, 1.0 - q.y / h * 2.0];
         let mut data = Vec::with_capacity(self.quads.len() * 6 * VERTEX_LEN);
-        for (corners, color) in &self.quads {
-            let color = if p.linear { color.map(linear_from_gamma) } else { *color };
+        // A colour as given and as drawn: a quad drawn many times to blur
+        // it comes as many times in a row.
+        let mut last: Option<([f32; 3], [f32; 3])> = None;
+        for (corners, given) in &self.quads {
+            let color = match last {
+                Some((was, color)) if was == *given => color,
+                _ => {
+                    let color = if p.linear { given.map(linear_from_gamma) } else { *given };
+                    let color = color.map(|c| c.powf(1.0 / self.times.max(1) as f32));
+                    last = Some((*given, color));
+                    color
+                }
+            };
             for i in [0, 1, 2, 0, 2, 3] {
                 data.extend(clip(corners[i]));
                 data.extend(color);
