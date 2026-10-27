@@ -562,15 +562,17 @@ impl Viewer {
             return;
         }
         let mut old = std::mem::take(&mut self.panes);
-        let n = self.ed.view.pages.len();
-        let from = old.iter().find(|p| p.id == self.drawn_current);
-        let copied = |p: &PageTexture| PageTexture { shown: p.shown.clone(), requested: None };
-        let mut seed = Some(from.map_or_else(|| Pane::new(0, n).pages, |p| p.pages.iter().map(copied).collect()));
+        // Every window split off since the last frame, as several are when
+        // keys come faster than frames, most likely from the one current then.
+        let seed: Vec<_> = match old.iter().find(|p| p.id == self.drawn_current) {
+            Some(from) => from.pages.iter().map(|p| p.shown.clone()).collect(),
+            None => vec![None; self.ed.view.pages.len()],
+        };
         for &id in &ids {
             let pane = match old.iter().position(|p| p.id == id) {
                 Some(i) => old.swap_remove(i),
                 None => {
-                    let pages = seed.take().unwrap_or_else(|| Pane::new(0, n).pages);
+                    let pages = seed.iter().map(|s| PageTexture { shown: s.clone(), requested: None }).collect();
                     Pane { id, pages, ..Default::default() }
                 }
             };
@@ -1660,6 +1662,37 @@ mod tests {
         let cancelled = rx.try_iter().any(|r| matches!(r, Request::Cancel { window: 1, page: 0 }));
         assert!(cancelled);
         assert_eq!(v.ed.window_view(0).size, Vec2::new(800.0, 600.0));
+    }
+
+    #[test]
+    fn every_window_split_off_in_a_frame_starts_with_the_pages() {
+        use eframe::App;
+        let mut v = viewer_on_a_glyph();
+        let (tx, rx) = std::sync::mpsc::channel();
+        v.worker.tx = tx;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        v.worker.rx = Mutex::new(done_rx);
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut run = |v: &mut Viewer| {
+            let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0 + STATUS_HEIGHT)));
+            let input = egui::RawInput { screen_rect, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| v.ui(ui, &mut frame));
+            out.textures_delta.clear();
+        };
+        run(&mut v);
+        let image = egui::ColorImage::filled([1, 1], Color32::WHITE);
+        done_tx.send(Response::Rendered { window: 0, page: 0, scale: v.ed.view.zoom, image }).unwrap();
+        run(&mut v);
+        rx.try_iter().count();
+        // As keys typed faster than frames are drawn.
+        for k in [":vs", ":sp"].iter().flat_map(|c| c.chars().map(Key::Char).chain([Key::Enter])) {
+            v.press(&ctx, k);
+        }
+        run(&mut v);
+        assert_eq!(v.panes.len(), 3);
+        assert!(v.panes.iter().all(|p| p.pages[0].shown.is_some()));
+        assert!(!rx.try_iter().any(|r| matches!(r, Request::Render { .. })));
     }
 
     #[test]
