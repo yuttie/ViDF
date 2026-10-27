@@ -146,11 +146,48 @@ impl Split {
             p.place(r, out);
         }
     }
+
+    /// The window `n` windows from `w` the way `dir` points, an axis of
+    /// the screen, as far as there are, going along the line through `at`
+    /// in `w`, from its top left in shares of its width and height, as
+    /// Vim goes along the cursor's line or column; none if none is that way.
+    pub fn beside(&self, w: usize, at: Vec2, dir: Vec2, n: usize) -> Option<usize> {
+        let rects = self.rects(Rect { min: Vec2::ZERO, max: Vec2::ONE });
+        let rect = |w: usize| rects.iter().find(|r| r.0 == w).map(|r| r.1);
+        let r = rect(w)?;
+        let mut p = r.min + at.clamp(Vec2::splat(0.001), Vec2::splat(0.999)) * r.size();
+        let mut found = None;
+        for _ in 0..n {
+            let r = rect(found.unwrap_or(w))?;
+            // Just past the edge that way.
+            let edge = Vec2::select(dir.cmpgt(Vec2::ZERO), r.max, r.min) + dir * 1e-4;
+            p = Vec2::select(dir.cmpeq(Vec2::ZERO), p, edge);
+            match rects.iter().find(|(_, r)| p.cmpge(r.min).all() && p.cmplt(r.max).all()) {
+                Some(&(next, _)) => found = Some(next),
+                None => break,
+            }
+        }
+        found
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 3 above 0, both left of 2, left of 1 above 4:
+    ///
+    /// ```text
+    /// 3 | 2 | 1
+    /// 0 |   | 4
+    /// ```
+    fn grid() -> Split {
+        Split::Across(vec![
+            Split::Down(vec![Split::Window(3), Split::Window(0)]),
+            Split::Window(2),
+            Split::Down(vec![Split::Window(1), Split::Window(4)]),
+        ])
+    }
 
     #[test]
     fn splits_go_above_and_left() {
@@ -203,5 +240,27 @@ mod tests {
         ]);
         assert_eq!(s.close(2), Some(1));
         assert_eq!(s, Split::Across(vec![Split::Window(0), Split::Window(1), Split::Window(2)]));
+    }
+
+    #[test]
+    fn goes_to_the_window_beside_along_a_line() {
+        let s = grid();
+        let (left, right, up, down) = (Vec2::NEG_X, Vec2::X, Vec2::NEG_Y, Vec2::Y);
+        let top = Vec2::new(0.5, 0.1);
+        let bottom = Vec2::new(0.5, 0.9);
+        assert_eq!(s.beside(3, top, right, 1), Some(2));
+        assert_eq!(s.beside(3, top, right, 2), Some(1));
+        // As far as there are.
+        assert_eq!(s.beside(3, top, right, 9), Some(1));
+        assert_eq!(s.beside(0, bottom, right, 9), Some(4));
+        // Along the line through the point in 2.
+        assert_eq!(s.beside(2, Vec2::new(0.5, 0.2), left, 1), Some(3));
+        assert_eq!(s.beside(2, Vec2::new(0.5, 0.8), right, 1), Some(4));
+        assert_eq!(s.beside(3, top, down, 1), Some(0));
+        assert_eq!(s.beside(4, top, up, 1), Some(1));
+        // None that way.
+        assert_eq!(s.beside(3, top, left, 1), None);
+        assert_eq!(s.beside(2, top, up, 1), None);
+        assert_eq!(Split::default().beside(0, top, down, 1), None);
     }
 }

@@ -94,10 +94,6 @@ pub struct Editor {
     /// Column kept by `j` and `k`, valid while the cursor stays where they
     /// left it.
     sticky_x: Option<(Pos, f32)>,
-    /// The page with no text that ^W last went to, which the cursor could
-    /// not, and the cursor then: the next ^W goes on from there while the
-    /// cursor stays and the page is shown.
-    beside: Option<(usize, Pos)>,
     anchor: Pos,
     pub mode: Mode,
     pending: String,
@@ -671,11 +667,6 @@ impl Editor {
                 }
             }
             ("^W", k) if self.window_key(k, fx) => {}
-            // As Vim goes to the window beside.
-            ("^W", Key::Char('h') | Key::Ctrl('h') | Key::Left) => self.to_page_beside(0, -(n as isize)),
-            ("^W", Key::Char('j') | Key::Ctrl('j') | Key::Down) => self.to_page_beside(n as isize, 0),
-            ("^W", Key::Char('k') | Key::Ctrl('k') | Key::Up) => self.to_page_beside(-(n as isize), 0),
-            ("^W", Key::Char('l') | Key::Ctrl('l') | Key::Right) => self.to_page_beside(0, n as isize),
             ("]", Key::Char('a')) => (0..n).for_each(|_| self.jump_annot(true)),
             ("[", Key::Char('a')) => (0..n).for_each(|_| self.jump_annot(false)),
             ("\"", Key::Char(c)) => match swatch_by_key(c) {
@@ -719,38 +710,6 @@ impl Editor {
             ("Z", Key::Char('Z')) => self.write_close(fx),
             ("Z", Key::Char('Q')) => self.quit(true, fx),
             _ => {}
-        }
-    }
-
-    /// Moves the cursor to the page `rows` down and `cols` right of its
-    /// own in the layout, to the text nearest to where it was on its page,
-    /// so that pages side by side compare. To a page with no text, only
-    /// the view goes, and the next ^W goes on from there; with the cursor
-    /// off screen, it goes from the page on screen.
-    fn to_page_beside(&mut self, rows: isize, cols: isize) {
-        let on_screen = self.cursor_world().is_some_and(|r| self.view.viewport().contains(r.center()));
-        let from = match self.beside {
-            Some((page, cursor)) if cursor == self.cursor && self.view.shows(page) => page,
-            _ if on_screen => self.cursor.page,
-            _ => self.view.current_page(),
-        };
-        let Some(page) = self.view.layout().beside(from, rows, cols) else {
-            self.refused += 1;
-            return;
-        };
-        // From the corner of each page, which need not be at 0, 0.
-        let origin = |page: usize| self.view.pages[page].origin;
-        let at = self.text.glyph(self.cursor).map(|g| g.quad.center() - origin(self.cursor.page) + origin(page));
-        let first = self.text.first_from(page).filter(|p| p.page == page);
-        match at.and_then(|at| self.text.nearest(page, at)).or(first) {
-            Some(p) => {
-                self.cursor = p;
-                self.follow_cursor();
-            }
-            None => {
-                self.view.show_page(page);
-                self.beside = Some((page, self.cursor));
-            }
         }
     }
 
@@ -831,7 +790,6 @@ impl Editor {
         self.swap_window(current);
         self.swap_window(i);
         self.current = i;
-        self.beside = None;
         if self.selecting().is_some() {
             self.mode = Mode::Normal;
         }
@@ -874,7 +832,6 @@ impl Editor {
         if self.previous == Some(gone) {
             self.previous = None;
         }
-        self.beside = None;
         self.mode = Mode::Normal;
         self.changed();
     }
@@ -912,9 +869,28 @@ impl Editor {
         }
     }
 
+    /// Goes to the window `n` windows the way `dir` points on screen, y
+    /// down, as far as there are, along the cursor's line or column, as
+    /// ^W h, j, k and l do.
+    fn window_beside(&mut self, dir: Vec2) {
+        let v = self.view.viewport();
+        // From the top left, y down as on screen.
+        let at = self.cursor_world().map_or(Vec2::splat(0.5), |r| {
+            Vec2::new(r.center().x - v.min.x, v.max.y - r.center().y) / v.size()
+        });
+        match self.split.beside(self.current, at, dir, self.count.unwrap_or(1)) {
+            Some(i) => self.go_to_window(i),
+            None => self.refused += 1,
+        }
+    }
+
     /// Runs a window command, the key after ^W, and says whether it is one.
     fn window_key(&mut self, k: Key, fx: &mut Vec<Effect>) -> bool {
         match k {
+            Key::Char('h') | Key::Ctrl('h') | Key::Left => self.window_beside(Vec2::NEG_X),
+            Key::Char('j') | Key::Ctrl('j') | Key::Down => self.window_beside(Vec2::Y),
+            Key::Char('k') | Key::Ctrl('k') | Key::Up => self.window_beside(Vec2::NEG_Y),
+            Key::Char('l') | Key::Ctrl('l') | Key::Right => self.window_beside(Vec2::X),
             Key::Char('s' | 'S') | Key::Ctrl('s') => self.split_window(false),
             Key::Char('v') | Key::Ctrl('v') => self.split_window(true),
             Key::Char('w') | Key::Ctrl('w') => self.next_window(false),
@@ -2038,9 +2014,6 @@ mod tests {
         keys(&mut e, ":layout 1 3 | 4\nvJ");
         let first = Pos { page: 0, idx: 0 };
         assert_eq!((e.cursor, e.message.as_str()), (first, "a page between is hidden"));
-        e.key(Key::Ctrl('w'));
-        keys(&mut e, "l");
-        assert_eq!(e.cursor, first);
         keys(&mut e, "/alpha\n");
         assert_eq!(e.cursor, first);
         keys(&mut e, "G");
@@ -2082,71 +2055,6 @@ mod tests {
         e.key(Key::Ctrl('t'));
         keys(&mut e, "h");
         assert_eq!(e.preview.map(|m| m.0), Some(Pos { page: 2, idx: 0 }));
-    }
-
-    #[test]
-    fn goes_to_the_page_beside_at_the_same_place() {
-        let mut e = editor_pages(&[true, true, true, true]);
-        let beside = |e: &mut Editor, k: char| {
-            e.key(Key::Ctrl('w'));
-            assert!(e.status().1.contains("^W"));
-            e.key(Key::Char(k));
-        };
-        keys(&mut e, ":layout 1 3 | 2 4\nw");
-        let at = e.cursor.idx;
-        for (k, page) in [('l', 2), ('j', 3), ('h', 1), ('k', 0), ('h', 0), ('k', 0)] {
-            beside(&mut e, k);
-            assert_eq!(e.cursor, Pos { page, idx: at }, "{k}");
-            assert!(e.view.viewport().contains(e.cursor_world().unwrap().center()));
-        }
-        // With a count, as far as there are pages.
-        keys(&mut e, "3");
-        beside(&mut e, 'j');
-        assert_eq!(e.cursor.page, 1);
-        keys(&mut e, "v");
-        beside(&mut e, 'l');
-        assert_eq!((e.mode, e.anchor.page, e.cursor.page), (Mode::Visual { line: false }, 1, 3));
-    }
-
-    #[test]
-    fn goes_beside_to_the_same_place_on_pages_from_other_corners() {
-        // As pages whose media boxes start elsewhere than at 0, 0 are.
-        let mut e = Editor::default();
-        let origins = [Vec2::ZERO, Vec2::new(100.0, 50.0)];
-        let pages = origins.map(|origin| PageInfo { size: Vec2::new(600.0, 800.0), origin });
-        e.open(pages.to_vec(), vec![], Vec2::new(624.0, 400.0));
-        for (page, origin) in origins.into_iter().enumerate() {
-            let mut text = sample_text();
-            for g in &mut text.glyphs {
-                let q = g.quad;
-                g.quad = Quad { ul: q.ul + origin, ur: q.ur + origin, ll: q.ll + origin, lr: q.lr + origin };
-            }
-            e.set_text(page, text);
-        }
-        keys(&mut e, ":layout h\nw");
-        e.key(Key::Ctrl('w'));
-        e.key(Key::Char('l'));
-        assert_eq!(e.cursor, Pos { page: 1, idx: 6 });
-    }
-
-    #[test]
-    fn goes_on_beside_a_page_with_no_text() {
-        // On screen alone at 100%, or with the others at 30%.
-        for zoom in [100, 30] {
-            let mut e = editor_pages(&[true, false, true]);
-            keys(&mut e, &format!(":layout h\n:zoom {zoom}\n"));
-            let beside = |e: &mut Editor, k: char| {
-                e.key(Key::Ctrl('w'));
-                e.key(Key::Char(k));
-                (e.cursor.page, (0..3).filter(|&p| e.view.shows(p)).collect::<Vec<_>>())
-            };
-            let (cursor, shown) = beside(&mut e, 'l');
-            assert_eq!(cursor, 0, "{zoom}");
-            assert!(shown.contains(&1), "{zoom}: {shown:?}");
-            assert_eq!(beside(&mut e, 'l').0, 2, "{zoom}");
-            beside(&mut e, 'h');
-            assert_eq!(beside(&mut e, 'h').0, 0, "{zoom}");
-        }
     }
 
     #[test]
@@ -3216,5 +3124,36 @@ mod tests {
         e.resize_window(0, Vec2::new(624.0, 180.0));
         assert!(!on_screen(&e));
         assert_eq!(e.view.center.x, center.x);
+    }
+
+    #[test]
+    fn goes_to_the_window_beside() {
+        let mut e = editor();
+        // 1 | 2
+        //   | 0
+        keys(&mut e, ":vs\n");
+        window_keys(&mut e, "l");
+        keys(&mut e, ":sp\n");
+        assert_eq!(e.split.order(), [1, 2, 0]);
+        let at = |e: &mut Editor, k: &str| {
+            let before = e.refused;
+            window_keys(e, k);
+            (e.current_window(), e.refused - before)
+        };
+        assert_eq!(at(&mut e, "j"), (0, 0));
+        assert_eq!(at(&mut e, "j"), (0, 1));
+        assert_eq!(at(&mut e, "h"), (1, 0));
+        assert_eq!(at(&mut e, "h"), (1, 1));
+        // Along the cursor's line, at the top of 1, so to the top of 2.
+        assert!(e.cursor_world().unwrap().max.y > e.view.viewport().center().y);
+        assert_eq!(at(&mut e, "l"), (2, 0));
+        assert_eq!(at(&mut e, "k"), (2, 1));
+        keys(&mut e, "3");
+        assert_eq!(at(&mut e, "j"), (0, 0));
+        // A selection is left, and the arrow keys go too.
+        keys(&mut e, "v");
+        e.key(Key::Ctrl('w'));
+        e.key(Key::Left);
+        assert_eq!((e.current_window(), e.mode), (1, Mode::Normal));
     }
 }
