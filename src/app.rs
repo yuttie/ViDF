@@ -393,10 +393,17 @@ fn draw_help(ed: &mut Editor, painter: &egui::Painter, area: egui::Rect) {
 }
 
 /// Asks for the pages that `view` shows or soon may to be rendered for
-/// `pane`, and frees those far off.
-fn request_pane_renders(worker: &Worker, view: &View, pane: &mut Pane, dpr: f32) {
+/// `pane`, unless `elsewhere` has one at the scale wanted already, and
+/// frees those far off. Says whether it took any from `elsewhere`.
+fn request_pane_renders(
+    worker: &Worker,
+    view: &View,
+    pane: &mut Pane,
+    dpr: f32,
+    elsewhere: impl Fn(usize, f32) -> Option<TextureHandle>,
+) -> bool {
     if view.is_empty() {
-        return;
+        return false;
     }
     let vp = view.viewport();
     // Render one screen ahead, as far as a glide may draw, and free
@@ -426,10 +433,25 @@ fn request_pane_renders(worker: &Worker, view: &View, pane: &mut Pane, dpr: f32)
     // Nearest to the middle of the screen first, as in a grid many pages
     // are near it, and the worker renders them in turn.
     wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut took = false;
     for (_, page, scale) in wanted {
-        let _ = worker.tx.send(Request::Render { window: pane.id, page, scale });
-        pane.pages[page].requested = Some(scale);
+        let pt = &mut pane.pages[page];
+        match elsewhere(page, scale) {
+            Some(tex) => {
+                pt.shown = Some((tex, scale));
+                // One asked for at another zoom would replace it.
+                if pt.requested.take().is_some() {
+                    let _ = worker.tx.send(Request::Cancel { window: pane.id, page });
+                }
+                took = true;
+            }
+            None => {
+                let _ = worker.tx.send(Request::Render { window: pane.id, page, scale });
+                pt.requested = Some(scale);
+            }
+        }
     }
+    took
 }
 
 fn color(c: [f32; 4]) -> Color32 {
@@ -455,18 +477,29 @@ impl Viewer {
                 }
                 Response::Text { page, text } => self.ed.set_text(page, text),
                 Response::Rendered { window, page, scale, image } => {
-                    // Gone, if the window has closed since.
-                    let pane = self.panes.iter_mut().find(|p| p.id == window);
-                    let Some(pt) = pane.and_then(|p| p.pages.get_mut(page)) else { continue };
-                    if pt.requested.is_none() {
-                        // Cancelled while rendering; the page is no longer near the view.
+                    // For the window it was rendered for, unless it has
+                    // closed since, or the render was cancelled while under
+                    // way, as the page is no longer near the view; and for
+                    // any other waiting for the page at the same zoom,
+                    // which need not render it too.
+                    let waits = |p: &Pane| {
+                        let requested = p.pages.get(page).and_then(|pt| pt.requested);
+                        requested.is_some_and(|s| p.id == window || s == scale)
+                    };
+                    if !self.panes.iter().any(waits) {
                         continue;
                     }
-                    if pt.requested == Some(scale) {
-                        pt.requested = None;
-                    }
                     let tex = ctx.load_texture(format!("page-{page}"), image, TextureOptions::LINEAR);
-                    pt.shown = Some((tex, scale));
+                    for pane in self.panes.iter_mut().filter(|p| waits(p)) {
+                        let pt = &mut pane.pages[page];
+                        if pt.requested == Some(scale) {
+                            pt.requested = None;
+                            if pane.id != window {
+                                let _ = self.worker.tx.send(Request::Cancel { window: pane.id, page });
+                            }
+                        }
+                        pt.shown = Some((tex.clone(), scale));
+                    }
                 }
                 Response::Saved(result) => {
                     let fx = self.ed.saved(result);
@@ -588,19 +621,31 @@ impl Viewer {
     }
 
     /// Asks for the pages each window shows or soon may to be rendered
-    /// at its zoom, the current window's first, and frees those far off.
-    fn request_renders(&mut self, dpr: f32) {
+    /// at its zoom, the current window's first, unless another window has
+    /// them at that zoom already, and frees those far off. Says whether it
+    /// took any from another window, which are seen once drawn again.
+    fn request_renders(&mut self, dpr: f32) -> bool {
         // None before the document opens.
         if self.panes.len() != self.ed.window_count() {
-            return;
+            return false;
         }
         let current = self.ed.current_window();
         let order = std::iter::once(current).chain((0..self.panes.len()).filter(|&i| i != current));
+        let mut took = false;
         for i in order {
-            let view = self.ed.window_view(i);
-            let pane = &mut self.panes[i];
-            request_pane_renders(&self.worker, view, pane, dpr);
+            // Out of the others while it looks in them.
+            let mut pane = std::mem::take(&mut self.panes[i]);
+            let others = &self.panes;
+            let elsewhere = |page: usize, scale: f32| {
+                others.iter().find_map(|p| match &p.pages.get(page)?.shown {
+                    Some((tex, s)) if *s == scale => Some(tex.clone()),
+                    _ => None,
+                })
+            };
+            took |= request_pane_renders(&self.worker, self.ed.window_view(i), &mut pane, dpr, elsewhere);
+            self.panes[i] = pane;
         }
+        took
     }
 
     /// Draws window `i`'s pages and what is over them as seen as `drawn`, blurred
@@ -907,7 +952,9 @@ impl eframe::App for Viewer {
                 draw_help(&mut self.ed, &ui.painter_at(area), area);
             }
         });
-        self.request_renders(ctx.pixels_per_point());
+        if self.request_renders(ctx.pixels_per_point()) {
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -1662,6 +1709,82 @@ mod tests {
         let cancelled = rx.try_iter().any(|r| matches!(r, Request::Cancel { window: 1, page: 0 }));
         assert!(cancelled);
         assert_eq!(v.ed.window_view(0).size, Vec2::new(800.0, 600.0));
+    }
+
+    #[test]
+    fn windows_at_one_zoom_render_a_page_once() {
+        use eframe::App;
+        let mut v = viewer();
+        let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+        v.ed.open(vec![page; 12], Vec::new(), Vec2::new(800.0, 600.0));
+        v.panes = vec![Pane::new(0, 12)];
+        let (tx, rx) = std::sync::mpsc::channel();
+        v.worker.tx = tx;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        v.worker.rx = Mutex::new(done_rx);
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        // A frame `h` high at `ppp` pixels per point, what it asks of the
+        // worker, and how long the viewer then sleeps.
+        let mut run = |v: &mut Viewer, h: f32, ppp: f32| {
+            let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, h + STATUS_HEIGHT)));
+            let mut input = egui::RawInput { screen_rect, ..Default::default() };
+            input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+            let mut out = ctx.run_ui(input, |ui| v.ui(ui, &mut frame));
+            out.textures_delta.clear();
+            (rx.try_iter().collect::<Vec<_>>(), out.viewport_output[&egui::ViewportId::ROOT].repaint_delay)
+        };
+        // Renders what is asked for `window`, or for any.
+        let render = |asked: &[Request], window: Option<u64>| {
+            let mut n = 0;
+            for r in asked {
+                if let &Request::Render { window: w, page, scale } = r
+                    && window.is_none_or(|x| x == w)
+                {
+                    let image = egui::ColorImage::filled([1, 1], Color32::WHITE);
+                    done_tx.send(Response::Rendered { window: w, page, scale, image }).unwrap();
+                    n += 1;
+                }
+            }
+            n
+        };
+        let (asked, _) = run(&mut v, 600.0, 1.0);
+        render(&asked, None);
+        for k in ":sp".chars().map(Key::Char).chain([Key::Enter]) {
+            v.press(&ctx, k);
+        }
+        run(&mut v, 600.0, 1.0);
+        // The window above goes down the document, and the one below to
+        // the same place, where the pages are rendered at its zoom already.
+        v.ed.view.center = v.ed.view.page_rect(6).center();
+        let (asked, _) = run(&mut v, 600.0, 1.0);
+        assert!(render(&asked, None) > 0);
+        // Once there.
+        assert!((0..100).any(|_| run(&mut v, 600.0, 1.0).1 != std::time::Duration::ZERO));
+        v.press(&ctx, Key::Ctrl('w'));
+        v.press(&ctx, Key::Char('j'));
+        v.ed.view.center = v.ed.window_view(1).center;
+        // On a screen made smaller, so that it lands there at once rather
+        // than glides, and the window above needs no more pages.
+        let (asked, sleep) = run(&mut v, 560.0, 1.0);
+        assert!(asked.is_empty());
+        let shown = |v: &Viewer, i: usize| v.panes[i].pages.iter().filter_map(|p| p.shown.as_ref()).count();
+        assert_eq!(shown(&v, 0), shown(&v, 1));
+        // Drawn again at once, as the pages it takes are seen only then.
+        assert_eq!(sleep, std::time::Duration::ZERO);
+        // Both ask for pages at a new resolution at once, but those
+        // rendered for one are the other's too, which stops asking.
+        let (asked, _) = run(&mut v, 560.0, 2.0);
+        let current = v.panes[v.ed.current_window()].id;
+        let n = render(&asked, Some(current));
+        let (asked, _) = run(&mut v, 560.0, 2.0);
+        let cancelled = asked.iter().filter(|r| matches!(r, Request::Cancel { window, .. } if *window != current));
+        assert_eq!(cancelled.count(), n);
+        for pane in &v.panes {
+            let at = |s: f32| pane.pages.iter().filter(|p| p.shown.as_ref().is_some_and(|t| t.1 == s)).count();
+            assert_eq!(at(v.ed.view.zoom * 2.0), n);
+            assert!(pane.pages.iter().all(|p| p.requested.is_none()));
+        }
     }
 
     #[test]
