@@ -922,9 +922,11 @@ impl Editor {
         self.page_in(&self.view, self.cursor)
     }
 
-    /// The page of `cursor` in a window looking as `view` does, as `page`.
+    /// The page of `cursor` in a window looking as `view` does, as `page`,
+    /// whose text may be on pages that the current window leaves out.
     fn page_in(&self, view: &View, cursor: Pos) -> usize {
-        if self.text.is_valid(cursor) { cursor.page } else { view.current_page() }
+        let text = self.text.text_of(cursor.page).filter(|t| cursor.idx < t.glyphs.len());
+        if view.laid_out(cursor.page) && text.is_some() { cursor.page } else { view.current_page() }
     }
 
     fn place_cursor(&mut self, f: f32) {
@@ -3155,5 +3157,21 @@ mod tests {
         e.key(Key::Ctrl('w'));
         e.key(Key::Left);
         assert_eq!((e.current_window(), e.mode), (1, Mode::Normal));
+    }
+
+    #[test]
+    fn windows_show_the_pages_the_current_one_leaves_out() {
+        let mut e = editor_pages(&[true, true, true]);
+        // The cursor at the top of page 2, low on the screen, which is
+        // mostly of page 1; then page 2 is left out of the window split off.
+        keys(&mut e, "Jzb:sp\n:layout 1 3\n/alpha\n");
+        let other = e.window_view(0);
+        assert!(!e.view.laid_out(1) && other.current_page() == 0 && other.shows(1));
+        // The other window still says its cursor is there, and outlines
+        // the matches there.
+        assert_eq!(e.window_ruler(0), "2/3  100%");
+        let still = Drawn::still(other.center);
+        let outlined = e.window_shapes(0, still, still).iter().any(|s| matches!(s, Shape::Outline { page: 1, .. }));
+        assert!(outlined);
     }
 }

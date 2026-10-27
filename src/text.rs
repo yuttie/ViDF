@@ -117,7 +117,8 @@ pub struct DocText {
     pub pages: Vec<Option<PageText>>,
     /// Pages left out of the layout, whose text is as if they had none.
     /// Text reads on across pages without text, but not across these:
-    /// the text on either side is not shown as going on.
+    /// the text on either side is not shown as going on. Their matches
+    /// and lines are found all the same, for a window that lays them out.
     pub hidden: Vec<bool>,
 }
 
@@ -136,6 +137,11 @@ impl DocText {
         if self.is_hidden(page) {
             return None;
         }
+        self.text_of(page)
+    }
+
+    /// The text of `page`, hidden or not, as another window may lay it out.
+    pub fn text_of(&self, page: usize) -> Option<&PageText> {
         self.pages.get(page)?.as_ref().filter(|t| !t.glyphs.is_empty())
     }
 
@@ -422,7 +428,7 @@ impl DocText {
     fn for_line_pieces(&self, a: Pos, b: Pos, mut f: impl FnMut(usize, &PageText, usize, usize)) {
         let (a, b) = if a <= b { (a, b) } else { (b, a) };
         for page in a.page..=b.page {
-            let Some(t) = self.page(page) else { continue };
+            let Some(t) = self.text_of(page) else { continue };
             let s = if page == a.page { a.idx } else { 0 };
             let e = if page == b.page { b.idx } else { t.glyphs.len() - 1 };
             let mut i = s;
@@ -479,7 +485,7 @@ impl DocText {
         let n = self.pages.len();
         for k in 0..=n {
             let page = if forward { (from.page + k) % n } else { (from.page + n * 2 - k) % n };
-            let hits = self.hits_on(page, &needle);
+            let hits = self.page(page).map_or_else(Vec::new, |t| Self::hits_on(page, t, &needle));
             let found = if k == 0 {
                 if forward { hits.into_iter().find(|h| h.0 > from) } else { hits.into_iter().rev().find(|h| h.0 < from) }
             } else if k == n {
@@ -497,21 +503,20 @@ impl DocText {
         None
     }
 
-    /// Every match of `needle` on `page`, in reading order, matched as
-    /// `search` does. As Vim shows them, each starts after the end of the
-    /// one before, so none overlap.
+    /// Every match of `needle` on `page`, hidden or not, in reading order,
+    /// matched as `search` does. As Vim shows them, each starts after the
+    /// end of the one before, so none overlap.
     pub fn matches(&self, page: usize, needle: &str) -> Vec<(Pos, Pos)> {
         let needle = folded(needle);
         if needle.is_empty() {
             return vec![];
         }
-        self.hits_on(page, &needle)
+        self.text_of(page).map_or_else(Vec::new, |t| Self::hits_on(page, t, &needle))
     }
 
-    /// Matches of a folded, non-empty `needle` on `page`, each
-    /// starting after the end of the one before.
-    fn hits_on(&self, page: usize, needle: &[char]) -> Vec<(Pos, Pos)> {
-        let Some(t) = self.page(page) else { return vec![] };
+    /// Matches of a folded, non-empty `needle` in `t`, the text of `page`,
+    /// each starting after the end of the one before.
+    fn hits_on(page: usize, t: &PageText, needle: &[char]) -> Vec<(Pos, Pos)> {
         // Flatten the page into chars with a glyph index for each.
         let mut chars: Vec<Flat> = Vec::with_capacity(t.glyphs.len());
         for (i, g) in t.glyphs.iter().enumerate() {
@@ -660,6 +665,9 @@ mod tests {
         assert_eq!((d.first_from(1), d.last_until(1)), (Some(p(2, 0)), Some(last)));
         assert_eq!(d.search(p(0, 0), "hidden", true), None);
         assert_eq!(d.search(p(0, 0), "second", true), Some((p(2, 0), p(2, 5))));
+        // Its matches are found all the same, for a window that lays it out.
+        assert_eq!(d.matches(1, "hidden"), [(p(1, 0), p(1, 5))]);
+        assert_eq!(d.line_quads(p(1, 0), p(1, 5)).len(), 1);
     }
 
     #[test]
