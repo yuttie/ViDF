@@ -18,6 +18,7 @@ use eframe::egui::{
 use crate::editor::{CURSOR, Editor, Effect, Key, Shape};
 use crate::help::{self, Row};
 use crate::geom::{Rect, Vec2};
+use crate::view::View;
 use crate::multiply::{self, Highlights};
 use crate::view::{Blink, CursorTrail, Drawn, Glide, PageGlide, Shake};
 use crate::worker::{self, Request, Response, Waker, Worker};
@@ -34,6 +35,14 @@ const MAX_TEXTURE: f32 = 6144.0;
 const BACKGROUND: Color32 = Color32::from_rgb(46, 46, 51);
 const STATUS_BACKGROUND: Color32 = Color32::from_rgb(26, 26, 31);
 const STATUS_TEXT: Color32 = Color32::from_rgb(230, 230, 230);
+/// Each window's status line, once the screen is split, as Vim's
+/// 'laststatus' shows them by default: the current one's in reverse, as
+/// Vim's StatusLine is.
+const WINDOW_STATUS_HEIGHT: f32 = 20.0;
+const WINDOW_STATUS_FONT: f32 = 13.0;
+const WINDOW_STATUS_DIM: Color32 = Color32::from_rgb(150, 150, 155);
+/// Width of the line between windows side by side, in logical pixels.
+const SEPARATOR: f32 = 2.0;
 /// Width of `Shape::Outline`, in logical pixels.
 const OUTLINE_WIDTH: f32 = 1.5;
 const HELP_FONT: f32 = 14.0;
@@ -65,16 +74,35 @@ struct PageTexture {
     requested: Option<f32>,
 }
 
+/// What is kept for each of the editor's windows: its pages, rendered at
+/// its zoom, and how it is drawn as it glides.
+#[derive(Default)]
+struct Pane {
+    /// The editor's id of the window.
+    id: u64,
+    pages: Vec<PageTexture>,
+    glide: Glide,
+    page_glide: PageGlide,
+    cursor: CursorTrail,
+}
+
+impl Pane {
+    fn new(id: u64, pages: usize) -> Pane {
+        Pane { id, pages: (0..pages).map(|_| PageTexture::default()).collect(), ..Default::default() }
+    }
+}
+
 struct Viewer {
     ed: Editor,
     worker: Worker,
     opened: bool,
     /// Set once ViDF itself decided to close the window.
     quitting: bool,
-    pages: Vec<PageTexture>,
-    glide: Glide,
-    page_glide: PageGlide,
-    cursor: CursorTrail,
+    /// One for each of the editor's windows, in its numbering.
+    panes: Vec<Pane>,
+    /// The id of the window current when the panes were last drawn,
+    /// which a window split off is a copy of.
+    drawn_current: u64,
     blink: Blink,
     shake: Shake,
     /// The editor's `refused` as last shaken for.
@@ -150,10 +178,8 @@ fn open(
                 worker,
                 opened: false,
                 quitting: false,
-                pages: Vec::new(),
-                glide: Glide::default(),
-                page_glide: PageGlide::default(),
-                cursor: CursorTrail::default(),
+                panes: Vec::new(),
+                drawn_current: 0,
                 blink: Blink::default(),
                 shake: Shake::default(),
                 refused: 0,
@@ -366,6 +392,46 @@ fn draw_help(ed: &mut Editor, painter: &egui::Painter, area: egui::Rect) {
     }
 }
 
+/// Asks for the pages that `view` shows or soon may to be rendered for
+/// `pane`, and frees those far off.
+fn request_pane_renders(worker: &Worker, view: &View, pane: &mut Pane, dpr: f32) {
+    if view.is_empty() {
+        return;
+    }
+    let vp = view.viewport();
+    // Render one screen ahead, as far as a glide may draw, and free
+    // textures more than two screens above or below, but half a screen
+    // beside those rendered ahead, as pages side by side are many.
+    let near = Rect::from_center_size(vp.center(), vp.size() * 3.0);
+    let far = Rect::from_center_size(vp.center(), vp.size() * Vec2::new(4.0, 5.0));
+    let mut wanted = Vec::new();
+    for (page, pt) in pane.pages.iter_mut().enumerate() {
+        let r = view.page_rect(page);
+        let overlaps = |a: Rect| view.laid_out(page) && r.max.cmpge(a.min).all() && r.min.cmple(a.max).all();
+        if overlaps(near) {
+            let info = &view.pages[page];
+            let scale = (view.zoom * dpr).min(MAX_TEXTURE / info.size.max_element());
+            let close = |s: Option<f32>| s.is_some_and(|s| (s / scale - 1.0).abs() < 0.01);
+            if !close(pt.shown.as_ref().map(|s| s.1)) && !close(pt.requested) {
+                let away = (r.min - vp.center()).max(vp.center() - r.max).max(Vec2::ZERO).length();
+                wanted.push((away, page, scale));
+            }
+        } else if !overlaps(far) {
+            pt.shown = None;
+            if pt.requested.take().is_some() {
+                let _ = worker.tx.send(Request::Cancel { window: pane.id, page });
+            }
+        }
+    }
+    // Nearest to the middle of the screen first, as in a grid many pages
+    // are near it, and the worker renders them in turn.
+    wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, page, scale) in wanted {
+        let _ = worker.tx.send(Request::Render { window: pane.id, page, scale });
+        pane.pages[page].requested = Some(scale);
+    }
+}
+
 fn color(c: [f32; 4]) -> Color32 {
     let [r, g, b, a] = c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
     Color32::from_rgba_unmultiplied(r, g, b, a)
@@ -379,16 +445,19 @@ impl Viewer {
                 Response::Opened { pages, annots, warning } => {
                     let size = ctx.content_rect().size();
                     let viewport = Vec2::new(size.x, (size.y - STATUS_HEIGHT).max(1.0));
-                    self.pages = pages.iter().map(|_| PageTexture::default()).collect();
+                    let n = pages.len();
                     self.ed.open(pages, annots, viewport);
+                    self.panes = vec![Pane::new(self.ed.window_id(0), n)];
                     if let Some(w) = warning {
                         self.ed.message = w;
                     }
                     self.opened = true;
                 }
                 Response::Text { page, text } => self.ed.set_text(page, text),
-                Response::Rendered { page, scale, image } => {
-                    let Some(pt) = self.pages.get_mut(page) else { continue };
+                Response::Rendered { window, page, scale, image } => {
+                    // Gone, if the window has closed since.
+                    let pane = self.panes.iter_mut().find(|p| p.id == window);
+                    let Some(pt) = pane.and_then(|p| p.pages.get_mut(page)) else { continue };
                     if pt.requested.is_none() {
                         // Cancelled while rendering; the page is no longer near the view.
                         continue;
@@ -484,52 +553,63 @@ impl Viewer {
         }
     }
 
-    fn request_renders(&mut self, dpr: f32) {
-        let view = &self.ed.view;
-        if view.is_empty() {
+    /// Keeps a pane for each of the editor's windows: those of windows
+    /// closed go, and a window split off starts with the pages of the one
+    /// it was split from, at the same zoom, rather than render them again.
+    fn sync_panes(&mut self) {
+        let ids: Vec<u64> = (0..self.ed.window_count()).map(|i| self.ed.window_id(i)).collect();
+        if self.panes.iter().map(|p| p.id).eq(ids.iter().copied()) {
             return;
         }
-        let vp = view.viewport();
-        // Render one screen ahead, as far as a glide may draw, and free
-        // textures more than two screens above or below, but half a screen
-        // beside those rendered ahead, as pages side by side are many.
-        let near = Rect::from_center_size(vp.center(), vp.size() * 3.0);
-        let far = Rect::from_center_size(vp.center(), vp.size() * Vec2::new(4.0, 5.0));
-        let mut wanted = Vec::new();
-        for (page, pt) in self.pages.iter_mut().enumerate() {
-            let r = view.page_rect(page);
-            let overlaps = |a: Rect| view.laid_out(page) && r.max.cmpge(a.min).all() && r.min.cmple(a.max).all();
-            if overlaps(near) {
-                let info = &view.pages[page];
-                let scale = (view.zoom * dpr).min(MAX_TEXTURE / info.size.max_element());
-                let close = |s: Option<f32>| s.is_some_and(|s| (s / scale - 1.0).abs() < 0.01);
-                if !close(pt.shown.as_ref().map(|s| s.1)) && !close(pt.requested) {
-                    let away = (r.min - vp.center()).max(vp.center() - r.max).max(Vec2::ZERO).length();
-                    wanted.push((away, page, scale));
+        let mut old = std::mem::take(&mut self.panes);
+        let n = self.ed.view.pages.len();
+        let from = old.iter().find(|p| p.id == self.drawn_current);
+        let copied = |p: &PageTexture| PageTexture { shown: p.shown.clone(), requested: None };
+        let mut seed = Some(from.map_or_else(|| Pane::new(0, n).pages, |p| p.pages.iter().map(copied).collect()));
+        for &id in &ids {
+            let pane = match old.iter().position(|p| p.id == id) {
+                Some(i) => old.swap_remove(i),
+                None => {
+                    let pages = seed.take().unwrap_or_else(|| Pane::new(0, n).pages);
+                    Pane { id, pages, ..Default::default() }
                 }
-            } else if !overlaps(far) {
-                pt.shown = None;
-                if pt.requested.take().is_some() {
-                    let _ = self.worker.tx.send(Request::Cancel { page });
+            };
+            self.panes.push(pane);
+        }
+        for gone in old {
+            for (page, pt) in gone.pages.iter().enumerate() {
+                if pt.requested.is_some() {
+                    let _ = self.worker.tx.send(Request::Cancel { window: gone.id, page });
                 }
             }
         }
-        // Nearest to the middle of the screen first, as in a grid many pages
-        // are near it, and the worker renders them in turn.
-        wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
-        for (_, page, scale) in wanted {
-            let _ = self.worker.tx.send(Request::Render { page, scale });
-            self.pages[page].requested = Some(scale);
+    }
+
+    /// Asks for the pages each window shows or soon may to be rendered
+    /// at its zoom, the current window's first, and frees those far off.
+    fn request_renders(&mut self, dpr: f32) {
+        // None before the document opens.
+        if self.panes.len() != self.ed.window_count() {
+            return;
+        }
+        let current = self.ed.current_window();
+        let order = std::iter::once(current).chain((0..self.panes.len()).filter(|&i| i != current));
+        for i in order {
+            let view = self.ed.window_view(i);
+            let pane = &mut self.panes[i];
+            request_pane_renders(&self.worker, view, pane, dpr);
         }
     }
 
-    /// Draws the pages and what is over them as seen as `drawn`, blurred
+    /// Draws window `i`'s pages and what is over them as seen as `drawn`, blurred
     /// from there back to `trail`, each page where its glide to a new
     /// layout has it, and over everything the cursor at its corners, with
     /// its page, blurred with the pages and as opaque as it is shown, over
     /// the trail it leaves back to the corners of its end.
+    #[allow(clippy::too_many_arguments)]
     fn draw_pages(
         &self,
+        i: usize,
         painter: &egui::Painter,
         area: egui::Rect,
         ppp: f32,
@@ -537,7 +617,8 @@ impl Viewer {
         trail: Drawn,
         cursor: Option<([Vec2; 4], Option<[Vec2; 4]>, f32)>,
     ) {
-        let (view, moved) = (&self.ed.view, &self.page_glide);
+        let pane = &self.panes[i];
+        let (view, moved) = (self.ed.window_view(i), &pane.page_glide);
         let screen = |d: Drawn| {
             move |w: Vec2| area.center() + egui::vec2(w.x - d.center.x, d.center.y - w.y) * d.scale
         };
@@ -562,7 +643,7 @@ impl Viewer {
             // are, so that the edges of pages blur on both sides.
             let (mut bare, background) = (egui::Mesh::default(), BACKGROUND.gamma_multiply(1.0 / (k + 1) as f32));
             let mut drawn_at = Vec::new();
-            for (page, pt) in self.pages.iter().enumerate().filter(|&(page, _)| view.laid_out(page)) {
+            for (page, pt) in pane.pages.iter().enumerate().filter(|&(page, _)| view.laid_out(page)) {
                 let (r, off) = (view.page_rect(page), moved.offset(page, t));
                 let rect = egui::Rect::from_two_pos(to_screen(r.min + off), to_screen(r.max + off));
                 if !rect.intersects(area) {
@@ -595,7 +676,7 @@ impl Viewer {
         // page is drawn, as far as that is from where it goes.
         let reach = moved.reach();
         let wider = |d: Drawn| Drawn { scale: d.scale / (1.0 + 2.0 * reach * d.scale / view.size.min_element()), ..d };
-        let mut shapes = self.ed.shapes(wider(drawn), wider(trail));
+        let mut shapes = self.ed.window_shapes(i, wider(drawn), wider(trail));
         let z = |s: &Shape| match s {
             Shape::Highlight { z, .. }
             | Shape::Quad { z, .. }
@@ -710,6 +791,74 @@ impl Viewer {
         let end = rect.right_center() - egui::vec2(8.0, 0.0);
         painter.text(end, Align2::RIGHT_CENTER, right, font, STATUS_TEXT);
     }
+
+    /// Draws window `i`'s status line over `rect`: where it is in the
+    /// document, standing out for the current window.
+    fn window_status(&self, painter: &egui::Painter, rect: egui::Rect, i: usize) {
+        let current = i == self.ed.current_window();
+        let (background, ink) =
+            if current { (STATUS_TEXT, STATUS_BACKGROUND) } else { (STATUS_BACKGROUND, WINDOW_STATUS_DIM) };
+        painter.rect_filled(rect, 0.0, background);
+        let end = rect.right_center() - egui::vec2(8.0, 0.0);
+        painter.text(end, Align2::RIGHT_CENTER, self.ed.window_ruler(i), FontId::monospace(WINDOW_STATUS_FONT), ink);
+    }
+
+    /// Draws each window in `area`: its pages, and once the screen is
+    /// split, its status line below them and a line right of those beside
+    /// others, at whole pixels. The current window's pages shake by
+    /// `shake` and show the cursor.
+    fn draw_windows(&mut self, ui: &egui::Ui, area: egui::Rect, ppp: f32, shake: f32) {
+        let (dt, time) = ui.input(|i| (i.stable_dt.min(0.1), i.time));
+        let split = self.ed.window_count() > 1;
+        let whole = Rect { min: Vec2::new(area.min.x, area.min.y), max: Vec2::new(area.max.x, area.max.y) };
+        let snap = |x: f32| (x * ppp).round() / ppp;
+        let (mut moving, mut wake) = (self.shake.moving(), None);
+        for (i, r) in self.ed.window_rects(whole) {
+            let snapped = |p: Vec2| Pos2::new(snap(p.x), snap(p.y));
+            let frame = egui::Rect::from_min_max(snapped(r.min), snapped(r.max));
+            let mut pages = frame;
+            if split {
+                if frame.right() < area.right() - 0.5 {
+                    pages.max.x -= SEPARATOR;
+                    let line = egui::Rect::from_x_y_ranges(pages.right()..=frame.right(), frame.y_range());
+                    ui.painter().rect_filled(line, 0.0, STATUS_BACKGROUND);
+                }
+                pages.max.y -= WINDOW_STATUS_HEIGHT;
+                let bar = egui::Rect::from_x_y_ranges(pages.x_range(), pages.bottom()..=frame.bottom());
+                self.window_status(ui.painter(), bar, i);
+            }
+            self.ed.resize_window(i, Vec2::new(pages.width(), pages.height()).max(Vec2::ONE));
+            let current = i == self.ed.current_window();
+            // Only the current window shows the cursor, as in Vim.
+            let corners = if current { self.cursor_corners() } else { None };
+            let (view, pane) = (self.ed.window_view(i), &mut self.panes[i]);
+            let drawn = pane.glide.step(view, dt);
+            pane.page_glide.step(view, drawn, dt);
+            let end = pane.cursor.step(view, corners, dt);
+            moving |= pane.glide.moving(view) || pane.page_glide.moving(view) || pane.cursor.moving(corners);
+            let trail = pane.glide.trail(drawn);
+            let mut cursor = None;
+            if current {
+                // The overview of keys all but hides the cursor, which stays
+                // shown under it rather than wake the viewer to blink unseen.
+                let seen = corners.filter(|_| !self.ed.help_shown());
+                let (shown, change) = self.blink.step(seen, time);
+                wake = change;
+                cursor = corners.map(|c| (c, end, shown));
+            }
+            // Shaken all together, so not blurred.
+            let by = if current { shake } else { 0.0 };
+            let shaken = |d: Drawn| Drawn { center: d.center - Vec2::new(by / d.scale, 0.0), ..d };
+            self.draw_pages(i, &ui.painter_at(pages), pages, ppp, shaken(drawn), shaken(trail), cursor);
+        }
+        if moving {
+            ui.ctx().request_repaint();
+        } else if let Some(t) = wake {
+            // Each frame as it fades.
+            ui.ctx().request_repaint_after_secs(t as f32);
+        }
+        self.drawn_current = self.ed.window_id(self.ed.current_window());
+    }
 }
 
 impl eframe::App for Viewer {
@@ -742,38 +891,12 @@ impl eframe::App for Viewer {
             if self.ed.view.is_empty() {
                 return;
             }
-            let size = Vec2::new(area.width(), area.height());
-            if self.ed.view.size != size {
-                self.ed.view.size = size;
-                self.ed.view.scroll(Vec2::ZERO);
-            }
-            // At most 0.1 s, as egui suggests, so that after a stalled frame
-            // a glide goes on rather than landing at once.
-            let dt = ui.input(|i| i.stable_dt).min(0.1);
-            let drawn = self.glide.step(&self.ed.view, dt);
-            self.page_glide.step(&self.ed.view, drawn, dt);
-            let corners = self.cursor_corners();
-            let end = self.cursor.step(&self.ed.view, corners, dt);
-            // The overview of keys all but hides the cursor, which stays shown
-            // under it rather than wake the viewer to blink unseen.
-            let seen = corners.filter(|_| !self.ed.help_shown());
-            let (shown, change) = self.blink.step(seen, ui.input(|i| i.time));
-            let cursor = corners.map(|c| (c, end, shown));
-            // Shaken all together, so not blurred, and by whole pixels, as
-            // page images are drawn at whole pixels but what is over them is
-            // not, so that the cursor stays on its glyph.
+            self.sync_panes();
+            // By whole pixels, as page images are drawn at whole pixels but
+            // what is over them is not, so that the cursor stays on its glyph.
             let ppp = ui.ctx().pixels_per_point();
             let shake = self.shake.step(ui.input(|i| i.time)).map_or(0.0, |x| (x * ppp).round() / ppp);
-            let shaken = |d: Drawn| Drawn { center: d.center - Vec2::new(shake / d.scale, 0.0), ..d };
-            let view = &self.ed.view;
-            if self.shake.moving() || self.glide.moving(view) || self.page_glide.moving(view) || self.cursor.moving(corners) {
-                ui.ctx().request_repaint();
-            } else if let Some(t) = change {
-                // Each frame as it fades.
-                ui.ctx().request_repaint_after_secs(t as f32);
-            }
-            let (drawn, trail) = (shaken(drawn), shaken(self.glide.trail(drawn)));
-            self.draw_pages(&ui.painter_at(area), area, ppp, drawn, trail, cursor);
+            self.draw_windows(ui, area, ppp, shake);
             if self.ed.help_shown() {
                 draw_help(&mut self.ed, &ui.painter_at(area), area);
             }
@@ -926,10 +1049,8 @@ mod tests {
             worker: Worker { tx, rx: Mutex::new(rx) },
             opened: true,
             quitting: false,
-            pages: vec![PageTexture::default()],
-            glide: Glide::default(),
-            page_glide: PageGlide::default(),
-            cursor: CursorTrail::default(),
+            panes: vec![Pane::new(0, 1)],
+            drawn_current: 0,
             blink: Blink::default(),
             shake: Shake::default(),
             refused: 0,
@@ -1095,7 +1216,7 @@ mod tests {
         let scale = v.ed.view.zoom * ppp;
         let size = [(600.0 * scale).round() as usize, (800.0 * scale).round() as usize];
         let tex = ctx.load_texture("page", egui::ColorImage::filled(size, Color32::WHITE), TextureOptions::LINEAR);
-        v.pages[0].shown = Some((tex.clone(), scale));
+        v.panes[0].pages[0].shown = Some((tex.clone(), scale));
         // The left of each time the page is drawn in a frame at `time`, and
         // of the cursor, and how long the viewer then sleeps.
         let mut run = |v: &mut Viewer, time: f64| {
@@ -1201,7 +1322,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let still = Drawn::still(v.ed.view.center);
                 let trail = Drawn::still(v.ed.view.center + Vec2::new(0.0, moved));
-                v.draw_pages(&ui.painter_at(area), area, 1.0, still, trail, None);
+                v.draw_pages(0, &ui.painter_at(area), area, 1.0, still, trail, None);
             });
             out.textures_delta.clear();
             let kind = |s: &EShape| match s {
@@ -1242,7 +1363,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let drawn = Drawn::still(v.ed.view.center);
             let trail = Drawn { scale: 0.9, ..drawn };
-            v.draw_pages(&ui.painter_at(area), area, 1.0, drawn, trail, None);
+            v.draw_pages(0, &ui.painter_at(area), area, 1.0, drawn, trail, None);
         });
         out.textures_delta.clear();
         let texts = out.shapes.iter().filter_map(|s| match &s.shape {
@@ -1307,7 +1428,7 @@ mod tests {
         // Where no page is drawn some time, the background is drawn that
         // time instead: between the pages and beside them.
         let mut v = viewer();
-        v.pages.push(PageTexture::default());
+        v.panes[0].pages.push(PageTexture::default());
         let page = crate::pdf::PageInfo { size: Vec2::new(500.0, 800.0), origin: Vec2::ZERO };
         v.ed.open(vec![page; 2], Vec::new(), Vec2::new(800.0, 600.0));
         v.ed.view.set_zoom(1.0);
@@ -1317,7 +1438,7 @@ mod tests {
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let drawn = Drawn::still(v.ed.view.center);
             let trail = Drawn::still(v.ed.view.center + Vec2::new(0.0, 40.0));
-            v.draw_pages(&ui.painter_at(area), area, 1.0, drawn, trail, None);
+            v.draw_pages(0, &ui.painter_at(area), area, 1.0, drawn, trail, None);
         });
         out.textures_delta.clear();
         // What each time covers: the pages, then the background.
@@ -1348,7 +1469,7 @@ mod tests {
     #[test]
     fn pages_are_drawn_from_where_they_were_to_a_new_layout() {
         let mut v = viewer();
-        v.pages.push(PageTexture::default());
+        v.panes[0].pages.push(PageTexture::default());
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
         v.ed.open(vec![page; 2], Vec::new(), Vec2::new(800.0, 600.0));
         v.ed.view.set_zoom(0.5);
@@ -1357,10 +1478,10 @@ mod tests {
         // The pages drawn in a frame `dt` seconds on, as the app draws it,
         // with each time drawn of the first.
         let frame = |v: &mut Viewer, dt: f32| {
-            let drawn = v.glide.step(&v.ed.view, dt);
-            v.page_glide.step(&v.ed.view, drawn, dt);
+            let drawn = v.panes[0].glide.step(&v.ed.view, dt);
+            v.panes[0].page_glide.step(&v.ed.view, drawn, dt);
             let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                v.draw_pages(&ui.painter_at(area), area, 1.0, drawn, v.glide.trail(drawn), None);
+                v.draw_pages(0, &ui.painter_at(area), area, 1.0, drawn, v.panes[0].glide.trail(drawn), None);
             });
             out.textures_delta.clear();
             let rects = out.shapes.iter().filter_map(|s| if let EShape::Rect(r) = &s.shape { Some(r.rect) } else { None });
@@ -1396,7 +1517,7 @@ mod tests {
         let mut v = viewer();
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
         v.ed.open(vec![page; 9], Vec::new(), Vec2::new(800.0, 600.0));
-        v.pages = (0..9).map(|_| PageTexture::default()).collect();
+        v.panes[0].pages = (0..9).map(|_| PageTexture::default()).collect();
         let (tx, rx) = std::sync::mpsc::channel();
         v.worker.tx = tx;
         // 0 1 2
@@ -1431,12 +1552,14 @@ mod tests {
             let mut v = viewer();
             let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
             v.ed.open(vec![page; 13], Vec::new(), Vec2::new(800.0, 600.0));
-            v.pages = (0..13).map(|_| PageTexture { shown: Some((tex.clone(), 0.5)), requested: None }).collect();
+            let shown = || PageTexture { shown: Some((tex.clone(), 0.5)), requested: None };
+            v.panes[0].pages = (0..13).map(|_| shown()).collect();
             v.ed.view.set_layout(layout);
             v.ed.view.set_zoom(0.5);
             v.ed.view.center = v.ed.view.page_rect(5).center();
             v.request_renders(1.0);
-            assert!(v.pages[kept].shown.is_some() && v.pages[freed].shown.is_none(), "{kept} {freed}");
+            let pages = &v.panes[0].pages;
+            assert!(pages[kept].shown.is_some() && pages[freed].shown.is_none(), "{kept} {freed}");
         }
     }
 
@@ -1452,12 +1575,12 @@ mod tests {
         let size = [(600.0 * scale).round() as usize, (800.0 * scale).round() as usize];
         let image = egui::ColorImage::filled(size, Color32::WHITE);
         let tex = ctx.load_texture("page", image, TextureOptions::LINEAR);
-        v.pages[0].shown = Some((tex.clone(), scale));
+        v.panes[0].pages[0].shown = Some((tex.clone(), scale));
         let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let drawn = Drawn::still(v.ed.view.center);
             let trail = Drawn { scale: 0.9, ..drawn };
-            v.draw_pages(&ui.painter_at(area), area, 1.0, drawn, trail, None);
+            v.draw_pages(0, &ui.painter_at(area), area, 1.0, drawn, trail, None);
         });
         out.textures_delta.clear();
         let widths = out.shapes.iter().filter_map(|s| match &s.shape {
@@ -1470,6 +1593,69 @@ mod tests {
         for (k, w) in widths.iter().enumerate().skip(1) {
             assert!(*w < widths[k - 1], "{widths:?}");
         }
+    }
+
+    #[test]
+    fn windows_share_the_screen_and_render_at_their_own_zoom() {
+        use eframe::App;
+        let mut v = viewer_on_a_glyph();
+        let (tx, rx) = std::sync::mpsc::channel();
+        v.worker.tx = tx;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        v.worker.rx = Mutex::new(done_rx);
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut run = |v: &mut Viewer| {
+            let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0 + STATUS_HEIGHT)));
+            let input = egui::RawInput { screen_rect, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| v.ui(ui, &mut frame));
+            out.textures_delta.clear();
+            out.shapes
+        };
+        run(&mut v);
+        let rendered = |rx: &std::sync::mpsc::Receiver<Request>| {
+            let r = rx.try_iter().filter_map(|r| match r {
+                Request::Render { window, page, scale } => Some((window, page, scale)),
+                _ => None,
+            });
+            r.collect::<Vec<_>>()
+        };
+        assert_eq!(rendered(&rx), [(0, 0, v.ed.view.zoom)]);
+        let image = || egui::ColorImage::filled([1, 1], Color32::WHITE);
+        done_tx.send(Response::Rendered { window: 0, page: 0, scale: v.ed.view.zoom, image: image() }).unwrap();
+        run(&mut v);
+        for k in ":vs".chars().map(Key::Char).chain([Key::Enter]) {
+            v.press(&ctx, k);
+        }
+        run(&mut v);
+        // Side by side, with a line between, and a status line below each.
+        let sizes = [0, 1].map(|i| v.ed.window_view(i).size);
+        assert_eq!(sizes, [Vec2::new(400.0, 580.0), Vec2::new(400.0 - SEPARATOR, 580.0)]);
+        // The new one, on the left, starts with the pages of the other, as
+        // they are at its zoom, rather than render them again.
+        assert_eq!(v.panes.iter().map(|p| p.id).collect::<Vec<_>>(), [0, 1]);
+        assert!(rendered(&rx).is_empty());
+        v.press(&ctx, Key::Char('+'));
+        run(&mut v);
+        let zoom = v.ed.view.zoom;
+        assert_eq!(rendered(&rx), [(1, 0, zoom)]);
+        // What is rendered goes to the window it is for.
+        done_tx.send(Response::Rendered { window: 1, page: 0, scale: zoom, image: image() }).unwrap();
+        run(&mut v);
+        let scales = v.panes.iter().map(|p| p.pages[0].shown.as_ref().map(|s| s.1)).collect::<Vec<_>>();
+        assert_eq!(scales, [Some(v.ed.window_view(0).zoom), Some(zoom)]);
+        // Closed, its renders still to come are cancelled.
+        v.press(&ctx, Key::Char('+'));
+        run(&mut v);
+        rendered(&rx);
+        for k in ":q".chars().map(Key::Char).chain([Key::Enter]) {
+            v.press(&ctx, k);
+        }
+        run(&mut v);
+        assert_eq!(v.panes.len(), 1);
+        let cancelled = rx.try_iter().any(|r| matches!(r, Request::Cancel { window: 1, page: 0 }));
+        assert!(cancelled);
+        assert_eq!(v.ed.window_view(0).size, Vec2::new(800.0, 600.0));
     }
 
     #[test]
@@ -1559,10 +1745,12 @@ mod e2e {
         v.blink.reset(ctx.input(|i| i.time));
         let settled = v.opened
             && v.ed.text.pages.iter().all(Option::is_some)
-            && v.pages.iter().all(|p| p.requested.is_none())
-            && !v.glide.moving(&v.ed.view)
-            && !v.page_glide.moving(&v.ed.view)
-            && !v.cursor.moving(cursor)
+            && v.panes.iter().all(|p| p.pages.iter().all(|p| p.requested.is_none()))
+            && v.panes.iter().enumerate().all(|(i, p)| {
+                let view = v.ed.window_view(i);
+                let cursor = cursor.filter(|_| i == v.ed.current_window());
+                !p.glide.moving(view) && !p.page_glide.moving(view) && !p.cursor.moving(cursor)
+            })
             && !v.shake.moving();
         script.frames += 1;
         match script.stage {

@@ -12,10 +12,11 @@ use crate::annot::Annot;
 use crate::pdf::{self, PageInfo};
 use crate::text::PageText;
 
+/// Renders are asked for by window, each rendering pages at its own zoom.
 pub enum Request {
-    Render { page: usize, scale: f32 },
-    /// Stops rendering `page` if a request for it is still queued.
-    Cancel { page: usize },
+    Render { window: u64, page: usize, scale: f32 },
+    /// Stops rendering `page` for `window` if a request for it is still queued.
+    Cancel { window: u64, page: usize },
     Save { annots: Vec<Annot> },
 }
 
@@ -23,7 +24,7 @@ pub enum Response {
     Opened { pages: Vec<PageInfo>, annots: Vec<Annot>, warning: Option<String> },
     Text { page: usize, text: PageText },
     /// Built here rather than on the UI thread, which only uploads it.
-    Rendered { page: usize, scale: f32, image: ColorImage },
+    Rendered { window: u64, page: usize, scale: f32, image: ColorImage },
     /// The annotations written.
     Saved(Result<Vec<Annot>, String>),
     Failed(String),
@@ -71,7 +72,7 @@ fn run(path: PathBuf, rx: Receiver<Request>, send: impl Fn(Response) -> bool) {
     if !send(Response::Opened { pages: opened.pages, annots: opened.annots, warning: opened.warning }) {
         return;
     }
-    let mut renders: VecDeque<(usize, f32)> = VecDeque::new();
+    let mut renders: VecDeque<(u64, usize, f32)> = VecDeque::new();
     loop {
         // Block only when there is nothing left to do in the background.
         let mut incoming = Vec::new();
@@ -84,12 +85,12 @@ fn run(path: PathBuf, rx: Receiver<Request>, send: impl Fn(Response) -> bool) {
         incoming.extend(rx.try_iter());
         for req in incoming {
             match req {
-                // Only the latest scale for a page matters.
-                Request::Render { page, scale } => {
-                    renders.retain(|r| r.0 != page);
-                    renders.push_back((page, scale));
+                // Only the latest scale for a page in a window matters.
+                Request::Render { window, page, scale } => {
+                    renders.retain(|r| (r.0, r.1) != (window, page));
+                    renders.push_back((window, page, scale));
                 }
-                Request::Cancel { page } => renders.retain(|r| r.0 != page),
+                Request::Cancel { window, page } => renders.retain(|r| (r.0, r.1) != (window, page)),
                 Request::Save { annots } => {
                     if !send(Response::Saved(pdf::save(&path, base_len, &annots, &mut stamp).map(|()| annots))) {
                         return;
@@ -97,10 +98,11 @@ fn run(path: PathBuf, rx: Receiver<Request>, send: impl Fn(Response) -> bool) {
                 }
             }
         }
-        let resp = if let Some((page, scale)) = renders.pop_front() {
+        let resp = if let Some((window, page, scale)) = renders.pop_front() {
             match pdf::render(&doc, page, scale, |[r, g, b]| Color32::from_rgb(r, g, b)) {
                 Ok((w, h, pixels)) => {
-                    Response::Rendered { page, scale, image: ColorImage::new([w as usize, h as usize], pixels) }
+                    let image = ColorImage::new([w as usize, h as usize], pixels);
+                    Response::Rendered { window, page, scale, image }
                 }
                 Err(e) => Response::Failed(format!("page {}: {e}", page + 1)),
             }
