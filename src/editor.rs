@@ -1626,7 +1626,8 @@ impl Editor {
                 }
             }
         }
-        if let Some((page, at)) = self.insert {
+        // Not in a window leaving its page out, over the top of the layout.
+        if let Some((page, at)) = self.insert.filter(|&(page, _)| view.laid_out(page)) {
             // A note edited keeps its own color.
             let color = self.editing.map_or(PALETTE[self.color].ink, |i| self.annots[i].color);
             note_shapes(&mut out, page, at, &format!("{}|", self.line), NOTE_SIZE, color);
@@ -3173,5 +3174,18 @@ mod tests {
         let still = Drawn::still(other.center);
         let outlined = e.window_shapes(0, still, still).iter().any(|s| matches!(s, Shape::Outline { page: 1, .. }));
         assert!(outlined);
+    }
+
+    #[test]
+    fn notes_being_written_show_only_in_windows_laying_out_their_page() {
+        let mut e = editor();
+        keys(&mut e, ":sp\n:layout 2-2\n");
+        window_keys(&mut e, "w");
+        keys(&mut e, "ix");
+        let typed = |e: &Editor, i: usize| {
+            let still = Drawn::still(e.window_view(i).center);
+            e.window_shapes(i, still, still).iter().any(|s| matches!(s, Shape::Text { text, .. } if text == "x|"))
+        };
+        assert_eq!((typed(&e, 0), typed(&e, 1)), (true, false));
     }
 }
