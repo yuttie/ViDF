@@ -1405,12 +1405,13 @@ impl Editor {
     }
 
     /// Runs a command typed over the overview of keys. As in Vim's help
-    /// window, `:q` closes it rather than ViDF; other commands close it
-    /// and run.
+    /// window, `:q` and `:close` close it rather than ViDF or the window
+    /// under it; other commands close it and run.
     fn help_command(&mut self, cmd: &str, fx: &mut Vec<Effect>) {
         match cmd {
             "" => self.mode = Mode::Help,
             "q" | "q!" => {}
+            n if n.len() >= 3 && "close".starts_with(n) => {}
             _ => self.command(cmd, fx),
         }
     }
@@ -3187,5 +3188,17 @@ mod tests {
             e.window_shapes(i, still, still).iter().any(|s| matches!(s, Shape::Text { text, .. } if text == "x|"))
         };
         assert_eq!((typed(&e, 0), typed(&e, 1)), (true, false));
+    }
+
+    #[test]
+    fn close_over_the_help_closes_it_rather_than_a_window() {
+        for start in ["", ":sp\n"] {
+            let mut e = editor();
+            keys(&mut e, start);
+            let n = e.window_count();
+            keys(&mut e, ":h\n");
+            assert_eq!(refused(&mut e, ":clo\n"), 0, "{start:?}");
+            assert_eq!((e.mode, e.help_shown(), e.window_count()), (Mode::Normal, false, n), "{start:?}");
+        }
     }
 }
