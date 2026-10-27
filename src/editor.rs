@@ -853,6 +853,11 @@ impl Editor {
     /// around the ends; with a count, to the window counted, as ^W w does.
     fn next_window(&mut self, back: bool) {
         let order = self.split.order();
+        // Refused with no other, as Vim rings the bell, unless counted 1.
+        if order.len() == 1 && self.count != Some(1) {
+            self.refused += 1;
+            return;
+        }
         let at = order.iter().position(|&w| w == self.current).unwrap_or(0);
         let to = match self.count {
             Some(n) => n.clamp(1, order.len()) - 1,
@@ -3048,6 +3053,12 @@ mod tests {
         // ^W p has no window to go back to.
         e.key(Key::Ctrl('w'));
         assert_eq!(refused(&mut e, "p"), 1);
+        // Nor ^W w and ^W W one to go to, but for the first counted, as in Vim.
+        for (count, k, n) in [("", 'w', 1), ("", 'W', 1), ("1", 'w', 0), ("2", 'W', 1)] {
+            keys(&mut e, count);
+            e.key(Key::Ctrl('w'));
+            assert_eq!(refused(&mut e, &k.to_string()), n, "{count}{k}");
+        }
     }
 
     #[test]
