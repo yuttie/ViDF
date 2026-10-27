@@ -146,6 +146,10 @@ fn open(
         dithering: false,
         // Ours instead, which lines them up with the rest of a line.
         system_font_fallback: false,
+        // Ctrl+C, Ctrl+X and Ctrl+V as keys, as egui would make clipboard
+        // events of them, and send none for Ctrl+V with nothing copied:
+        // ^W ^V splits the window, and ^V pastes only where text goes.
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     let fail = failure.clone();
@@ -534,6 +538,11 @@ impl Viewer {
                 }
                 Effect::Quit => self.quit(ctx),
                 Effect::Yank(text) => ctx.copy_text(text),
+                Effect::Paste => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                    // The text comes as an event, which the next frame takes.
+                    ctx.request_repaint();
+                }
             }
         }
     }
@@ -569,9 +578,7 @@ impl Viewer {
                     continue;
                 }
                 Event::Key { key, pressed: true, modifiers, .. } => convert_key(key, modifiers.ctrl).into_iter().collect(),
-                // egui turns these shortcuts into clipboard events.
-                Event::Copy => vec![Key::Ctrl('c')],
-                Event::Cut => vec![Key::Ctrl('x')],
+                // As ^V asks for it, or from a key of its own.
                 Event::Paste(text) => {
                     // Typed as a key, it shows the cursor again as a key does.
                     self.blink.reset(ctx.input(|i| i.time));
@@ -1143,6 +1150,24 @@ mod tests {
         out.textures_delta.clear();
         assert_eq!(v.ed.status().0, ":1");
         assert_eq!(v.blink.step(corners, hidden).0, 1.0);
+    }
+
+    #[test]
+    fn ctrl_v_asks_for_the_clipboard_to_paste() {
+        let mut v = viewer_on_a_glyph();
+        v.ed.key(Key::Char(':'));
+        let ctrl_v = Event::Key {
+            key: EguiKey::V,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        let input = egui::RawInput { events: vec![ctrl_v], ..Default::default() };
+        let mut out = egui::Context::default().run_ui(input, |ui| v.keyboard(ui.ctx()));
+        out.textures_delta.clear();
+        let asked = &out.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(asked.contains(&egui::ViewportCommand::RequestPaste), "{asked:?}");
     }
 
     #[test]

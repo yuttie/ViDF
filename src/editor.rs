@@ -40,6 +40,8 @@ pub enum Effect {
     Save,
     Quit,
     Yank(String),
+    /// Asks for the clipboard's text, which comes back through `paste`.
+    Paste,
 }
 
 pub enum Shape {
@@ -66,6 +68,8 @@ const CURRENT_MATCH_FILL: [f32; 4] = [1.0, 0.6, 0.0, 0.45];
 const NOTE_BACKGROUND: [f32; 4] = [1.0, 1.0, 0.97, 1.0];
 /// Lines kept between the cursor and the edge of the viewport, in points.
 const SCROLL_OFF: f32 = 36.0;
+/// What a paste where text cannot go says.
+const PASTE_HINT: &str = "paste into a note (i) or the command line (:)";
 /// Least width or height of a window split off, in logical pixels, as
 /// Vim refuses to split a window with no room for another.
 const MIN_WINDOW: f32 = 80.0;
@@ -266,7 +270,7 @@ impl Editor {
                 self.message.clear();
                 self.visual(k, &mut fx);
             }
-            Mode::Insert => self.insert_key(k),
+            Mode::Insert => self.insert_key(k, &mut fx),
             Mode::Command | Mode::Search { .. } => self.line_key(k, &mut fx),
             Mode::Help => {
                 self.message.clear();
@@ -604,6 +608,8 @@ impl Editor {
             Key::Char('u') => self.undo(),
             Key::Ctrl('r') => self.redo(),
             Key::Char(':') => self.start_line(Mode::Command),
+            // Not after ^W, where it splits the window.
+            Key::Ctrl('v') => self.fail(PASTE_HINT),
             Key::Char('/') => self.start_line(Mode::Search { forward: true }),
             Key::Char('?') => self.start_line(Mode::Search { forward: false }),
             Key::Esc => {}
@@ -1025,6 +1031,7 @@ impl Editor {
                 self.mode = if self.mode == (Mode::Visual { line }) { Mode::Normal } else { Mode::Visual { line } };
             }
             Key::Char('o') => std::mem::swap(&mut self.anchor, &mut self.cursor),
+            Key::Ctrl('v') => self.fail(PASTE_HINT),
             Key::Char('/') => self.start_line(Mode::Search { forward: true }),
             Key::Char('?') => self.start_line(Mode::Search { forward: false }),
             Key::Char(c @ ('g' | 'z' | ']' | '[' | '"' | 'c' | 'a' | 'f' | 'F' | 't' | 'T')) => {
@@ -1244,8 +1251,9 @@ impl Editor {
         self.mode = Mode::Insert;
     }
 
-    fn insert_key(&mut self, k: Key) {
+    fn insert_key(&mut self, k: Key, fx: &mut Vec<Effect>) {
         match k {
+            Key::Ctrl('v') => fx.push(Effect::Paste),
             Key::Esc | Key::Ctrl('c') => self.finish_insert(),
             Key::Enter => self.line.push('\n'),
             Key::Backspace => {
@@ -1267,8 +1275,9 @@ impl Editor {
         self.changed();
     }
 
-    /// Text from the clipboard, for a note being written or the command
-    /// line. Elsewhere it would run as keys, so it is refused.
+    /// Text from the clipboard, as ^V asks for it, for a note being
+    /// written or the command line. Elsewhere it would run as keys, so it
+    /// is refused.
     pub fn paste(&mut self, text: &str) {
         let blank = |c: char| if c == '\t' { Some(' ') } else { (!c.is_control()).then_some(c) };
         match self.mode {
@@ -1282,7 +1291,7 @@ impl Editor {
                 // Like a key that no command takes, it ends one begun.
                 self.pending.clear();
                 self.count = None;
-                self.fail("paste into a note (i) or the command line (:)");
+                self.fail(PASTE_HINT);
             }
             Mode::Help => {}
         }
@@ -1335,6 +1344,7 @@ impl Editor {
 
     fn line_key(&mut self, k: Key, fx: &mut Vec<Effect>) {
         match k {
+            Key::Ctrl('v') => fx.push(Effect::Paste),
             Key::Esc | Key::Ctrl('c') => self.leave_line(),
             Key::Backspace if self.line.is_empty() => self.leave_line(),
             Key::Backspace => {
@@ -3276,5 +3286,30 @@ mod tests {
             assert_eq!(refused(&mut e, ":clo\n"), 0, "{start:?}");
             assert_eq!((e.mode, e.help_shown(), e.window_count()), (Mode::Normal, false, n), "{start:?}");
         }
+    }
+
+    #[test]
+    fn ctrl_v_splits_after_ctrl_w_and_pastes_where_text_goes() {
+        let mut e = editor();
+        // As egui no longer turns it into a paste, it comes as a key.
+        e.key(Key::Ctrl('w'));
+        assert!(e.key(Key::Ctrl('v')).is_empty());
+        assert_eq!(e.window_count(), 2);
+        assert_eq!(e.split.order(), [1, 0]);
+        assert!(matches!(e.split, Split::Across(_)));
+        // Alone, it asks for the clipboard where text goes, and is refused
+        // where it would run as keys.
+        assert_eq!(refused(&mut e, ""), 0);
+        assert!(e.key(Key::Ctrl('v')).is_empty());
+        assert!(e.message.starts_with("paste into"));
+        keys(&mut e, "v");
+        assert!(e.key(Key::Ctrl('v')).is_empty());
+        assert_eq!(e.mode, Mode::Visual { line: false });
+        keys(&mut e, "\x1bi");
+        assert_eq!(e.key(Key::Ctrl('v')), [Effect::Paste]);
+        keys(&mut e, "\x1b:");
+        assert_eq!(e.key(Key::Ctrl('v')), [Effect::Paste]);
+        keys(&mut e, "\x1b/");
+        assert_eq!(e.key(Key::Ctrl('v')), [Effect::Paste]);
     }
 }
