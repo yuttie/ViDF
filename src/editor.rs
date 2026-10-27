@@ -708,7 +708,7 @@ impl Editor {
             }
             ("d", Key::Char('d')) => self.delete_at_cursor(),
             ("Z", Key::Char('Z')) => self.write_close(fx),
-            ("Z", Key::Char('Q')) => self.quit(true, fx),
+            ("Z", Key::Char('Q')) => self.quit(self.current, true, fx),
             _ => {}
         }
     }
@@ -816,20 +816,26 @@ impl Editor {
         self.go_to_window(i);
     }
 
-    /// Closes the current window, as `:close` does, unless it is the last.
-    fn close_window(&mut self) {
-        let i = self.current;
+    /// Closes window `i`, as `:close` does, unless it is the last; if it
+    /// is the current one, the window taking its room is current instead.
+    fn close_window(&mut self, i: usize) {
         let Some(to) = self.split.close(i) else {
             self.fail("cannot close the last window");
             return;
         };
         let gone = self.window_id(i);
-        // What the editor's fields hold goes with the window, and those
-        // of the window taking its room come in.
-        self.swap_window(i);
-        self.windows.remove(i);
-        self.current = to;
-        self.swap_window(to);
+        if i == self.current {
+            // What the editor's fields hold goes with the window, and those
+            // of the window taking its room come in.
+            self.swap_window(i);
+            self.windows.remove(i);
+            self.current = to;
+            self.swap_window(to);
+        } else {
+            self.windows.remove(i);
+            // Numbered as `split` now numbers it.
+            self.current -= usize::from(self.current > i);
+        }
         if self.previous == Some(gone) {
             self.previous = None;
         }
@@ -860,11 +866,18 @@ impl Editor {
         }
         let at = order.iter().position(|&w| w == self.current).unwrap_or(0);
         let to = match self.count {
-            Some(n) => n.clamp(1, order.len()) - 1,
-            None if back => (at + order.len() - 1) % order.len(),
-            None => (at + 1) % order.len(),
+            Some(_) => self.counted_window(),
+            None if back => order[(at + order.len() - 1) % order.len()],
+            None => order[(at + 1) % order.len()],
         };
-        self.go_to_window(order[to]);
+        self.go_to_window(to);
+    }
+
+    /// The window counted, in order on screen as Vim numbers them, or the
+    /// last with a count past it; with none, the current one.
+    fn counted_window(&self) -> usize {
+        let order = self.split.order();
+        self.count.map_or(self.current, |n| order[n.clamp(1, order.len()) - 1])
     }
 
     /// Goes back to the window last current, as ^W p does.
@@ -902,19 +915,23 @@ impl Editor {
             Key::Char('w') | Key::Ctrl('w') => self.next_window(false),
             Key::Char('W') => self.next_window(true),
             Key::Char('p') | Key::Ctrl('p') => self.previous_window(),
-            Key::Char('c') => self.close_window(),
-            Key::Char('q') | Key::Ctrl('q') => self.quit(false, fx),
-            Key::Char('o') | Key::Ctrl('o') => self.only_window(),
+            // With a count, of the window counted, as with `:close N` in Vim.
+            Key::Char('c') => self.close_window(self.counted_window()),
+            Key::Char('q') | Key::Ctrl('q') => self.quit(self.counted_window(), false, fx),
+            Key::Char('o') | Key::Ctrl('o') => {
+                self.go_to_window(self.counted_window());
+                self.only_window();
+            }
             _ => return false,
         }
         true
     }
 
-    /// Closes the window, or with only one, quits, as `:q` does, unless
+    /// Closes window `i`, or with only one, quits, as `:q` does, unless
     /// annotations are unsaved and not to be discarded.
-    fn quit(&mut self, discard: bool, fx: &mut Vec<Effect>) {
+    fn quit(&mut self, i: usize, discard: bool, fx: &mut Vec<Effect>) {
         if self.window_count() > 1 {
-            self.close_window();
+            self.close_window(i);
         } else if self.dirty() && !discard {
             self.fail("unsaved annotations (add ! to discard, or :wq)");
         } else {
@@ -1430,7 +1447,7 @@ impl Editor {
         if self.dirty() {
             fx.push(Effect::Save);
         }
-        self.close_window();
+        self.close_window(self.current);
     }
 
     /// Writes, then quits; quits right away if there is nothing to write.
@@ -1448,7 +1465,7 @@ impl Editor {
         match name {
             "" => {}
             "w" => fx.push(Effect::Save),
-            "q" | "q!" => self.quit(name == "q!", fx),
+            "q" | "q!" => self.quit(self.current, name == "q!", fx),
             "qa" if self.dirty() => self.fail("unsaved annotations (add ! to discard, or :wq)"),
             "qa" | "qa!" => fx.push(Effect::Quit),
             "wq" | "x" => self.write_close(fx),
@@ -1456,7 +1473,7 @@ impl Editor {
             // Any abbreviation down to Vim's.
             n if n.len() >= 2 && "split".starts_with(n) => self.split_window(false),
             n if n.len() >= 2 && "vsplit".starts_with(n) => self.split_window(true),
-            n if n.len() >= 3 && "close".starts_with(n) => self.close_window(),
+            n if n.len() >= 3 && "close".starts_with(n) => self.close_window(self.current),
             n if n.len() >= 2 && "only".starts_with(n) => self.only_window(),
             "clear" => {
                 if self.annots.is_empty() {
@@ -3059,6 +3076,26 @@ mod tests {
             e.key(Key::Ctrl('w'));
             assert_eq!(refused(&mut e, &k.to_string()), n, "{count}{k}");
         }
+    }
+
+    #[test]
+    fn window_commands_close_the_window_counted() {
+        let mut e = editor_pages(&[true, true, true]);
+        // On pages 3, 2 and 1 down the screen, the top one current.
+        keys(&mut e, ":sp\nJ:sp\nJ");
+        assert_eq!(e.split.order(), [2, 1, 0]);
+        // The second goes, and the current one stays as it was.
+        keys(&mut e, "2");
+        window_keys(&mut e, "c");
+        assert_eq!((e.window_count(), e.cursor.page, e.window_ruler(0)), (2, 2, "1/3  100%".into()));
+        // Past the last, the last.
+        keys(&mut e, "9");
+        assert!(window_keys(&mut e, "q").is_empty());
+        assert_eq!((e.window_count(), e.cursor.page), (1, 2));
+        // The one counted is the one left.
+        keys(&mut e, ":sp\ngg2");
+        window_keys(&mut e, "o");
+        assert_eq!((e.window_count(), e.cursor.page), (1, 2));
     }
 
     #[test]
