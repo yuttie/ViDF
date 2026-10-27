@@ -857,6 +857,8 @@ impl Viewer {
     /// others, at whole pixels. The current window's pages shake by
     /// `shake` and show the cursor.
     fn draw_windows(&mut self, ui: &egui::Ui, area: egui::Rect, ppp: f32, shake: f32) {
+        // At most 0.1 s, as egui suggests, so that after a stalled frame
+        // a glide goes on rather than landing at once.
         let (dt, time) = ui.input(|i| (i.stable_dt.min(0.1), i.time));
         let split = self.ed.window_count() > 1;
         let whole = Rect { min: Vec2::new(area.min.x, area.min.y), max: Vec2::new(area.max.x, area.max.y) };
