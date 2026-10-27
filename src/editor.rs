@@ -3114,7 +3114,9 @@ mod tests {
     #[test]
     fn windows_made_smaller_keep_the_cursor_on_screen() {
         let mut e = editor();
-        keys(&mut e, "j");
+        // On page 2: at the top of the document, the view kept on it
+        // would show the cursor however small the window.
+        keys(&mut e, "J");
         e.view.place(e.cursor_world().unwrap().center().y, 0.9);
         let on_screen = |e: &Editor| e.view.viewport().contains(e.cursor_world().unwrap().center());
         assert!(on_screen(&e));
