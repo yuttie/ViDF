@@ -739,10 +739,10 @@ impl Editor {
 
     /// Gives window `i` a viewport of `size`, keeping the view on the
     /// document, and the cursor on screen if it was, as Vim keeps it in
-    /// a window made smaller, unless the command line has moved the view,
-    /// as it does only in the current window.
+    /// a window made smaller, unless a search being typed has moved the
+    /// view, as it does only in the current window.
     pub fn resize_window(&mut self, i: usize, size: Vec2) {
-        let line = i == self.current && matches!(self.mode, Mode::Command | Mode::Search { .. });
+        let searching = i == self.current && matches!(self.mode, Mode::Search { .. });
         self.with_window(i, |e| {
             if e.view.size == size {
                 return;
@@ -750,7 +750,7 @@ impl Editor {
             let shown = e.cursor_world().is_some_and(|r| e.view.viewport().contains(r.center()));
             e.view.size = size;
             e.view.scroll(Vec2::ZERO);
-            if shown && !line {
+            if shown && !searching {
                 e.follow_cursor();
             }
         });
@@ -3192,6 +3192,17 @@ mod tests {
         e.key(Key::Esc);
         window_keys(&mut e, "w");
         assert_eq!(e.current_window(), 0);
+        assert!(e.view.viewport().contains(e.cursor_world().unwrap().center()));
+    }
+
+    #[test]
+    fn windows_made_smaller_keep_the_cursor_on_screen_as_a_command_is_typed() {
+        let mut e = editor();
+        keys(&mut e, "J");
+        e.view.place(e.cursor_world().unwrap().center().y, 0.9);
+        // Unlike a search, a command typed does not move the view.
+        keys(&mut e, ":");
+        e.resize_window(0, Vec2::new(624.0, 180.0));
         assert!(e.view.viewport().contains(e.cursor_world().unwrap().center()));
     }
 
