@@ -793,11 +793,13 @@ impl Viewer {
     }
 
     /// Draws window `i`'s status line over `rect`: where it is in the
-    /// document, standing out for the current window.
+    /// document, standing out for the current window, cut off where the
+    /// window is too narrow for it.
     fn window_status(&self, painter: &egui::Painter, rect: egui::Rect, i: usize) {
         let current = i == self.ed.current_window();
         let (background, ink) =
             if current { (STATUS_TEXT, STATUS_BACKGROUND) } else { (STATUS_BACKGROUND, WINDOW_STATUS_DIM) };
+        let painter = painter.with_clip_rect(rect);
         painter.rect_filled(rect, 0.0, background);
         let end = rect.right_center() - egui::vec2(8.0, 0.0);
         painter.text(end, Align2::RIGHT_CENTER, self.ed.window_ruler(i), FontId::monospace(WINDOW_STATUS_FONT), ink);
@@ -818,12 +820,14 @@ impl Viewer {
             let frame = egui::Rect::from_min_max(snapped(r.min), snapped(r.max));
             let mut pages = frame;
             if split {
+                // A window too small for them is all line, rather than
+                // drawn over the windows beside it.
                 if frame.right() < area.right() - 0.5 {
-                    pages.max.x -= SEPARATOR;
+                    pages.max.x = (frame.right() - SEPARATOR).max(frame.left());
                     let line = egui::Rect::from_x_y_ranges(pages.right()..=frame.right(), frame.y_range());
                     ui.painter().rect_filled(line, 0.0, STATUS_BACKGROUND);
                 }
-                pages.max.y -= WINDOW_STATUS_HEIGHT;
+                pages.max.y = (frame.bottom() - WINDOW_STATUS_HEIGHT).max(frame.top());
                 let bar = egui::Rect::from_x_y_ranges(pages.x_range(), pages.bottom()..=frame.bottom());
                 self.window_status(ui.painter(), bar, i);
             }
@@ -1656,6 +1660,47 @@ mod tests {
         let cancelled = rx.try_iter().any(|r| matches!(r, Request::Cancel { window: 1, page: 0 }));
         assert!(cancelled);
         assert_eq!(v.ed.window_view(0).size, Vec2::new(800.0, 600.0));
+    }
+
+    #[test]
+    fn status_lines_stay_in_their_windows_however_small() {
+        use eframe::App;
+        let mut v = viewer_on_a_glyph();
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut run = |v: &mut Viewer, w: f32, h: f32| {
+            let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h + STATUS_HEIGHT)));
+            let input = egui::RawInput { screen_rect, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| v.ui(ui, &mut frame));
+            out.textures_delta.clear();
+            out.shapes
+        };
+        run(&mut v, 800.0, 600.0);
+        // Two windows on the left, one above the other, and one right of
+        // them, then the screen made too small for their status lines.
+        for k in [":vs", ":sp"].iter().flat_map(|c| c.chars().map(Key::Char).chain([Key::Enter])) {
+            v.press(&ctx, k);
+        }
+        run(&mut v, 800.0, 600.0);
+        let (w, h) = (100.0, 30.0);
+        let shapes = run(&mut v, w, h);
+        let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(w, h));
+        let whole = Rect { min: Vec2::ZERO, max: Vec2::new(w, h) };
+        let to_egui = |r: Rect| egui::Rect::from_min_max(Pos2::new(r.min.x, r.min.y), Pos2::new(r.max.x, r.max.y));
+        let frames: Vec<egui::Rect> = v.ed.window_rects(whole).into_iter().map(|(_, r)| to_egui(r)).collect();
+        assert_eq!(frames.len(), 3);
+        // Each line and its text in a window, where they are seen.
+        for s in &shapes {
+            let status = match &s.shape {
+                EShape::Rect(r) => [STATUS_TEXT, STATUS_BACKGROUND].contains(&r.fill),
+                EShape::Text(_) => true,
+                _ => false,
+            };
+            let seen = s.shape.visual_bounding_rect().intersect(s.clip_rect).intersect(area);
+            if status && seen.is_positive() {
+                assert!(frames.iter().any(|f| f.expand(1e-3).contains_rect(seen)), "{seen:?} in {frames:?}");
+            }
+        }
     }
 
     #[test]
