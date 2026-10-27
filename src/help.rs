@@ -27,9 +27,17 @@ pub const SECTIONS: &[Section] = &[
             ("{ }", "previous, next block of text"),
             ("gg G", "start, end of the PDF; with a count, page N"),
             ("J K", "next, previous page"),
-            ("^W h j k l", "the page left, below, above, right"),
             ("H M L", "top, middle, bottom of the screen"),
             ("]a [a", "next, previous annotation"),
+        ],
+    },
+    Section {
+        title: "Windows",
+        keys: &[
+            (":sp :vs", "split, side by side; also ^W s ^W v"),
+            ("^W h j k l", "the window left, below, above, right"),
+            ("^W w W p", "next, previous window; the last one used"),
+            (":clo :on", "close the window, all others; ^W c ^W o"),
         ],
     },
     Section {
@@ -88,9 +96,9 @@ pub const SECTIONS: &[Section] = &[
         title: "Commands",
         keys: &[
             (":w", "write the annotations into the PDF"),
-            (":q", "quit; :q! discards unsaved annotations"),
-            (":wq ZZ", "write if needed and quit; also :x"),
-            ("ZQ", "quit without writing"),
+            (":q", "close the window or quit; :q! discards"),
+            (":wq ZZ", "write if needed and :q; also :x"),
+            ("ZQ", "as :q!; :qa quits all windows"),
             (":clear", "remove all; then :w restores the PDF"),
             (":color red", "choose a color by name"),
             (":zoom N", "zoom to N percent"),
