@@ -739,9 +739,10 @@ impl Editor {
 
     /// Gives window `i` a viewport of `size`, keeping the view on the
     /// document, and the cursor on screen if it was, as Vim keeps it in
-    /// a window made smaller, unless the command line has moved the view.
+    /// a window made smaller, unless the command line has moved the view,
+    /// as it does only in the current window.
     pub fn resize_window(&mut self, i: usize, size: Vec2) {
-        let line = matches!(self.mode, Mode::Command | Mode::Search { .. });
+        let line = i == self.current && matches!(self.mode, Mode::Command | Mode::Search { .. });
         self.with_window(i, |e| {
             if e.view.size == size {
                 return;
@@ -3128,6 +3129,20 @@ mod tests {
         e.resize_window(0, Vec2::new(624.0, 180.0));
         assert!(!on_screen(&e));
         assert_eq!(e.view.center.x, center.x);
+    }
+
+    #[test]
+    fn windows_made_smaller_keep_the_cursor_on_screen_while_searching_in_another() {
+        let mut e = editor();
+        keys(&mut e, "J");
+        e.view.place(e.cursor_world().unwrap().center().y, 0.9);
+        keys(&mut e, ":sp\n/");
+        // The search moves the view of the current window only.
+        e.resize_window(0, Vec2::new(624.0, 180.0));
+        e.key(Key::Esc);
+        window_keys(&mut e, "w");
+        assert_eq!(e.current_window(), 0);
+        assert!(e.view.viewport().contains(e.cursor_world().unwrap().center()));
     }
 
     #[test]
