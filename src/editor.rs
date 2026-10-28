@@ -1651,6 +1651,8 @@ impl Editor {
     pub fn compose(&mut self, text: &str) {
         if (self.line_preedit().is_some() || self.mode == Mode::Insert) && self.preedit != text {
             self.preedit = text.to_owned();
+            // As a note grows down with it.
+            self.follow_insert();
             self.changed();
         }
     }
@@ -3216,6 +3218,17 @@ mod tests {
         keys(&mut e, "i");
         assert_eq!(e.editing, Some(1));
         assert!(typed_shown(&e));
+    }
+
+    #[test]
+    fn notes_stay_on_screen_as_they_grow_with_what_is_composed() {
+        let mut e = editor();
+        // At the bottom of the screen, down past it as it grows.
+        keys(&mut e, "i3J\n");
+        e.compose(&"にほんごのぶんしょう".repeat(8));
+        let (page, rect, _) = e.composing().unwrap();
+        let (r, view) = (e.view.rect_to_world(page, rect), e.view.viewport());
+        assert!(view.contains(r.min), "{r:?} off {view:?}");
     }
 
     #[test]
