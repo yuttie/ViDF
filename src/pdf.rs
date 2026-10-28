@@ -867,6 +867,15 @@ mod tests {
     }
 
     #[test]
+    fn notes_write_letters_as_their_fonts_encode_them() {
+        // A letter beyond the BMP in two UTF-16 units, and the delimiters
+        // of strings as any other byte.
+        let pdf = with_annots(&classic_pdf(0), &[note("𠀋の (\\)")]).unwrap();
+        let notes = note_appearances(&pdf);
+        assert!(notes[0].0.contains("/Japan1 9 Tf <d840dc0b306e> Tj\n/Helv 9 Tf <20285c29> Tj\n"), "{}", notes[0].0);
+    }
+
+    #[test]
     fn notes_are_laid_out_as_mupdf_lays_them_out() {
         laid_out_as_mupdf(classic_pdf(0));
         // MuPDF turns the text on a page turned a quarter.
