@@ -1776,9 +1776,10 @@ impl Editor {
                 _ => {}
             }
         }
-        // A search being typed, or a jump, shows its matches instead.
+        // A search being typed shows its matches instead, and a jump does
+        // in its own window, the only one it labels.
         let needle = match self.mode {
-            Mode::Jump => None,
+            Mode::Jump if current => None,
             Mode::Search { .. } if !self.line.is_empty() => Some(&self.line),
             _ if self.matches_shown => self.last_search.as_ref().map(|(s, _)| s),
             _ => None,
@@ -2292,6 +2293,23 @@ mod tests {
         // Not those of the other window, on the first page, made smaller.
         e.resize_window(0, Vec2::new(624.0, 300.0));
         assert_eq!(e.jump.targets, targets);
+    }
+
+    #[test]
+    fn jumps_leave_the_matches_shown_in_other_windows() {
+        let mut e = editor();
+        keys(&mut e, "/beta\n:sp\n");
+        let outlines = |e: &Editor, i: usize| {
+            let still = Drawn::still(e.window_view(i).center);
+            e.window_shapes(i, still, still).iter().filter(|s| matches!(s, Shape::Outline { .. })).count()
+        };
+        let (current, other) = (e.current_window(), 1 - e.current_window());
+        let shown = outlines(&e, other);
+        assert!(shown > 0);
+        // Only the jump's own in its window.
+        keys(&mut e, "sgam");
+        assert_eq!(outlines(&e, other), shown);
+        assert_eq!(outlines(&e, current), e.jump.targets.len());
     }
 
     #[test]
