@@ -123,6 +123,8 @@ impl Placing {
 const SCROLL_OFF: f32 = 36.0;
 /// What a paste where text cannot go says.
 const PASTE_HINT: &str = "paste into a note (i) or the command line (:)";
+/// What it says while a note is placed, before it takes text.
+const PLACE_PASTE_HINT: &str = "write the note here (Enter), then paste";
 /// Least width or height of a window split off, in logical pixels, as
 /// Vim refuses to split a window with no room for another.
 const MIN_WINDOW: f32 = 80.0;
@@ -1506,6 +1508,7 @@ impl Editor {
                 self.mode = Mode::Normal;
                 return;
             }
+            Key::Ctrl('v') => return self.fail(PLACE_PASTE_HINT),
             _ => return self.fail("place the note (h j k l), or write it here (Enter)"),
         };
         // Inside the page, unless the box is larger.
@@ -1560,7 +1563,7 @@ impl Editor {
                 // Like a key that no command takes, it ends one begun.
                 self.pending.clear();
                 self.count = None;
-                self.fail(PASTE_HINT);
+                self.fail(if self.mode == Mode::Place { PLACE_PASTE_HINT } else { PASTE_HINT });
             }
             Mode::Help => {}
             Mode::Jump => self.type_jump(&one_line()),
@@ -3735,6 +3738,20 @@ mod tests {
         e.paste("2\n");
         keys(&mut e, "\n");
         assert_eq!(e.cursor.page, 1);
+    }
+
+    #[test]
+    fn pastes_while_placing_a_note_wait_for_it_to_be_written() {
+        let mut e = editor();
+        keys(&mut e, "i");
+        e.paste("x");
+        assert_eq!((e.mode, e.message.as_str()), (Mode::Place, PLACE_PASTE_HINT));
+        keys(&mut e, "h");
+        assert!(e.key(Key::Ctrl('v')).is_empty());
+        assert_eq!(e.message, PLACE_PASTE_HINT);
+        // The hint names Enter, which then takes the paste.
+        keys(&mut e, "\n");
+        assert_eq!(e.key(Key::Ctrl('v')), [Effect::Paste]);
     }
 
     #[test]
