@@ -637,6 +637,45 @@ mod tests {
         assert_eq!(at(rect.max.x - 1.0, rect.max.y - 1.0)[2], (NOTE_FILL[2] * 255.0).round() as u8);
     }
 
+    /// `classic_pdf(0)` with its page turned a quarter, and its media box
+    /// away from the origin.
+    fn turned_pdf() -> Vec<u8> {
+        let doc = PdfDocument::from_bytes(&classic_pdf(0)).unwrap();
+        let mut page = doc.find_page(0).unwrap();
+        let mut media = doc.new_array().unwrap();
+        for v in [100, 50, 400, 250] {
+            media.array_push(PdfObject::new_int(v).unwrap()).unwrap();
+        }
+        page.dict_put("MediaBox", media).unwrap();
+        page.dict_put("Rotate", PdfObject::new_int(90).unwrap()).unwrap();
+        let mut out = Vec::new();
+        doc.write_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn notes_keep_their_place_on_turned_pages() {
+        let (at, anchor, text) = (Vec2::new(110.5, 40.25), Vec2::new(30.5, 200.75), "why?");
+        let width = natural_width(text, 9.0) + 0.3;
+        let kind = AnnotKind::Note { at, width, text: text.into(), size: 9.0, anchor: Some(anchor) };
+        let out = with_annots(&turned_pdf(), &[Annot { page: 0, color: [0.8, 0.1, 0.1], kind }]).unwrap();
+        let doc = PdfDocument::from_bytes(&out).unwrap();
+        let AnnotKind::Note { at: a, width: w, anchor: Some(p), .. } = own_update(&doc, &out).unwrap().1[0].kind else {
+            panic!("no anchor read back");
+        };
+        // MuPDF's own setter for the line would put it elsewhere on such a
+        // page, as it maps the points the wrong way.
+        assert!((a - at).length() < 1e-3 && (w - width).abs() < 1e-3 && (p - anchor).length() < 1e-3, "{a} {w} {p}");
+        let scale = 4.0;
+        let (pw, _, px) = render(&doc, 0, scale, |p| p).unwrap();
+        let at = |x: f32, y: f32| px[(y * scale) as usize * pw as usize + (x * scale) as usize];
+        let rect = note_rect(a, w, text, 9.0);
+        let mid = (anchor + leader_end(rect, anchor)) / 2.0;
+        let near = (-2..=2).flat_map(|dx| (-2..=2).map(move |dy| (dx as f32 / scale, dy as f32 / scale)));
+        assert!(near.map(|(dx, dy)| at(mid.x + dx, mid.y + dy)).any(|p| p[1] < 230), "no line at {mid}");
+        assert_eq!(at(rect.max.x - 1.0, rect.max.y - 1.0)[2], (NOTE_FILL[2] * 255.0).round() as u8);
+    }
+
     #[test]
     fn notes_take_any_text() {
         let base = classic_pdf(0);
