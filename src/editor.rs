@@ -1524,9 +1524,14 @@ impl Editor {
             LABEL_KEYS.chars().filter(|&c| self.matches_on_screen(&format!("{needle}{c}")).is_empty()).collect()
         };
         let labels = labels(&keys, found.len());
-        self.jump.targets = labels.into_iter().zip(found).map(|(l, (a, b))| (l, a, b)).collect();
-        self.jump.prefix = None;
-        self.changed();
+        let targets: Vec<_> = labels.into_iter().zip(found).map(|(l, (a, b))| (l, a, b)).collect();
+        // The first letter of a label of two typed stands while the labels
+        // do, as when the text read since adds no match on screen.
+        if targets != self.jump.targets {
+            self.jump.targets = targets;
+            self.jump.prefix = None;
+            self.changed();
+        }
     }
 
     /// Whether the overview of keys is on screen.
@@ -1931,12 +1936,18 @@ mod tests {
         editor_pages(&[true, true])
     }
 
-    /// One page with lines starting at the given points. Letters are 6pt
-    /// wide and spaces 3pt, like the spaces MuPDF puts between words.
+    /// One page with lines as `text_with` lays them out.
     fn editor_with(lines: &[(&str, f32, f32)]) -> Editor {
         let mut e = Editor::default();
         let page = PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
         e.open(vec![page], vec![], Vec2::new(624.0, 400.0));
+        e.set_text(0, text_with(lines));
+        e
+    }
+
+    /// Lines starting at the given points. Letters are 6pt wide and
+    /// spaces 3pt, like the spaces MuPDF puts between words.
+    fn text_with(lines: &[(&str, f32, f32)]) -> PageText {
         let mut t = PageText::default();
         for (li, &(s, mut x, y)) in lines.iter().enumerate() {
             let glyphs: Vec<Glyph> = s
@@ -1951,8 +1962,7 @@ mod tests {
                 .collect();
             t.push_line(li as u32, glyphs);
         }
-        e.set_text(0, t);
-        e
+        t
     }
 
     fn keys(e: &mut Editor, s: &str) -> Vec<Effect> {
@@ -2108,6 +2118,22 @@ mod tests {
         assert_eq!(refused(&mut e, "X"), 1);
         keys(&mut e, &label[1..]);
         assert_eq!((e.mode, e.cursor.idx), (Mode::Normal, at));
+    }
+
+    #[test]
+    fn jumps_keep_the_first_letter_of_a_label_as_text_is_read() {
+        let mut e = Editor::default();
+        let page = PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+        e.open(vec![page; 2], vec![], Vec2::new(624.0, 400.0));
+        e.set_text(0, text_with(&[(&"x ".repeat(40), 20.0, 100.0)]));
+        keys(&mut e, ":zoom 40\nsx");
+        let (label, at) = e.jump.targets.iter().map(|t| (t.0.clone(), t.1)).find(|t| t.0.len() == 2).unwrap();
+        keys(&mut e, &label[..1]);
+        // The page below, on screen, read with none of the matches.
+        assert!(e.view.shows(1));
+        e.set_text(1, sample_text());
+        keys(&mut e, &label[1..]);
+        assert_eq!((e.mode, e.cursor), (Mode::Normal, at));
     }
 
     #[test]
