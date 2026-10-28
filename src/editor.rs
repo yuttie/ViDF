@@ -1359,6 +1359,8 @@ impl Editor {
             self.insert = Some((self.annots[i].page, *at, *width, *anchor));
             self.editing = Some(i);
             self.mode = Mode::Insert;
+            // Which may be far from its glyph.
+            self.follow_insert();
             return;
         }
         let b = g.quad.bbox();
@@ -1439,6 +1441,18 @@ impl Editor {
             if p.mark.is_some() {
                 self.view.ensure_visible(self.view.rect_to_world(p.page, Rect { min: p.at, max: p.at + CELL }), margin);
             }
+        }
+    }
+
+    /// Shows the note being written, and if not all of it fits, its last
+    /// line, which is typed on.
+    fn follow_insert(&mut self) {
+        if let Some((page, at, width, _)) = self.insert {
+            let margin = SCROLL_OFF * self.view.zoom;
+            let r = note_rect(at, width, &format!("{}|", self.line), NOTE_SIZE);
+            self.view.ensure_visible(self.view.rect_to_world(page, r), margin);
+            let last = Rect { min: Vec2::new(r.min.x, r.max.y - CELL.y - 2.0 * NOTE_PADDING), max: r.max };
+            self.view.ensure_visible(self.view.rect_to_world(page, last), margin);
         }
     }
 
@@ -1545,6 +1559,8 @@ impl Editor {
             Key::Char(c) => self.line.push(c),
             _ => return,
         }
+        // As it grows down.
+        self.follow_insert();
         self.changed();
     }
 
@@ -1559,7 +1575,10 @@ impl Editor {
             text.chars().filter_map(|c| if c == '\n' { Some(' ') } else { blank(c) }).collect()
         };
         match self.mode {
-            Mode::Insert => self.line.extend(text.chars().filter_map(|c| if c == '\n' { Some(c) } else { blank(c) })),
+            Mode::Insert => {
+                self.line.extend(text.chars().filter_map(|c| if c == '\n' { Some(c) } else { blank(c) }));
+                self.follow_insert();
+            }
             Mode::Command | Mode::Search { .. } => {
                 self.line.push_str(&one_line());
                 self.preview_search();
@@ -3097,6 +3116,32 @@ mod tests {
         assert_eq!((e.mode, e.pending.as_str()), (Mode::Place, ""));
         keys(&mut e, "\x1b");
         assert_eq!(e.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn notes_being_written_stay_on_screen() {
+        let mut e = editor();
+        // The line typed on, at the bottom of the note.
+        let typed_shown = |e: &Editor| {
+            let (page, at, width, _) = e.insert.unwrap();
+            let r = e.view.rect_to_world(page, note_rect(at, width, &format!("{}|", e.line), NOTE_SIZE));
+            e.view.viewport().contains(r.min)
+        };
+        // Down past the bottom of the screen as it grows.
+        keys(&mut e, "i3J\n");
+        for c in "a note that grows down past the bottom of the screen ".repeat(4).chars() {
+            keys(&mut e, &c.to_string());
+            assert!(typed_shown(&e), "{:?}", e.line);
+        }
+        e.paste(&"and pasted ".repeat(10));
+        assert!(typed_shown(&e));
+        // Far from its glyph, edited from there.
+        keys(&mut e, "\x1bggwiG\nfar\x1bggw");
+        let r = e.view.rect_to_world(0, note_rect_of(&e, 1));
+        assert!(!e.view.viewport().contains(r.center()));
+        keys(&mut e, "i");
+        assert_eq!(e.editing, Some(1));
+        assert!(typed_shown(&e));
     }
 
     #[test]
