@@ -19,7 +19,7 @@ pub struct Annot {
 }
 
 /// Width of a glyph in the UI's monospace font, relative to the font size.
-const CHAR_WIDTH: f32 = 0.6;
+pub const CHAR_WIDTH: f32 = 0.6;
 const LINE_HEIGHT: f32 = 1.25;
 pub const NOTE_PADDING: f32 = 2.0;
 pub const NOTE_SIZE: f32 = 9.0;
