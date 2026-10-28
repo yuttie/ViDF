@@ -22,7 +22,7 @@ const SHUTTER: f32 = 0.5;
 /// The corners of a quad, in world positions.
 type Corners = [Vec2; 4];
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct View {
     pub pages: Vec<PageInfo>,
     layout: Layout,
@@ -339,6 +339,7 @@ impl View {
 
 /// A row of pages laid out: its top and bottom, in points from the top
 /// of the layout, and its pages, left to right.
+#[derive(Clone)]
 struct Row {
     top: f32,
     bottom: f32,

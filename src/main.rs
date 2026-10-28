@@ -7,6 +7,7 @@ mod help;
 mod layout;
 mod multiply;
 mod pdf;
+mod split;
 mod text;
 mod view;
 mod worker;

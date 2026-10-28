@@ -5,6 +5,7 @@ use crate::geom::{Rect, Vec2};
 use crate::annot::{note_rect, swatch_by_key, swatch_by_name, Annot, AnnotKind, NOTE_SIZE, PALETTE};
 use crate::layout::Layout;
 use crate::pdf::PageInfo;
+use crate::split::Split;
 use crate::text::{DocText, PageText, Pos, Quad};
 use crate::view::{Drawn, View};
 
@@ -39,6 +40,8 @@ pub enum Effect {
     Save,
     Quit,
     Yank(String),
+    /// Asks for the clipboard's text, which comes back through `paste`.
+    Paste,
 }
 
 pub enum Shape {
@@ -65,6 +68,23 @@ const CURRENT_MATCH_FILL: [f32; 4] = [1.0, 0.6, 0.0, 0.45];
 const NOTE_BACKGROUND: [f32; 4] = [1.0, 1.0, 0.97, 1.0];
 /// Lines kept between the cursor and the edge of the viewport, in points.
 const SCROLL_OFF: f32 = 36.0;
+/// What a paste where text cannot go says.
+const PASTE_HINT: &str = "paste into a note (i) or the command line (:)";
+/// Least width or height of a window split off, in logical pixels, as
+/// Vim refuses to split a window with no room for another.
+const MIN_WINDOW: f32 = 80.0;
+
+/// What a window has of its own, as a Vim window has its own view of the
+/// buffer: where it looks and its cursor. The current window's are the
+/// editor's own fields instead, and its place here is left stale.
+#[derive(Clone, Default)]
+struct Window {
+    /// Never used for another window, so that the app can tell them apart.
+    id: u64,
+    view: View,
+    cursor: Pos,
+    sticky_x: Option<(Pos, f32)>,
+}
 
 #[derive(Default)]
 pub struct Editor {
@@ -78,14 +98,19 @@ pub struct Editor {
     /// Column kept by `j` and `k`, valid while the cursor stays where they
     /// left it.
     sticky_x: Option<(Pos, f32)>,
-    /// The page with no text that ^W last went to, which the cursor could
-    /// not, and the cursor then: the next ^W goes on from there while the
-    /// cursor stays and the page is shown.
-    beside: Option<(usize, Pos)>,
     anchor: Pos,
     pub mode: Mode,
     pending: String,
     count: Option<usize>,
+    /// Every window, numbered as `split` numbers them; none until a split,
+    /// before which the only window is the current one.
+    windows: Vec<Window>,
+    split: Split,
+    current: usize,
+    /// The window ^W p goes back to.
+    previous: Option<u64>,
+    /// The id the next window split off takes.
+    next_id: u64,
     pub line: String,
     /// Note being typed in insert mode, and the annotation it replaces.
     insert: Option<(usize, Vec2)>,
@@ -139,6 +164,7 @@ impl Editor {
         self.text.pages = vec![None; pages.len()];
         self.text.hidden.clear();
         self.view = View::new(pages, viewport);
+        (self.windows, self.split, self.current, self.previous) = (Vec::new(), Split::default(), 0, None);
         self.saved = annots.clone();
         self.annots = annots;
         self.changed();
@@ -148,13 +174,20 @@ impl Editor {
         if let Some(slot) = self.text.pages.get_mut(page) {
             *slot = Some(text);
         }
-        // Put the cursor on the first text that is visible.
-        if !self.text.is_valid(self.cursor)
-            && let Some(p) = self.text_from(self.view.current_page())
-        {
-            self.cursor = p;
-            self.anchor = p;
-            self.changed();
+        // Put the cursor on the first text that is visible, in each window.
+        for i in 0..self.window_count() {
+            let current = i == self.current;
+            self.with_window(i, |e| {
+                if !e.text.is_valid(e.cursor)
+                    && let Some(p) = e.text_from(e.view.current_page())
+                {
+                    e.cursor = p;
+                    if current {
+                        e.anchor = p;
+                    }
+                    e.changed();
+                }
+            });
         }
         // A search being typed may find a nearer match in the text read since.
         if let Mode::Search { forward } = self.mode
@@ -237,7 +270,7 @@ impl Editor {
                 self.message.clear();
                 self.visual(k, &mut fx);
             }
-            Mode::Insert => self.insert_key(k),
+            Mode::Insert => self.insert_key(k, &mut fx),
             Mode::Command | Mode::Search { .. } => self.line_key(k, &mut fx),
             Mode::Help => {
                 self.message.clear();
@@ -575,6 +608,8 @@ impl Editor {
             Key::Char('u') => self.undo(),
             Key::Ctrl('r') => self.redo(),
             Key::Char(':') => self.start_line(Mode::Command),
+            // Not after ^W, where it splits the window.
+            Key::Ctrl('v') => self.fail(PASTE_HINT),
             Key::Char('/') => self.start_line(Mode::Search { forward: true }),
             Key::Char('?') => self.start_line(Mode::Search { forward: false }),
             Key::Esc => {}
@@ -637,11 +672,7 @@ impl Editor {
                     self.refused += 1;
                 }
             }
-            // As Vim goes to the window beside.
-            ("^W", Key::Char('h') | Key::Ctrl('h') | Key::Left) => self.to_page_beside(0, -(n as isize)),
-            ("^W", Key::Char('j') | Key::Ctrl('j') | Key::Down) => self.to_page_beside(n as isize, 0),
-            ("^W", Key::Char('k') | Key::Ctrl('k') | Key::Up) => self.to_page_beside(-(n as isize), 0),
-            ("^W", Key::Char('l') | Key::Ctrl('l') | Key::Right) => self.to_page_beside(0, n as isize),
+            ("^W", k) if self.window_key(k, fx) => {}
             ("]", Key::Char('a')) => (0..n).for_each(|_| self.jump_annot(true)),
             ("[", Key::Char('a')) => (0..n).for_each(|_| self.jump_annot(false)),
             ("\"", Key::Char(c)) => match swatch_by_key(c) {
@@ -682,48 +713,249 @@ impl Editor {
                 self.find_char(ch, forward, till, false);
             }
             ("d", Key::Char('d')) => self.delete_at_cursor(),
-            ("Z", Key::Char('Z')) => self.write_quit(fx),
-            ("Z", Key::Char('Q')) => fx.push(Effect::Quit),
+            ("Z", Key::Char('Z')) => self.write_close(fx),
+            ("Z", Key::Char('Q')) => self.quit(self.current, true, fx),
             _ => {}
         }
     }
 
-    /// Moves the cursor to the page `rows` down and `cols` right of its
-    /// own in the layout, to the text nearest to where it was on its page,
-    /// so that pages side by side compare. To a page with no text, only
-    /// the view goes, and the next ^W goes on from there; with the cursor
-    /// off screen, it goes from the page on screen.
-    fn to_page_beside(&mut self, rows: isize, cols: isize) {
-        let on_screen = self.cursor_world().is_some_and(|r| self.view.viewport().contains(r.center()));
-        let from = match self.beside {
-            Some((page, cursor)) if cursor == self.cursor && self.view.shows(page) => page,
-            _ if on_screen => self.cursor.page,
-            _ => self.view.current_page(),
-        };
-        let Some(page) = self.view.layout().beside(from, rows, cols) else {
-            self.refused += 1;
+    pub fn window_count(&self) -> usize {
+        self.windows.len().max(1)
+    }
+
+    pub fn current_window(&self) -> usize {
+        self.current
+    }
+
+    /// What tells window `i` apart from the others, however they are
+    /// numbered as windows close.
+    pub fn window_id(&self, i: usize) -> u64 {
+        self.windows.get(i).map_or(0, |w| w.id)
+    }
+
+    /// Where window `i` looks.
+    pub fn window_view(&self, i: usize) -> &View {
+        if i == self.current { &self.view } else { &self.windows[i].view }
+    }
+
+    /// Where each window is in `area`, in order on screen, y down.
+    pub fn window_rects(&self, area: Rect) -> Vec<(usize, Rect)> {
+        self.split.rects(area)
+    }
+
+    /// Gives window `i` a viewport of `size`, keeping the view on the
+    /// document, and the cursor on screen if it was, as Vim keeps it in
+    /// a window made smaller, unless a search being typed has moved the
+    /// view, as it does only in the current window.
+    pub fn resize_window(&mut self, i: usize, size: Vec2) {
+        let searching = i == self.current && matches!(self.mode, Mode::Search { .. });
+        self.with_window(i, |e| {
+            if e.view.size == size {
+                return;
+            }
+            let shown = e.cursor_world().is_some_and(|r| e.view.viewport().contains(r.center()));
+            e.view.size = size;
+            e.view.scroll(Vec2::ZERO);
+            if shown && !searching {
+                e.follow_cursor();
+            }
+        });
+    }
+
+    /// Runs `f` on window `i` as if it were current.
+    fn with_window<T>(&mut self, i: usize, f: impl FnOnce(&mut Self) -> T) -> T {
+        if i == self.current {
+            return f(self);
+        }
+        let current = self.current;
+        self.swap_window(current);
+        self.swap_window(i);
+        let out = f(self);
+        self.swap_window(i);
+        self.swap_window(current);
+        out
+    }
+
+    /// Swaps what window `i` keeps for the editor's own fields.
+    fn swap_window(&mut self, i: usize) {
+        let w = &mut self.windows[i];
+        std::mem::swap(&mut self.view, &mut w.view);
+        std::mem::swap(&mut self.cursor, &mut w.cursor);
+        std::mem::swap(&mut self.sticky_x, &mut w.sticky_x);
+        // The text of pages left out of the view is not gone to.
+        self.text.hidden = (0..self.view.pages.len()).map(|p| !self.view.laid_out(p)).collect();
+    }
+
+    /// Makes window `i` current, leaving a selection, which is of the
+    /// window left, as Vim does.
+    fn go_to_window(&mut self, i: usize) {
+        if i == self.current {
+            return;
+        }
+        self.previous = Some(self.window_id(self.current));
+        let current = self.current;
+        self.swap_window(current);
+        self.swap_window(i);
+        self.current = i;
+        if self.selecting().is_some() {
+            self.mode = Mode::Normal;
+        }
+        self.changed();
+    }
+
+    /// Splits the current window in two, as `:split` does, or `:vsplit`
+    /// if `across`; the new one, above or left, is current.
+    fn split_window(&mut self, across: bool) {
+        let room = if across { self.view.size.x } else { self.view.size.y };
+        if room / 2.0 < MIN_WINDOW {
+            self.fail("not enough room");
+            return;
+        }
+        if self.windows.is_empty() {
+            self.windows.push(Window::default());
+        }
+        self.next_id += 1;
+        let w = Window { id: self.next_id, view: self.view.clone(), cursor: self.cursor, sticky_x: self.sticky_x };
+        self.windows.push(w);
+        let i = self.windows.len() - 1;
+        self.split.insert(self.current, i, across);
+        self.go_to_window(i);
+    }
+
+    /// Closes window `i`, as `:close` does, unless it is the last; if it
+    /// is the current one, the window taking its room is current instead.
+    fn close_window(&mut self, i: usize) {
+        let Some(to) = self.split.close(i) else {
+            self.fail("cannot close the last window");
             return;
         };
-        // From the corner of each page, which need not be at 0, 0.
-        let origin = |page: usize| self.view.pages[page].origin;
-        let at = self.text.glyph(self.cursor).map(|g| g.quad.center() - origin(self.cursor.page) + origin(page));
-        let first = self.text.first_from(page).filter(|p| p.page == page);
-        match at.and_then(|at| self.text.nearest(page, at)).or(first) {
-            Some(p) => {
-                self.cursor = p;
-                self.follow_cursor();
+        let gone = self.window_id(i);
+        if i == self.current {
+            // What the editor's fields hold goes with the window, and those
+            // of the window taking its room come in.
+            self.swap_window(i);
+            self.windows.remove(i);
+            self.current = to;
+            self.swap_window(to);
+        } else {
+            self.windows.remove(i);
+            // Numbered as `split` now numbers it.
+            self.current -= usize::from(self.current > i);
+        }
+        if self.previous == Some(gone) {
+            self.previous = None;
+        }
+        self.mode = Mode::Normal;
+        self.changed();
+    }
+
+    /// Closes every window but the current one, as `:only` does.
+    fn only_window(&mut self) {
+        if self.window_count() == 1 {
+            self.message = "already only one window".into();
+            return;
+        }
+        let id = self.window_id(self.current);
+        self.windows.retain(|w| w.id == id);
+        (self.split, self.current, self.previous) = (Split::default(), 0, None);
+        self.changed();
+    }
+
+    /// Goes to the next window on screen, or the one before if `back`,
+    /// around the ends; with a count, to the window counted, as ^W w does.
+    fn next_window(&mut self, back: bool) {
+        let order = self.split.order();
+        // Refused with no other, as Vim rings the bell, unless counted 1.
+        if order.len() == 1 && self.count != Some(1) {
+            self.refused += 1;
+            return;
+        }
+        let at = order.iter().position(|&w| w == self.current).unwrap_or(0);
+        let to = match self.count {
+            Some(_) => self.counted_window(),
+            None if back => order[(at + order.len() - 1) % order.len()],
+            None => order[(at + 1) % order.len()],
+        };
+        self.go_to_window(to);
+    }
+
+    /// The window counted, in order on screen as Vim numbers them, or the
+    /// last with a count past it; with none, the current one.
+    fn counted_window(&self) -> usize {
+        let order = self.split.order();
+        self.count.map_or(self.current, |n| order[n.clamp(1, order.len()) - 1])
+    }
+
+    /// Goes back to the window last current, as ^W p does.
+    fn previous_window(&mut self) {
+        match self.previous.and_then(|id| self.windows.iter().position(|w| w.id == id)) {
+            Some(i) => self.go_to_window(i),
+            None => self.refused += 1,
+        }
+    }
+
+    /// Goes to the window `n` windows the way `dir` points on screen, y
+    /// down, as far as there are, along the cursor's line or column, as
+    /// ^W h, j, k and l do.
+    fn window_beside(&mut self, dir: Vec2) {
+        let v = self.view.viewport();
+        // From the top left, y down as on screen.
+        let at = self.cursor_world().map_or(Vec2::splat(0.5), |r| {
+            Vec2::new(r.center().x - v.min.x, v.max.y - r.center().y) / v.size()
+        });
+        match self.split.beside(self.current, at, dir, self.count.unwrap_or(1)) {
+            Some(i) => self.go_to_window(i),
+            None => self.refused += 1,
+        }
+    }
+
+    /// Runs a window command, the key after ^W, and says whether it is one.
+    fn window_key(&mut self, k: Key, fx: &mut Vec<Effect>) -> bool {
+        match k {
+            Key::Char('h') | Key::Ctrl('h') | Key::Left => self.window_beside(Vec2::NEG_X),
+            Key::Char('j') | Key::Ctrl('j') | Key::Down => self.window_beside(Vec2::Y),
+            Key::Char('k') | Key::Ctrl('k') | Key::Up => self.window_beside(Vec2::NEG_Y),
+            Key::Char('l') | Key::Ctrl('l') | Key::Right => self.window_beside(Vec2::X),
+            Key::Char('s' | 'S') | Key::Ctrl('s') => self.split_window(false),
+            Key::Char('v') | Key::Ctrl('v') => self.split_window(true),
+            Key::Char('w') | Key::Ctrl('w') => self.next_window(false),
+            Key::Char('W') => self.next_window(true),
+            Key::Char('p') | Key::Ctrl('p') => self.previous_window(),
+            // With a count, of the window counted, as with `:close N` in Vim.
+            Key::Char('c') => self.close_window(self.counted_window()),
+            Key::Char('q') | Key::Ctrl('q') => self.quit(self.counted_window(), false, fx),
+            Key::Char('o') | Key::Ctrl('o') => {
+                self.go_to_window(self.counted_window());
+                self.only_window();
             }
-            None => {
-                self.view.show_page(page);
-                self.beside = Some((page, self.cursor));
-            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Closes window `i`, or with only one, quits, as `:q` does, unless
+    /// annotations are unsaved and not to be discarded.
+    fn quit(&mut self, i: usize, discard: bool, fx: &mut Vec<Effect>) {
+        if self.window_count() > 1 {
+            self.close_window(i);
+        } else if self.dirty() && !discard {
+            self.fail("unsaved annotations (add ! to discard, or :wq)");
+        } else {
+            fx.push(Effect::Quit);
         }
     }
 
     /// The page of the cursor, or with no text to put it on yet, the
     /// page on screen.
     fn page(&self) -> usize {
-        if self.text.is_valid(self.cursor) { self.cursor.page } else { self.view.current_page() }
+        self.page_in(&self.view, self.cursor)
+    }
+
+    /// The page of `cursor` in a window looking as `view` does, as `page`,
+    /// whose text may be on pages that the current window leaves out.
+    fn page_in(&self, view: &View, cursor: Pos) -> usize {
+        let text = self.text.text_of(cursor.page).filter(|t| cursor.idx < t.glyphs.len());
+        if view.laid_out(cursor.page) && text.is_some() { cursor.page } else { view.current_page() }
     }
 
     fn place_cursor(&mut self, f: f32) {
@@ -799,6 +1031,7 @@ impl Editor {
                 self.mode = if self.mode == (Mode::Visual { line }) { Mode::Normal } else { Mode::Visual { line } };
             }
             Key::Char('o') => std::mem::swap(&mut self.anchor, &mut self.cursor),
+            Key::Ctrl('v') => self.fail(PASTE_HINT),
             Key::Char('/') => self.start_line(Mode::Search { forward: true }),
             Key::Char('?') => self.start_line(Mode::Search { forward: false }),
             Key::Char(c @ ('g' | 'z' | ']' | '[' | '"' | 'c' | 'a' | 'f' | 'F' | 't' | 'T')) => {
@@ -1018,8 +1251,9 @@ impl Editor {
         self.mode = Mode::Insert;
     }
 
-    fn insert_key(&mut self, k: Key) {
+    fn insert_key(&mut self, k: Key, fx: &mut Vec<Effect>) {
         match k {
+            Key::Ctrl('v') => fx.push(Effect::Paste),
             Key::Esc | Key::Ctrl('c') => self.finish_insert(),
             Key::Enter => self.line.push('\n'),
             Key::Backspace => {
@@ -1041,8 +1275,9 @@ impl Editor {
         self.changed();
     }
 
-    /// Text from the clipboard, for a note being written or the command
-    /// line. Elsewhere it would run as keys, so it is refused.
+    /// Text from the clipboard, as ^V asks for it, for a note being
+    /// written or the command line. Elsewhere it would run as keys, so it
+    /// is refused.
     pub fn paste(&mut self, text: &str) {
         let blank = |c: char| if c == '\t' { Some(' ') } else { (!c.is_control()).then_some(c) };
         match self.mode {
@@ -1056,7 +1291,7 @@ impl Editor {
                 // Like a key that no command takes, it ends one begun.
                 self.pending.clear();
                 self.count = None;
-                self.fail("paste into a note (i) or the command line (:)");
+                self.fail(PASTE_HINT);
             }
             Mode::Help => {}
         }
@@ -1109,6 +1344,7 @@ impl Editor {
 
     fn line_key(&mut self, k: Key, fx: &mut Vec<Effect>) {
         match k {
+            Key::Ctrl('v') => fx.push(Effect::Paste),
             Key::Esc | Key::Ctrl('c') => self.leave_line(),
             Key::Backspace if self.line.is_empty() => self.leave_line(),
             Key::Backspace => {
@@ -1202,14 +1438,26 @@ impl Editor {
     }
 
     /// Runs a command typed over the overview of keys. As in Vim's help
-    /// window, `:q` closes it rather than ViDF; other commands close it
-    /// and run.
+    /// window, `:q` and `:close` close it rather than ViDF or the window
+    /// under it; other commands close it and run.
     fn help_command(&mut self, cmd: &str, fx: &mut Vec<Effect>) {
         match cmd {
             "" => self.mode = Mode::Help,
             "q" | "q!" => {}
+            n if n.len() >= 3 && "close".starts_with(n) => {}
             _ => self.command(cmd, fx),
         }
+    }
+
+    /// Writes if needed, then closes the window, as `:x` does.
+    fn write_close(&mut self, fx: &mut Vec<Effect>) {
+        if self.window_count() == 1 {
+            return self.write_quit(fx);
+        }
+        if self.dirty() {
+            fx.push(Effect::Save);
+        }
+        self.close_window(self.current);
     }
 
     /// Writes, then quits; quits right away if there is nothing to write.
@@ -1227,9 +1475,16 @@ impl Editor {
         match name {
             "" => {}
             "w" => fx.push(Effect::Save),
-            "q" | "qa" if self.dirty() => self.fail("unsaved annotations (add ! to discard, or :wq)"),
-            "q" | "q!" | "qa" | "qa!" => fx.push(Effect::Quit),
-            "wq" | "x" => self.write_quit(fx),
+            "q" | "q!" => self.quit(self.current, name == "q!", fx),
+            "qa" if self.dirty() => self.fail("unsaved annotations (add ! to discard, or :wq)"),
+            "qa" | "qa!" => fx.push(Effect::Quit),
+            "wq" | "x" => self.write_close(fx),
+            "wqa" | "xa" => self.write_quit(fx),
+            // Any abbreviation down to Vim's.
+            n if n.len() >= 2 && "split".starts_with(n) => self.split_window(false),
+            n if n.len() >= 2 && "vsplit".starts_with(n) => self.split_window(true),
+            n if n.len() >= 3 && "close".starts_with(n) => self.close_window(self.current),
+            n if n.len() >= 2 && "only".starts_with(n) => self.only_window(),
             "clear" => {
                 if self.annots.is_empty() {
                     self.fail("no annotations");
@@ -1349,17 +1604,30 @@ impl Editor {
     /// Everything to draw over the pages, seen as the view is drawn as it
     /// glides to its own: as `drawn`, blurred back to `trail`.
     pub fn shapes(&self, drawn: Drawn, trail: Drawn) -> Vec<Shape> {
+        self.shapes_in(&self.view, self.cursor, true, drawn, trail)
+    }
+
+    /// As `shapes`, for window `i`. Only the current one shows the
+    /// selection and the match of a search being typed.
+    pub fn window_shapes(&self, i: usize, drawn: Drawn, trail: Drawn) -> Vec<Shape> {
+        match self.windows.get(i).filter(|_| i != self.current) {
+            Some(w) => self.shapes_in(&w.view, w.cursor, false, drawn, trail),
+            None => self.shapes(drawn, trail),
+        }
+    }
+
+    fn shapes_in(&self, view: &View, cursor: Pos, current: bool, drawn: Drawn, trail: Drawn) -> Vec<Shape> {
         let mut out = Vec::new();
         // Only what is shown, as each is drawn as many times as it blurs.
         let shows = |page: usize, r: Rect| {
-            self.view.laid_out(page) && self.view.shows_rect_from(self.view.rect_to_world(page, r), drawn, trail)
+            view.laid_out(page) && view.shows_rect_from(view.rect_to_world(page, r), drawn, trail)
         };
         for (i, a) in self.annots.iter().enumerate() {
             if self.editing == Some(i) {
                 continue;
             }
             match &a.kind {
-                AnnotKind::Highlight { quads } if self.view.shows_from(a.page, drawn, trail) => {
+                AnnotKind::Highlight { quads } if view.shows_from(a.page, drawn, trail) => {
                     for q in quads {
                         out.push(Shape::Highlight { page: a.page, quad: *q, color: a.color, z: 1.0 });
                     }
@@ -1378,12 +1646,13 @@ impl Editor {
             _ => None,
         };
         if let Some(needle) = needle {
-            let at_cursor = |&(a, b): &(Pos, Pos)| a <= self.cursor && self.cursor <= b;
-            let current = self.preview.or_else(|| self.text.matches(self.cursor.page, needle).into_iter().find(at_cursor));
+            let at_cursor = |&(a, b): &(Pos, Pos)| a <= cursor && cursor <= b;
+            let here = || self.text.matches(cursor.page, needle).into_iter().find(at_cursor);
+            let found = self.preview.filter(|_| current).or_else(here);
             // Over highlights, under notes, which hide the text below them.
-            for page in (0..self.view.pages.len()).filter(|&p| self.view.shows_from(p, drawn, trail)) {
+            for page in (0..view.pages.len()).filter(|&p| view.shows_from(p, drawn, trail)) {
                 for m @ (a, b) in self.text.matches(page, needle) {
-                    let fill = if Some(m) == current { CURRENT_MATCH_FILL } else { MATCH_FILL };
+                    let fill = if Some(m) == found { CURRENT_MATCH_FILL } else { MATCH_FILL };
                     for (page, quad) in self.text.line_quads(a, b) {
                         out.push(Shape::Quad { page, quad, color: fill, z: 1.5 });
                         out.push(Shape::Outline { page, quad, color: MATCH, z: 1.5 });
@@ -1391,12 +1660,13 @@ impl Editor {
                 }
             }
         }
-        if let Some((page, at)) = self.insert {
+        // Not in a window leaving its page out, over the top of the layout.
+        if let Some((page, at)) = self.insert.filter(|&(page, _)| view.laid_out(page)) {
             // A note edited keeps its own color.
             let color = self.editing.map_or(PALETTE[self.color].ink, |i| self.annots[i].color);
             note_shapes(&mut out, page, at, &format!("{}|", self.line), NOTE_SIZE, color);
         }
-        if self.selecting().is_some() {
+        if current && self.selecting().is_some() {
             let (a, b) = self.selection();
             for (page, quad) in self.text.line_quads(a, b) {
                 out.push(Shape::Quad { page, quad, color: SELECTION, z: 4.0 });
@@ -1422,17 +1692,24 @@ impl Editor {
             Mode::Insert => "-- INSERT -- (Esc to finish)".into(),
             Mode::Normal => String::new(),
         };
-        let page = self.page();
         let pending = format!("{}{}", self.count.map(|c| c.to_string()).unwrap_or_default(), self.pending);
+        // Once split, each window's status line says where it is instead.
+        let ruler = if self.window_count() == 1 { format!("  {}", self.window_ruler(0)) } else { String::new() };
         let right = format!(
-            "{pending:>4}  {}  {}/{}  {:.0}%{}",
+            "{pending:>4}  {}{ruler}{}",
             PALETTE[self.color].name,
-            page + 1,
-            self.view.pages.len(),
-            self.view.zoom * 100.0,
             if self.dirty() { "  [+]" } else { "" }
         );
         (left, right)
+    }
+
+    /// Where window `i` is in the document: the page and the zoom.
+    pub fn window_ruler(&self, i: usize) -> String {
+        let (view, cursor) = match self.windows.get(i).filter(|_| i != self.current) {
+            Some(w) => (&w.view, w.cursor),
+            None => (&self.view, self.cursor),
+        };
+        format!("{}/{}  {:.0}%", self.page_in(view, cursor) + 1, view.pages.len(), view.zoom * 100.0)
     }
 }
 
@@ -1774,9 +2051,6 @@ mod tests {
         keys(&mut e, ":layout 1 3 | 4\nvJ");
         let first = Pos { page: 0, idx: 0 };
         assert_eq!((e.cursor, e.message.as_str()), (first, "a page between is hidden"));
-        e.key(Key::Ctrl('w'));
-        keys(&mut e, "l");
-        assert_eq!(e.cursor, first);
         keys(&mut e, "/alpha\n");
         assert_eq!(e.cursor, first);
         keys(&mut e, "G");
@@ -1818,71 +2092,6 @@ mod tests {
         e.key(Key::Ctrl('t'));
         keys(&mut e, "h");
         assert_eq!(e.preview.map(|m| m.0), Some(Pos { page: 2, idx: 0 }));
-    }
-
-    #[test]
-    fn goes_to_the_page_beside_at_the_same_place() {
-        let mut e = editor_pages(&[true, true, true, true]);
-        let beside = |e: &mut Editor, k: char| {
-            e.key(Key::Ctrl('w'));
-            assert!(e.status().1.contains("^W"));
-            e.key(Key::Char(k));
-        };
-        keys(&mut e, ":layout 1 3 | 2 4\nw");
-        let at = e.cursor.idx;
-        for (k, page) in [('l', 2), ('j', 3), ('h', 1), ('k', 0), ('h', 0), ('k', 0)] {
-            beside(&mut e, k);
-            assert_eq!(e.cursor, Pos { page, idx: at }, "{k}");
-            assert!(e.view.viewport().contains(e.cursor_world().unwrap().center()));
-        }
-        // With a count, as far as there are pages.
-        keys(&mut e, "3");
-        beside(&mut e, 'j');
-        assert_eq!(e.cursor.page, 1);
-        keys(&mut e, "v");
-        beside(&mut e, 'l');
-        assert_eq!((e.mode, e.anchor.page, e.cursor.page), (Mode::Visual { line: false }, 1, 3));
-    }
-
-    #[test]
-    fn goes_beside_to_the_same_place_on_pages_from_other_corners() {
-        // As pages whose media boxes start elsewhere than at 0, 0 are.
-        let mut e = Editor::default();
-        let origins = [Vec2::ZERO, Vec2::new(100.0, 50.0)];
-        let pages = origins.map(|origin| PageInfo { size: Vec2::new(600.0, 800.0), origin });
-        e.open(pages.to_vec(), vec![], Vec2::new(624.0, 400.0));
-        for (page, origin) in origins.into_iter().enumerate() {
-            let mut text = sample_text();
-            for g in &mut text.glyphs {
-                let q = g.quad;
-                g.quad = Quad { ul: q.ul + origin, ur: q.ur + origin, ll: q.ll + origin, lr: q.lr + origin };
-            }
-            e.set_text(page, text);
-        }
-        keys(&mut e, ":layout h\nw");
-        e.key(Key::Ctrl('w'));
-        e.key(Key::Char('l'));
-        assert_eq!(e.cursor, Pos { page: 1, idx: 6 });
-    }
-
-    #[test]
-    fn goes_on_beside_a_page_with_no_text() {
-        // On screen alone at 100%, or with the others at 30%.
-        for zoom in [100, 30] {
-            let mut e = editor_pages(&[true, false, true]);
-            keys(&mut e, &format!(":layout h\n:zoom {zoom}\n"));
-            let beside = |e: &mut Editor, k: char| {
-                e.key(Key::Ctrl('w'));
-                e.key(Key::Char(k));
-                (e.cursor.page, (0..3).filter(|&p| e.view.shows(p)).collect::<Vec<_>>())
-            };
-            let (cursor, shown) = beside(&mut e, 'l');
-            assert_eq!(cursor, 0, "{zoom}");
-            assert!(shown.contains(&1), "{zoom}: {shown:?}");
-            assert_eq!(beside(&mut e, 'l').0, 2, "{zoom}");
-            beside(&mut e, 'h');
-            assert_eq!(beside(&mut e, 'h').0, 0, "{zoom}");
-        }
     }
 
     #[test]
@@ -2779,5 +2988,328 @@ mod tests {
         assert!(keys(&mut e, ":q\n").is_empty());
         assert!(keys(&mut e, ":qa\n").is_empty());
         assert_eq!(keys(&mut e, ":q!\n"), vec![Effect::Quit]);
+    }
+
+    /// Keys `s` after ^W.
+    fn window_keys(e: &mut Editor, s: &str) -> Vec<Effect> {
+        s.chars().flat_map(|c| [e.key(Key::Ctrl('w')), e.key(Key::Char(c))]).flatten().collect()
+    }
+
+    #[test]
+    fn windows_split_off_look_on_their_own() {
+        let mut e = editor();
+        keys(&mut e, "w");
+        let (cursor, view) = (e.cursor, e.view.center);
+        keys(&mut e, ":sp\n");
+        assert_eq!((e.window_count(), e.current_window()), (2, 1));
+        // A copy of the window split, above it.
+        assert_eq!((e.cursor, e.view.center), (cursor, view));
+        assert_eq!(e.split.order(), [1, 0]);
+        assert_ne!(e.window_id(0), e.window_id(1));
+        keys(&mut e, "2gg:zoom 50\n");
+        assert_eq!(e.cursor.page, 1);
+        // The other window is where it was, and the status says where each is.
+        assert_eq!((e.window_view(0).center, e.window_view(0).zoom), (view, 1.0));
+        assert_eq!(e.window_ruler(0), "1/2  100%");
+        assert_eq!(e.window_ruler(1), "2/2  50%");
+        assert!(!e.status().1.contains("50%"));
+        window_keys(&mut e, "w");
+        assert_eq!((e.current_window(), e.cursor, e.view.zoom), (0, cursor, 1.0));
+        window_keys(&mut e, "w");
+        assert_eq!((e.current_window(), e.cursor.page), (1, 1));
+        // :vsplit splits the other way, left of the current one.
+        keys(&mut e, ":vs\n");
+        assert_eq!(e.split.order(), [2, 1, 0]);
+        assert_eq!(e.view.zoom, 0.5);
+    }
+
+    #[test]
+    fn windows_go_by_their_order_on_screen() {
+        let mut e = editor();
+        keys(&mut e, ":sp\n:sp\n");
+        // 2 above 1 above 0.
+        assert_eq!(e.current_window(), 2);
+        window_keys(&mut e, "w");
+        assert_eq!(e.current_window(), 1);
+        window_keys(&mut e, "W");
+        assert_eq!(e.current_window(), 2);
+        window_keys(&mut e, "W");
+        assert_eq!(e.current_window(), 0);
+        // With a count, to the window counted, or the last.
+        keys(&mut e, "2");
+        window_keys(&mut e, "w");
+        assert_eq!(e.current_window(), 1);
+        keys(&mut e, "9");
+        window_keys(&mut e, "w");
+        assert_eq!(e.current_window(), 0);
+        // Back to the one before, and back again.
+        window_keys(&mut e, "p");
+        assert_eq!(e.current_window(), 1);
+        window_keys(&mut e, "p");
+        assert_eq!(e.current_window(), 0);
+    }
+
+    #[test]
+    fn windows_close_as_in_vim() {
+        let mut e = editor();
+        keys(&mut e, "ves");
+        assert_eq!(refused(&mut e, ":clo\n"), 1);
+        keys(&mut e, ":sp\nw");
+        let moved = e.cursor;
+        // Unsaved annotations stay with the document, shown in the other.
+        assert!(keys(&mut e, ":q\n").is_empty());
+        assert_eq!((e.window_count(), e.current_window()), (1, 0));
+        assert_ne!(e.cursor, moved);
+        // The last one quits.
+        assert!(keys(&mut e, ":q\n").is_empty());
+        assert_eq!(keys(&mut e, ":q!\n"), [Effect::Quit]);
+        // ^W c, ^W q and :close close one, ^W o and :only all others.
+        keys(&mut e, ":sp\n:vs\n:sp\n");
+        assert_eq!(e.window_count(), 4);
+        window_keys(&mut e, "c");
+        assert!(window_keys(&mut e, "q").is_empty());
+        keys(&mut e, ":close\n");
+        assert_eq!(e.window_count(), 1);
+        keys(&mut e, ":sp\n:sp\n");
+        window_keys(&mut e, "o");
+        assert_eq!((e.window_count(), e.split.clone()), (1, Split::Window(0)));
+        keys(&mut e, ":sp\n:on\n");
+        assert_eq!(e.window_count(), 1);
+        assert_eq!(refused(&mut e, ":only\n"), 0);
+        assert_eq!(e.message, "already only one window");
+        // ^W p has no window to go back to.
+        e.key(Key::Ctrl('w'));
+        assert_eq!(refused(&mut e, "p"), 1);
+        // Nor ^W w and ^W W one to go to, but for the first counted, as in Vim.
+        for (count, k, n) in [("", 'w', 1), ("", 'W', 1), ("1", 'w', 0), ("2", 'W', 1)] {
+            keys(&mut e, count);
+            e.key(Key::Ctrl('w'));
+            assert_eq!(refused(&mut e, &k.to_string()), n, "{count}{k}");
+        }
+    }
+
+    #[test]
+    fn window_commands_close_the_window_counted() {
+        let mut e = editor_pages(&[true, true, true]);
+        // On pages 3, 2 and 1 down the screen, the top one current.
+        keys(&mut e, ":sp\nJ:sp\nJ");
+        assert_eq!(e.split.order(), [2, 1, 0]);
+        // The second goes, and the current one stays as it was.
+        keys(&mut e, "2");
+        window_keys(&mut e, "c");
+        assert_eq!((e.window_count(), e.cursor.page, e.window_ruler(0)), (2, 2, "1/3  100%".into()));
+        // Past the last, the last.
+        keys(&mut e, "9");
+        assert!(window_keys(&mut e, "q").is_empty());
+        assert_eq!((e.window_count(), e.cursor.page), (1, 2));
+        // The one counted is the one left.
+        keys(&mut e, ":sp\ngg2");
+        window_keys(&mut e, "o");
+        assert_eq!((e.window_count(), e.cursor.page), (1, 2));
+    }
+
+    #[test]
+    fn writing_closes_the_window_and_quits_with_the_last() {
+        let mut e = editor();
+        keys(&mut e, "ves:sp\n");
+        assert_eq!(keys(&mut e, "ZZ"), [Effect::Save]);
+        assert_eq!(e.window_count(), 1);
+        e.saved(Ok(e.annots.clone()));
+        keys(&mut e, ":vs\n");
+        assert!(keys(&mut e, ":x\n").is_empty());
+        assert_eq!(keys(&mut e, ":vs\n:xa\n"), [Effect::Quit]);
+        keys(&mut e, ":only\n:sp\n");
+        assert!(keys(&mut e, "ZQ").is_empty());
+        assert_eq!(keys(&mut e, "ZQ"), [Effect::Quit]);
+    }
+
+    #[test]
+    fn windows_are_split_while_there_is_room() {
+        // 400 high: 200, then 100, then too little.
+        let mut e = editor();
+        for i in 1..=2 {
+            keys(&mut e, ":sp\n");
+            e.resize_window(e.current_window(), Vec2::new(624.0, 400.0 / (1 << i) as f32));
+        }
+        assert_eq!(refused(&mut e, ":sp\n"), 1);
+        assert_eq!((e.window_count(), e.message.as_str()), (3, "not enough room"));
+        assert_eq!(refused(&mut e, ":vs\n"), 0);
+    }
+
+    #[test]
+    fn each_window_lays_out_the_pages_its_own_way() {
+        let mut e = editor_pages(&[true, true, true]);
+        keys(&mut e, ":vs\n:layout 1 3\n");
+        // Page 2 is left out here, so gone past, but not in the other.
+        keys(&mut e, "J");
+        assert_eq!(e.cursor.page, 2);
+        window_keys(&mut e, "w");
+        assert_eq!(*e.view.layout(), Layout::vertical(3));
+        keys(&mut e, "J");
+        assert_eq!(e.cursor.page, 1);
+        window_keys(&mut e, "w");
+        keys(&mut e, "K");
+        assert_eq!(e.cursor.page, 0);
+    }
+
+    #[test]
+    fn leaving_a_window_leaves_its_selection() {
+        let mut e = editor();
+        keys(&mut e, ":sp\nvw");
+        window_keys(&mut e, "w");
+        assert_eq!(e.mode, Mode::Normal);
+        let mut out = Vec::new();
+        let d = Drawn::still(e.view.center);
+        keys(&mut e, "vw");
+        // Shown in its own window only.
+        for i in 0..2 {
+            let shapes = e.window_shapes(i, d, d);
+            out.push(shapes.iter().filter(|s| matches!(s, Shape::Quad { color: SELECTION, .. })).count());
+        }
+        assert_eq!(out, [1, 0]);
+    }
+
+    #[test]
+    fn windows_made_smaller_keep_the_cursor_on_screen() {
+        let mut e = editor();
+        // On page 2: at the top of the document, the view kept on it
+        // would show the cursor however small the window.
+        keys(&mut e, "J");
+        e.view.place(e.cursor_world().unwrap().center().y, 0.9);
+        let on_screen = |e: &Editor| e.view.viewport().contains(e.cursor_world().unwrap().center());
+        assert!(on_screen(&e));
+        keys(&mut e, ":sp\n");
+        e.resize_window(1, Vec2::new(624.0, 180.0));
+        assert!(on_screen(&e));
+        // Not a window it is off screen in.
+        window_keys(&mut e, "w");
+        keys(&mut e, "G");
+        e.view.scroll(Vec2::new(0.0, 1e6));
+        let center = e.view.center;
+        e.resize_window(0, Vec2::new(624.0, 180.0));
+        assert!(!on_screen(&e));
+        assert_eq!(e.view.center.x, center.x);
+    }
+
+    #[test]
+    fn windows_made_smaller_keep_the_cursor_on_screen_while_searching_in_another() {
+        let mut e = editor();
+        keys(&mut e, "J");
+        e.view.place(e.cursor_world().unwrap().center().y, 0.9);
+        keys(&mut e, ":sp\n/");
+        // The search moves the view of the current window only.
+        e.resize_window(0, Vec2::new(624.0, 180.0));
+        e.key(Key::Esc);
+        window_keys(&mut e, "w");
+        assert_eq!(e.current_window(), 0);
+        assert!(e.view.viewport().contains(e.cursor_world().unwrap().center()));
+    }
+
+    #[test]
+    fn windows_made_smaller_keep_the_cursor_on_screen_as_a_command_is_typed() {
+        let mut e = editor();
+        keys(&mut e, "J");
+        e.view.place(e.cursor_world().unwrap().center().y, 0.9);
+        // Unlike a search, a command typed does not move the view.
+        keys(&mut e, ":");
+        e.resize_window(0, Vec2::new(624.0, 180.0));
+        assert!(e.view.viewport().contains(e.cursor_world().unwrap().center()));
+    }
+
+    #[test]
+    fn goes_to_the_window_beside() {
+        let mut e = editor();
+        // 1 | 2
+        //   | 0
+        keys(&mut e, ":vs\n");
+        window_keys(&mut e, "l");
+        keys(&mut e, ":sp\n");
+        assert_eq!(e.split.order(), [1, 2, 0]);
+        let at = |e: &mut Editor, k: &str| {
+            let before = e.refused;
+            window_keys(e, k);
+            (e.current_window(), e.refused - before)
+        };
+        assert_eq!(at(&mut e, "j"), (0, 0));
+        assert_eq!(at(&mut e, "j"), (0, 1));
+        assert_eq!(at(&mut e, "h"), (1, 0));
+        assert_eq!(at(&mut e, "h"), (1, 1));
+        // Along the cursor's line, at the top of 1, so to the top of 2.
+        assert!(e.cursor_world().unwrap().max.y > e.view.viewport().center().y);
+        assert_eq!(at(&mut e, "l"), (2, 0));
+        assert_eq!(at(&mut e, "k"), (2, 1));
+        keys(&mut e, "3");
+        assert_eq!(at(&mut e, "j"), (0, 0));
+        // A selection is left, and the arrow keys go too.
+        keys(&mut e, "v");
+        e.key(Key::Ctrl('w'));
+        e.key(Key::Left);
+        assert_eq!((e.current_window(), e.mode), (1, Mode::Normal));
+    }
+
+    #[test]
+    fn windows_show_the_pages_the_current_one_leaves_out() {
+        let mut e = editor_pages(&[true, true, true]);
+        // The cursor at the top of page 2, low on the screen, which is
+        // mostly of page 1; then page 2 is left out of the window split off.
+        keys(&mut e, "Jzb:sp\n:layout 1 3\n/alpha\n");
+        let other = e.window_view(0);
+        assert!(!e.view.laid_out(1) && other.current_page() == 0 && other.shows(1));
+        // The other window still says its cursor is there, and outlines
+        // the matches there.
+        assert_eq!(e.window_ruler(0), "2/3  100%");
+        let still = Drawn::still(other.center);
+        let outlined = e.window_shapes(0, still, still).iter().any(|s| matches!(s, Shape::Outline { page: 1, .. }));
+        assert!(outlined);
+    }
+
+    #[test]
+    fn notes_being_written_show_only_in_windows_laying_out_their_page() {
+        let mut e = editor();
+        keys(&mut e, ":sp\n:layout 2-2\n");
+        window_keys(&mut e, "w");
+        keys(&mut e, "ix");
+        let typed = |e: &Editor, i: usize| {
+            let still = Drawn::still(e.window_view(i).center);
+            e.window_shapes(i, still, still).iter().any(|s| matches!(s, Shape::Text { text, .. } if text == "x|"))
+        };
+        assert_eq!((typed(&e, 0), typed(&e, 1)), (true, false));
+    }
+
+    #[test]
+    fn close_over_the_help_closes_it_rather_than_a_window() {
+        for start in ["", ":sp\n"] {
+            let mut e = editor();
+            keys(&mut e, start);
+            let n = e.window_count();
+            keys(&mut e, ":h\n");
+            assert_eq!(refused(&mut e, ":clo\n"), 0, "{start:?}");
+            assert_eq!((e.mode, e.help_shown(), e.window_count()), (Mode::Normal, false, n), "{start:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_v_splits_after_ctrl_w_and_pastes_where_text_goes() {
+        let mut e = editor();
+        // As egui no longer turns it into a paste, it comes as a key.
+        e.key(Key::Ctrl('w'));
+        assert!(e.key(Key::Ctrl('v')).is_empty());
+        assert_eq!(e.window_count(), 2);
+        assert_eq!(e.split.order(), [1, 0]);
+        assert!(matches!(e.split, Split::Across(_)));
+        // Alone, it asks for the clipboard where text goes, and is refused
+        // where it would run as keys.
+        assert_eq!(refused(&mut e, ""), 0);
+        assert!(e.key(Key::Ctrl('v')).is_empty());
+        assert!(e.message.starts_with("paste into"));
+        keys(&mut e, "v");
+        assert!(e.key(Key::Ctrl('v')).is_empty());
+        assert_eq!(e.mode, Mode::Visual { line: false });
+        keys(&mut e, "\x1bi");
+        assert_eq!(e.key(Key::Ctrl('v')), [Effect::Paste]);
+        keys(&mut e, "\x1b:");
+        assert_eq!(e.key(Key::Ctrl('v')), [Effect::Paste]);
+        keys(&mut e, "\x1b/");
+        assert_eq!(e.key(Key::Ctrl('v')), [Effect::Paste]);
     }
 }
