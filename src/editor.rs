@@ -195,6 +195,7 @@ impl Editor {
         if let Some(slot) = self.text.pages.get_mut(page) {
             *slot = Some(text);
         }
+        let cursor = self.cursor;
         // Put the cursor on the first text that is visible, in each window.
         for i in 0..self.window_count() {
             let current = i == self.current;
@@ -210,8 +211,10 @@ impl Editor {
                 }
             });
         }
-        // Matches may have come on screen with the text read since.
-        if self.mode == Mode::Jump {
+        // Matches may have come on screen with the text read since, or the
+        // cursor their labels go by nearness to moved onto it; the text of
+        // a page off screen, read as a PDF opens, changes neither.
+        if self.mode == Mode::Jump && (self.view.shows(page) || self.cursor != cursor) {
             self.label_matches();
         }
         // A search being typed may find a nearer match in the text read since.
