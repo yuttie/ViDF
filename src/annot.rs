@@ -39,7 +39,8 @@ const HELVETICA: [u16; 95] = [
 ];
 
 /// Whether `c` is Chinese, Japanese or Korean. The blocks are wider than
-/// those scripts, but Helvetica lacks every letter in them.
+/// those scripts, but Helvetica lacks every letter in them, and the UI
+/// draws them from other fonts, all as wide as their size.
 pub fn cjk(c: char) -> bool {
     matches!(c as u32,
         0x2EA..=0x2EB // Bopomofo tone marks
@@ -62,7 +63,8 @@ pub fn cjk(c: char) -> bool {
 fn line_width(line: &str) -> f32 {
     let helvetica = |c: char| HELVETICA.get((c as usize).wrapping_sub(32)).map_or(1.0, |&w| f32::from(w) / 1000.0);
     let pdf: f32 = line.chars().map(helvetica).sum();
-    pdf.max(line.chars().count() as f32 * CHAR_WIDTH)
+    let ui: f32 = line.chars().map(|c| if cjk(c) { 1.0 } else { CHAR_WIDTH }).sum();
+    pdf.max(ui)
 }
 
 /// Width of a note that holds `text` with no line wrapped.
@@ -180,6 +182,16 @@ mod tests {
         // Text that holds on its lines keeps them.
         let text = "WWW MMM\nsecond line";
         assert_eq!(wrap(text, natural_width(text, 9.0), 9.0), ["WWW MMM", "second line"]);
+    }
+
+    #[test]
+    fn notes_fit_wide_letters_among_narrow() {
+        // In the UI, 12 letters as wide as 0.6 of the size and 4 as wide
+        // as the size; in the PDF, narrower.
+        let text = "see 日本 and 한국 ok";
+        let w = natural_width(text, 10.0);
+        assert!((w - ((12.0 * CHAR_WIDTH + 4.0) * 10.0 + 2.0 * NOTE_PADDING)).abs() < 1e-3, "{w}");
+        assert_eq!(wrap(text, w, 10.0), [text]);
     }
 
     #[test]
