@@ -1,6 +1,9 @@
 //! Fonts of the system for what the UI's own fonts lack, such as the
-//! Chinese, Japanese and Korean of notes.
+//! Chinese, Japanese and Korean of notes, and for what MuPDF lacks.
 
+use std::sync::{Mutex, OnceLock};
+
+use mupdf::{CjkFontOrdering, Font, FontLoader};
 use eframe::egui::{FallbackRequest, FontData, FontDefinitions, FontFamily, FontInsert, FontProvider};
 use egui_system_font_provider::SystemFontProvider;
 use skrifa::MetadataProvider;
@@ -70,6 +73,64 @@ impl<P: FontProvider> FontProvider for Aligned<P> {
             insert.name = format!("{}:{:?}", insert.name, request.family);
         }
         Some(insert)
+    }
+}
+
+/// Whether the first monospace font of egui's own, which notes are shown
+/// in, has `c`. What it lacks is drawn from other fonts, at their widths.
+pub fn monospace_has(c: char) -> bool {
+    static HAS: OnceLock<Vec<u32>> = OnceLock::new();
+    let has = HAS.get_or_init(|| {
+        let defs = FontDefinitions::default();
+        let Some(data) = defs.families.get(&FontFamily::Monospace).and_then(|f| f.first()).map(|f| &defs.font_data[f]) else {
+            return Vec::new();
+        };
+        let Ok(font) = skrifa::FontRef::from_index((*data.font).as_ref(), data.index) else { return Vec::new() };
+        let mut has: Vec<u32> = font.charmap().mappings().map(|(c, _)| c).collect();
+        has.sort_unstable();
+        has
+    });
+    has.binary_search(&u32::from(c)).is_ok()
+}
+
+/// Fonts of the system for the Chinese, Japanese and Korean of PDFs that
+/// name a font but embed none, as ViDF writes notes: MuPDF here has no
+/// such fonts of its own, and without one draws their letters as bytes
+/// of a Latin font. The same fonts as the UI's, found as for the UI.
+#[derive(Default)]
+pub struct ForPdf {
+    fonts: OnceLock<SystemFontProvider>,
+    found: Mutex<Vec<(CjkFontOrdering, Option<FontData>)>>,
+}
+
+impl ForPdf {
+    fn find(&self, ordering: CjkFontOrdering) -> Option<FontData> {
+        // A letter only the language of each collection writes, or writes
+        // in its own form, to find a font for that language.
+        let letter = match ordering {
+            CjkFontOrdering::AdobeJapan => "あ",
+            CjkFontOrdering::AdobeKorea => "한",
+            CjkFontOrdering::AdobeGb => "们",
+            CjkFontOrdering::AdobeCns => "們",
+        };
+        let fonts = self.fonts.get_or_init(SystemFontProvider::new);
+        let found = fonts.font_for(&FallbackRequest { cluster: letter, family: &FontFamily::Proportional });
+        found.map(|f| f.data)
+    }
+}
+
+impl FontLoader for ForPdf {
+    fn load_cjk_font(&self, name: &str, ordering: CjkFontOrdering, _serif: bool) -> Option<Font> {
+        let mut found = self.found.lock().ok()?;
+        let data = match found.iter().find(|f| f.0 == ordering) {
+            Some((_, data)) => data.clone(),
+            None => {
+                let data = self.find(ordering);
+                found.push((ordering, data.clone()));
+                data
+            }
+        }?;
+        Font::from_bytes_with_index(name, data.index as i32, (*data.font).as_ref()).ok()
     }
 }
 

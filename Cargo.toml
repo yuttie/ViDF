@@ -11,6 +11,7 @@ egui-winit = { version = "0.37", default-features = false, features = ["smithay-
 egui_system_font_provider = "0.37"
 glam = "0.33"
 skrifa = "0.44"
+unicode-segmentation = "1.13"
 mupdf = { version = "0.8", default-features = false, features = ["base14-fonts"] }
 
 [features]

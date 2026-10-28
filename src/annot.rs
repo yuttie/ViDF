@@ -1,5 +1,7 @@
 //! Annotations made in ViDF, independent of how they are stored in the PDF.
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::geom::{Rect, Vec2};
 
 use crate::text::Quad;
@@ -62,7 +64,29 @@ pub fn cjk(c: char) -> bool {
 fn line_width(line: &str) -> f32 {
     let helvetica = |c: char| HELVETICA.get((c as usize).wrapping_sub(32)).map_or(1.0, |&w| f32::from(w) / 1000.0);
     let pdf: f32 = line.chars().map(helvetica).sum();
-    pdf.max(line.chars().count() as f32 * CHAR_WIDTH)
+    pdf.max(ui_width(line))
+}
+
+/// Width of a line of note text in the UI, relative to the font size.
+/// Letters its monospace font lacks come from other fonts: Chinese,
+/// Japanese and Korean, and with them ① or ※, from fonts that draw them
+/// as wide as the size, and emoji wider.
+pub fn ui_width(line: &str) -> f32 {
+    let width = |c| match c {
+        _ if crate::fonts::monospace_has(c) => CHAR_WIDTH,
+        _ if emoji(c) => EMOJI_WIDTH,
+        _ => 1.0,
+    };
+    line.chars().map(width).sum()
+}
+
+/// Width of an emoji relative to the font size, as Noto Color Emoji, the
+/// emoji of most Linux systems, draws them: 2550 of its 2048 units.
+const EMOJI_WIDTH: f32 = 1.25;
+
+/// Whether `c` is in the blocks of emoji.
+fn emoji(c: char) -> bool {
+    matches!(c as u32, 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x1F000..=0x1FAFF)
 }
 
 /// Width of a note that holds `text` with no line wrapped.
@@ -94,12 +118,15 @@ pub fn wrap(text: &str, width: f32, size: f32) -> Vec<String> {
                     continue;
                 }
             }
-            // Too long for a line of its own: as many letters as fit.
+            // Too long for a line of its own: as many letters as fit, each
+            // as drawn, which may take more than one char, up to where a
+            // line may break, if it may within them.
             let mut rest = std::mem::take(&mut line);
-            while !fits(&rest) && rest.chars().nth(1).is_some() {
-                let mut cut = rest.char_indices().skip(1).map(|(i, _)| i).take_while(|&i| fits(&rest[..i])).last();
-                let cut = cut.get_or_insert_with(|| rest.chars().next().map_or(0, char::len_utf8));
-                let tail = rest.split_off(*cut);
+            while !fits(&rest) && rest.graphemes(true).nth(1).is_some() {
+                let cuts: Vec<usize> = rest.grapheme_indices(true).skip(1).map(|(i, _)| i).take_while(|&i| fits(&rest[..i])).collect();
+                let cut = cuts.iter().rev().find(|&&i| may_break(&rest[..i], &rest[i..])).or(cuts.last()).copied();
+                let cut = cut.unwrap_or_else(|| rest.graphemes(true).next().map_or(0, str::len));
+                let tail = rest.split_off(cut);
                 out.push(std::mem::replace(&mut rest, tail));
             }
             line = rest;
@@ -107,6 +134,26 @@ pub fn wrap(text: &str, width: f32, size: f32) -> Vec<String> {
         out.push(line);
     }
     out
+}
+
+/// Marks that a line may not start with, as they close or end what is
+/// before them: those of Unicode's line breaking classes CL, CP, EX, IS
+/// and NS that Chinese and Japanese use, and the quotes that close in
+/// them.
+const CLOSING: &str = "!),.:;?]}’”‼‽⁆⁇⁈⁉、。々〉》」』】〕〗〙〛〜〞〟〻〼゛゜ゝゞ゠・ヽヾ\
+    ︐︑︒︓︔︕︖︘︶︸︺︼︾﹀﹂﹄﹈﹐﹒﹔﹕﹖﹗﹚﹜﹞！），．：；？］｝｠｡｣､･ﾞﾟ";
+
+/// Marks that a line may not end with, as they open what follows them:
+/// class OP, and the quotes that open in Chinese and Japanese.
+const OPENING: &str = "([{‘‚“„⁅〈《「『【〔〖〘〚〝︗︵︷︹︻︽︿﹁﹃﹇﹙﹛﹝（［｛｟｢";
+
+/// Whether a line may break between `before` and `after` within a word:
+/// beside a letter of Chinese, Japanese or Korean, which are written
+/// without spaces, but neither before a mark that closes nor after one
+/// that opens.
+fn may_break(before: &str, after: &str) -> bool {
+    let (Some(a), Some(b)) = (before.chars().next_back(), after.chars().next()) else { return false };
+    (cjk(a) || cjk(b)) && !CLOSING.contains(b) && !OPENING.contains(a)
 }
 
 pub fn note_rect(at: Vec2, width: f32, text: &str, size: f32) -> Rect {
@@ -180,6 +227,68 @@ mod tests {
         // Text that holds on its lines keeps them.
         let text = "WWW MMM\nsecond line";
         assert_eq!(wrap(text, natural_width(text, 9.0), 9.0), ["WWW MMM", "second line"]);
+    }
+
+    #[test]
+    fn notes_fit_wide_letters_among_narrow() {
+        // In the UI, 12 letters as wide as 0.6 of the size and 4 as wide
+        // as the size; in the PDF, narrower.
+        let text = "see 日本 and 한국 ok";
+        let w = natural_width(text, 10.0);
+        assert!((w - ((12.0 * CHAR_WIDTH + 4.0) * 10.0 + 2.0 * NOTE_PADDING)).abs() < 1e-3, "{w}");
+        assert_eq!(wrap(text, w, 10.0), [text]);
+    }
+
+    #[test]
+    fn notes_fit_symbols_from_other_fonts() {
+        // The UI draws é and → from its monospace font, but ① and ※,
+        // which it lacks, from a font for Chinese or Japanese, as wide as
+        // the size.
+        assert_eq!(ui_width("é→"), 2.0 * CHAR_WIDTH);
+        assert_eq!(ui_width("①※"), 2.0);
+        let text = "see ① and ※ ok";
+        let w = natural_width(text, 10.0);
+        assert!((w - ((12.0 * CHAR_WIDTH + 2.0) * 10.0 + 2.0 * NOTE_PADDING)).abs() < 1e-3, "{w}");
+        assert_eq!(wrap(text, w, 10.0), [text]);
+    }
+
+    #[test]
+    fn notes_fit_emoji() {
+        // As wide as Noto Color Emoji, the emoji of most Linux systems,
+        // draws them: 2550 of its 2048 units, wider than the size.
+        assert!(ui_width("👍😀🚀") >= 3.0 * 2550.0 / 2048.0, "{}", ui_width("👍😀🚀"));
+        // So a note that three letters as wide as the size would fill
+        // holds two of them.
+        assert_eq!(wrap("👍😀🚀", 3.0 * 10.0 + 2.0 * NOTE_PADDING, 10.0), ["👍😀", "🚀"]);
+        // But as wide as the rest of Hack where it has them, as ♪.
+        assert_eq!(ui_width("♪"), CHAR_WIDTH);
+    }
+
+    #[test]
+    fn words_break_between_letters_drawn_as_one() {
+        // A thumb and its skin tone, a flag, and か with the mark that
+        // voices it, as text from macOS may have it: each drawn as one.
+        let lines = |text, letters: f32| wrap(text, letters * 10.0 + 2.0 * NOTE_PADDING, 10.0);
+        assert_eq!(lines("👍🏽👍🏽", 3.75), ["👍🏽", "👍🏽"]);
+        assert_eq!(lines("🇯🇵🇰🇷", 3.75), ["🇯🇵", "🇰🇷"]);
+        assert_eq!(lines("か\u{3099}か\u{3099}", 3.0), ["か\u{3099}", "か\u{3099}"]);
+        // However narrow the note.
+        assert_eq!(lines("👍🏽", 1.0), ["👍🏽"]);
+    }
+
+    #[test]
+    fn chinese_and_japanese_break_where_a_line_may() {
+        let lines = |text, letters: f32| wrap(text, letters * 10.0 + 2.0 * NOTE_PADDING, 10.0);
+        // Not before a mark that closes, which takes the letter before it
+        // down with it, nor after one that opens.
+        assert_eq!(lines("これはテストです。次へ", 8.0), ["これはテストで", "す。次へ"]);
+        assert_eq!(lines("彼は「はい」と言った", 3.0), ["彼は", "「は", "い」と", "言った"]);
+        assert_eq!(lines("見た！次", 2.0), ["見", "た！", "次"]);
+        // Nor within a word of letters of other scripts among them.
+        assert_eq!(lines("日本語のPDFビューア", 5.5), ["日本語の", "PDFビュー", "ア"]);
+        // Where it must, it does.
+        assert_eq!(lines("。。。。", 2.0), ["。。", "。。"]);
+        assert_eq!(lines("abcdefghij", 3.6), ["abcdef", "ghij"]);
     }
 
     #[test]
