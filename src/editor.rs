@@ -2222,6 +2222,9 @@ fn note_bounds(at: Vec2, width: f32, text: &str, size: f32, anchor: Option<Vec2>
     anchor.map_or(r, |a| Rect { min: r.min.min(a), max: r.max.max(a) })
 }
 
+/// A note, all of it at one z, so that each is drawn whole over those
+/// before it, as the PDF draws them: the note being written, drawn
+/// last, hides the text of any it grows over.
 #[allow(clippy::too_many_arguments)]
 fn note_shapes(out: &mut Vec<Shape>, page: usize, at: Vec2, width: f32, text: &str, size: f32, anchor: Option<Vec2>, color: [f32; 3]) {
     let rect = note_rect(at, width, text, size);
@@ -2231,9 +2234,9 @@ fn note_shapes(out: &mut Vec<Shape>, page: usize, at: Vec2, width: f32, text: &s
         out.push(Shape::Line { page, from, to: leader_end(rect, from), color: [r, g, b, 1.0], z: 2.0 });
     }
     let border = Rect::from_corners(rect.min, Vec2::new(rect.min.x + 1.0, rect.max.y));
-    out.push(Shape::Rect { page, rect: border, color: [r, g, b, 1.0], z: 2.5 });
+    out.push(Shape::Rect { page, rect: border, color: [r, g, b, 1.0], z: 2.0 });
     let pad = Vec2::splat(crate::annot::NOTE_PADDING);
-    out.push(Shape::Text { page, at: at + pad, text: wrap(text, width, size).join("\n"), size, color, z: 3.0 });
+    out.push(Shape::Text { page, at: at + pad, text: wrap(text, width, size).join("\n"), size, color, z: 2.0 });
 }
 
 #[cfg(test)]
@@ -3279,6 +3282,38 @@ mod tests {
         assert_eq!(colors, [PALETTE[2].ink]);
         keys(&mut e, "!\x1b");
         assert_eq!(e.annots[0].color, PALETTE[2].ink);
+    }
+
+    #[test]
+    fn notes_are_drawn_whole_the_one_written_on_top() {
+        let mut e = editor();
+        let note = |y: f32, text: &str| {
+            let kind = AnnotKind::Note { at: Vec2::new(300.0, y), width: 60.0, text: text.into(), size: NOTE_SIZE, anchor: None };
+            Annot { page: 0, color: [0.0; 3], kind }
+        };
+        // The second over the first, which reaches down under it.
+        e.annots = vec![note(200.0, "a\nb\nc"), note(210.0, "d")];
+        keys(&mut e, "i\nx");
+        // Their backgrounds and text, in the order the app draws them.
+        let still = Drawn::still(e.view.center);
+        let mut shapes = e.shapes(still, still);
+        let z = |s: &Shape| match s {
+            Shape::Highlight { z, .. }
+            | Shape::Quad { z, .. }
+            | Shape::Outline { z, .. }
+            | Shape::Rect { z, .. }
+            | Shape::Line { z, .. }
+            | Shape::Text { z, .. } => *z,
+        };
+        shapes.sort_by(|a, b| z(a).total_cmp(&z(b)));
+        let drawn: Vec<&str> = (shapes.iter())
+            .filter_map(|s| match s {
+                Shape::Rect { color: NOTE_BACKGROUND, .. } => Some("background"),
+                Shape::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(drawn, ["background", "a\nb\nc", "background", "d", "background", "x|"]);
     }
 
     #[test]
