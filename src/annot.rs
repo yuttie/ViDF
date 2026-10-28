@@ -1,5 +1,7 @@
 //! Annotations made in ViDF, independent of how they are stored in the PDF.
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::geom::{Rect, Vec2};
 
 use crate::text::Quad;
@@ -116,11 +118,12 @@ pub fn wrap(text: &str, width: f32, size: f32) -> Vec<String> {
                     continue;
                 }
             }
-            // Too long for a line of its own: as many letters as fit.
+            // Too long for a line of its own: as many letters as fit, each
+            // as drawn, which may take more than one char.
             let mut rest = std::mem::take(&mut line);
-            while !fits(&rest) && rest.chars().nth(1).is_some() {
-                let mut cut = rest.char_indices().skip(1).map(|(i, _)| i).take_while(|&i| fits(&rest[..i])).last();
-                let cut = cut.get_or_insert_with(|| rest.chars().next().map_or(0, char::len_utf8));
+            while !fits(&rest) && rest.graphemes(true).nth(1).is_some() {
+                let mut cut = rest.grapheme_indices(true).skip(1).map(|(i, _)| i).take_while(|&i| fits(&rest[..i])).last();
+                let cut = cut.get_or_insert_with(|| rest.graphemes(true).next().map_or(0, str::len));
                 let tail = rest.split_off(*cut);
                 out.push(std::mem::replace(&mut rest, tail));
             }
@@ -237,6 +240,18 @@ mod tests {
         assert_eq!(wrap("👍😀🚀", 3.0 * 10.0 + 2.0 * NOTE_PADDING, 10.0), ["👍😀", "🚀"]);
         // But as wide as the rest of Hack where it has them, as ♪.
         assert_eq!(ui_width("♪"), CHAR_WIDTH);
+    }
+
+    #[test]
+    fn words_break_between_letters_drawn_as_one() {
+        // A thumb and its skin tone, a flag, and か with the mark that
+        // voices it, as text from macOS may have it: each drawn as one.
+        let lines = |text, letters: f32| wrap(text, letters * 10.0 + 2.0 * NOTE_PADDING, 10.0);
+        assert_eq!(lines("👍🏽👍🏽", 3.75), ["👍🏽", "👍🏽"]);
+        assert_eq!(lines("🇯🇵🇰🇷", 3.75), ["🇯🇵", "🇰🇷"]);
+        assert_eq!(lines("か\u{3099}か\u{3099}", 3.0), ["か\u{3099}", "か\u{3099}"]);
+        // However narrow the note.
+        assert_eq!(lines("👍🏽", 1.0), ["👍🏽"]);
     }
 
     #[test]
