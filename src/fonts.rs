@@ -1,8 +1,9 @@
 //! Fonts of the system for what the UI's own fonts lack, such as the
-//! Chinese, Japanese and Korean of notes.
+//! Chinese, Japanese and Korean of notes, and for what MuPDF lacks.
 
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
+use mupdf::{CjkFontOrdering, Font, FontLoader};
 use eframe::egui::{FallbackRequest, FontData, FontDefinitions, FontFamily, FontInsert, FontProvider};
 use egui_system_font_provider::SystemFontProvider;
 use skrifa::MetadataProvider;
@@ -90,6 +91,47 @@ pub fn monospace_has(c: char) -> bool {
         has
     });
     has.binary_search(&u32::from(c)).is_ok()
+}
+
+/// Fonts of the system for the Chinese, Japanese and Korean of PDFs that
+/// name a font but embed none, as ViDF writes notes: MuPDF here has no
+/// such fonts of its own, and without one draws their letters as bytes
+/// of a Latin font. The same fonts as the UI's, found as for the UI.
+#[derive(Default)]
+pub struct ForPdf {
+    fonts: OnceLock<SystemFontProvider>,
+    found: Mutex<Vec<(CjkFontOrdering, Option<FontData>)>>,
+}
+
+impl ForPdf {
+    fn find(&self, ordering: CjkFontOrdering) -> Option<FontData> {
+        // A letter only the language of each collection writes, or writes
+        // in its own form, to find a font for that language.
+        let letter = match ordering {
+            CjkFontOrdering::AdobeJapan => "あ",
+            CjkFontOrdering::AdobeKorea => "한",
+            CjkFontOrdering::AdobeGb => "们",
+            CjkFontOrdering::AdobeCns => "們",
+        };
+        let fonts = self.fonts.get_or_init(SystemFontProvider::new);
+        let found = fonts.font_for(&FallbackRequest { cluster: letter, family: &FontFamily::Proportional });
+        found.map(|f| f.data)
+    }
+}
+
+impl FontLoader for ForPdf {
+    fn load_cjk_font(&self, name: &str, ordering: CjkFontOrdering, _serif: bool) -> Option<Font> {
+        let mut found = self.found.lock().ok()?;
+        let data = match found.iter().find(|f| f.0 == ordering) {
+            Some((_, data)) => data.clone(),
+            None => {
+                let data = self.find(ordering);
+                found.push((ordering, data.clone()));
+                data
+            }
+        }?;
+        Font::from_bytes_with_index(name, data.index as i32, (*data.font).as_ref()).ok()
+    }
 }
 
 #[cfg(test)]

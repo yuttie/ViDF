@@ -192,6 +192,10 @@ fn own_update(full: &PdfDocument, bytes: &[u8]) -> Result<(usize, Vec<Annot>, us
 }
 
 pub fn open(path: &Path) -> Result<Opened, String> {
+    static FONTS: std::sync::Once = std::sync::Once::new();
+    // Before any document asks for a font; ViDF's notes ask for theirs
+    // once another program has made them part of the original.
+    FONTS.call_once(|| mupdf::set_font_loader(crate::fonts::ForPdf::default()));
     let bytes = fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let full = PdfDocument::from_bytes(&bytes).map_err(err)?;
     if full.needs_password().map_err(err)? {
@@ -1100,6 +1104,40 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(warning.is_some());
         assert_eq!(fs::read(&path).unwrap(), theirs);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn shows_older_notes_in_chinese_japanese_and_korean() {
+        let Some((dir, path)) = scratch("older-cjk") else { return };
+        let mut opened = open(&path).unwrap();
+        let texts = ["日本語のメモ", "한국어 메모", "中文笔记们"];
+        let notes: Vec<_> = texts.iter().enumerate().map(|(i, text)| {
+            let mut n = note(text);
+            let AnnotKind::Note { at, .. } = &mut n.kind else { unreachable!() };
+            at.y += 30.0 * i as f32;
+            n
+        }).collect();
+        save(&path, opened.base_len, &notes, &mut opened.stamp).unwrap();
+        drop(opened);
+        annotate_elsewhere(&path);
+
+        // Drawn by MuPDF now, as part of the original, in fonts it found.
+        let opened = open(&path).unwrap();
+        assert_eq!(opened.stale, texts.len());
+        let list = opened.doc.load_page(0).unwrap().to_display_list(true).unwrap();
+        let tp = list.to_text_page(TextPageFlags::empty()).unwrap();
+        let mut shown = Vec::new();
+        for block in tp.blocks() {
+            for line in block.lines() {
+                let fonts = line.chars().map(|c| c.font().map(|f| f.name().to_owned()).unwrap_or_default());
+                shown.push((line.chars().filter_map(|c| c.char()).collect::<String>(), fonts.collect::<Vec<_>>()));
+            }
+        }
+        for text in texts {
+            let Some((_, fonts)) = shown.iter().find(|s| s.0 == text) else { panic!("{text:?} not drawn") };
+            assert!(fonts.iter().all(|f| !f.is_empty()), "{text:?} in {fonts:?}");
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
