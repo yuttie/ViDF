@@ -1347,11 +1347,11 @@ impl Editor {
     /// A box for a note about the glyph at `about` to start from, a line
     /// high, below the glyph: the margin nearer to the glyph, level with
     /// it, below the notes already there; or below the glyph, when neither
-    /// margin is wide enough.
+    /// margin is wide enough. Always on the page, over a note if need be.
     fn suggest_box(&self, about: Pos) -> Option<Rect> {
         let b = self.text.glyph(about)?.quad.bbox();
-        let page = &self.view.pages[about.page];
-        let (edge_l, edge_r) = (page.origin.x + NOTE_EDGE, page.origin.x + page.size.x - NOTE_EDGE);
+        let bounds = self.note_area(about.page);
+        let (edge_l, edge_r) = (bounds.min.x, bounds.max.x);
         let height = note_rect(Vec2::ZERO, 0.0, "", NOTE_SIZE).height();
         // Text set sideways, such as the identifier arXiv prints down the
         // margin, is not where the margin ends, unless all of it is, as on
@@ -1374,7 +1374,8 @@ impl Editor {
             (None, None) => {
                 let x0 = b.min.x.min(edge_r - BELOW_CELLS * CELL.x).max(edge_l);
                 let x1 = (x0 + BELOW_CELLS * CELL.x).min(edge_r);
-                return Some(Rect { min: Vec2::new(x0, b.max.y + 1.0), max: Vec2::new(x1, b.max.y + 1.0 + height) });
+                let rect = Rect { min: Vec2::new(x0, b.max.y + 1.0), max: Vec2::new(x1, b.max.y + 1.0 + height) };
+                return Some(moved_into(rect, bounds));
             }
         };
         // The first line of the note level with the glyph.
@@ -1395,7 +1396,13 @@ impl Editor {
             rect.min.y += down;
             rect.max.y += down;
         }
-        Some(rect)
+        Some(moved_into(rect, bounds))
+    }
+
+    /// Where notes go on `page`: inside its edges by `NOTE_EDGE`.
+    fn note_area(&self, page: usize) -> Rect {
+        let page = &self.view.pages[page];
+        Rect { min: page.origin + NOTE_EDGE, max: page.origin + page.size - NOTE_EDGE }
     }
 
     fn follow_placing(&mut self) {
@@ -1418,8 +1425,7 @@ impl Editor {
             return;
         }
         let n = self.count.take().unwrap_or(1) as f32;
-        let page = &self.view.pages[p.page];
-        let bounds = Rect { min: page.origin + NOTE_EDGE, max: page.origin + page.size - NOTE_EDGE };
+        let bounds = self.note_area(p.page);
         // What moves: the box, or while an area is marked, the cell.
         let size = if p.mark.is_some() { CELL } else { p.size };
         let (x, y) = (Vec2::X * CELL * n, Vec2::Y * CELL * n);
@@ -3049,6 +3055,20 @@ mod tests {
         keys(&mut e, "i");
         let r = e.placing.unwrap().rect();
         assert_eq!((r.min.x, r.max.x), (210.0 + NOTE_GAP, 600.0 - NOTE_EDGE));
+    }
+
+    #[test]
+    fn notes_start_on_the_page_past_notes_down_to_its_bottom() {
+        let mut e = editor();
+        let at = Vec2::new(200.0, 90.0);
+        let kind = AnnotKind::Note { at, width: 100.0, text: "x\n".repeat(70), size: NOTE_SIZE, anchor: None };
+        e.annots = vec![Annot { page: 0, color: [0.0; 3], kind }];
+        keys(&mut e, "$i");
+        assert_eq!(e.placing.unwrap().rect().max.y, 800.0 - NOTE_EDGE);
+        // As below a glyph on the last line.
+        let mut e = editor_with(&[(&"x".repeat(97), 10.0, 785.0)]);
+        keys(&mut e, "i");
+        assert_eq!(e.placing.unwrap().rect().max.y, 800.0 - NOTE_EDGE);
     }
 
     #[test]
