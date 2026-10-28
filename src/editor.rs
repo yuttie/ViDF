@@ -1316,15 +1316,19 @@ impl Editor {
     }
 
     /// Text from the clipboard, as ^V asks for it, for a note being
-    /// written or the command line. Elsewhere it would run as keys, so it
-    /// is refused.
+    /// written, the command line or a jump. Elsewhere it would run as
+    /// keys, so it is refused.
     pub fn paste(&mut self, text: &str) {
         let blank = |c: char| if c == '\t' { Some(' ') } else { (!c.is_control()).then_some(c) };
+        // Its line breaks as spaces, as the text searched reads them.
+        let one_line = || -> String {
+            let text = text.trim_end_matches('\n');
+            text.chars().filter_map(|c| if c == '\n' { Some(' ') } else { blank(c) }).collect()
+        };
         match self.mode {
             Mode::Insert => self.line.extend(text.chars().filter_map(|c| if c == '\n' { Some(c) } else { blank(c) })),
             Mode::Command | Mode::Search { .. } => {
-                let text = text.trim_end_matches('\n');
-                self.line.extend(text.chars().filter_map(|c| if c == '\n' { Some(' ') } else { blank(c) }));
+                self.line.push_str(&one_line());
                 self.preview_search();
             }
             Mode::Normal | Mode::Visual { .. } => {
@@ -1334,7 +1338,7 @@ impl Editor {
                 self.fail(PASTE_HINT);
             }
             Mode::Help => {}
-            Mode::Jump => self.type_jump(text.trim_end_matches('\n')),
+            Mode::Jump => self.type_jump(&one_line()),
         }
         self.changed();
     }
@@ -2126,6 +2130,20 @@ mod tests {
         assert_eq!(refused(&mut e, "X"), 1);
         keys(&mut e, &label[1..]);
         assert_eq!((e.mode, e.cursor.idx), (Mode::Normal, at));
+    }
+
+    #[test]
+    fn jumps_take_a_paste_on_one_line_as_a_search_does() {
+        // "gamma", "delta" copied across the line break between them.
+        let mut e = editor();
+        keys(&mut e, "s");
+        let before = e.refused;
+        e.paste("gamma\r\ndelta\n");
+        assert_eq!((e.refused, e.jump.needle.as_str()), (before, "gamma delta"));
+        assert!(!e.jump.targets.is_empty() && e.jump.targets.iter().all(|t| t.1.idx == 11));
+        keys(&mut e, "\x1bs");
+        e.paste("beta\tgamma");
+        assert_eq!(e.jump.needle, "beta gamma");
     }
 
     #[test]
