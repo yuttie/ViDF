@@ -1865,7 +1865,7 @@ impl Editor {
         let left = match self.mode {
             Mode::Command => format!(":{}{}", self.line, self.preedit),
             Mode::Search { forward } => format!("{}{}{}", if forward { '/' } else { '?' }, self.line, self.preedit),
-            Mode::Jump => format!("jump: {}{}", self.jump.needle, self.jump.prefix.map(String::from).unwrap_or_default()),
+            Mode::Jump => format!("jump: {}", self.jump.needle),
             _ if !self.message.is_empty() => self.message.clone(),
             Mode::Help => "-- HELP --".into(),
             Mode::Visual { line: false } => "-- VISUAL --".into(),
@@ -1873,7 +1873,10 @@ impl Editor {
             Mode::Insert => "-- INSERT -- (Esc to finish)".into(),
             Mode::Normal => String::new(),
         };
-        let pending = format!("{}{}", self.count.map(|c| c.to_string()).unwrap_or_default(), self.pending);
+        // The first letter of a label of two typed, with a command begun
+        // rather than among the letters to match.
+        let label = self.jump.prefix.filter(|_| self.mode == Mode::Jump).map(String::from).unwrap_or_default();
+        let pending = format!("{}{}{label}", self.count.map(|c| c.to_string()).unwrap_or_default(), self.pending);
         // Once split, each window's status line says where it is instead.
         let ruler = if self.window_count() == 1 { format!("  {}", self.window_ruler(0)) } else { String::new() };
         let right = format!(
@@ -2160,6 +2163,19 @@ mod tests {
         assert_eq!(refused(&mut e, "X"), 1);
         keys(&mut e, &label[1..]);
         assert_eq!((e.mode, e.cursor.idx), (Mode::Normal, at));
+    }
+
+    #[test]
+    fn jumps_show_the_first_letter_of_a_label_apart_from_the_letters_to_match() {
+        let line = "x ".repeat(40);
+        let mut e = editor_with(&[(&line, 20.0, 100.0)]);
+        keys(&mut e, "sx");
+        let label = e.jump.targets.iter().map(|t| t.0.clone()).find(|l| l.len() == 2).unwrap();
+        keys(&mut e, &label[..1]);
+        let (left, right) = e.status();
+        assert_eq!((left.as_str(), &right[..4]), ("jump: x", format!("{:>4}", &label[..1]).as_str()));
+        keys(&mut e, "\x1b");
+        assert_eq!(&e.status().1[..4], "    ");
     }
 
     /// The labels' backgrounds and letters, in the order the app draws
