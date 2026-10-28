@@ -1,6 +1,8 @@
 //! Fonts of the system for what the UI's own fonts lack, such as the
 //! Chinese, Japanese and Korean of notes.
 
+use std::sync::OnceLock;
+
 use eframe::egui::{FallbackRequest, FontData, FontDefinitions, FontFamily, FontInsert, FontProvider};
 use egui_system_font_provider::SystemFontProvider;
 use skrifa::MetadataProvider;
@@ -71,6 +73,23 @@ impl<P: FontProvider> FontProvider for Aligned<P> {
         }
         Some(insert)
     }
+}
+
+/// Whether the first monospace font of egui's own, which notes are shown
+/// in, has `c`. What it lacks is drawn from other fonts, at their widths.
+pub fn monospace_has(c: char) -> bool {
+    static HAS: OnceLock<Vec<u32>> = OnceLock::new();
+    let has = HAS.get_or_init(|| {
+        let defs = FontDefinitions::default();
+        let Some(data) = defs.families.get(&FontFamily::Monospace).and_then(|f| f.first()).map(|f| &defs.font_data[f]) else {
+            return Vec::new();
+        };
+        let Ok(font) = skrifa::FontRef::from_index((*data.font).as_ref(), data.index) else { return Vec::new() };
+        let mut has: Vec<u32> = font.charmap().mappings().map(|(c, _)| c).collect();
+        has.sort_unstable();
+        has
+    });
+    has.binary_search(&u32::from(c)).is_ok()
 }
 
 #[cfg(test)]

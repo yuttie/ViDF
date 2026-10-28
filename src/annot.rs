@@ -39,8 +39,7 @@ const HELVETICA: [u16; 95] = [
 ];
 
 /// Whether `c` is Chinese, Japanese or Korean. The blocks are wider than
-/// those scripts, but Helvetica lacks every letter in them, and the UI
-/// draws them from other fonts, all as wide as their size.
+/// those scripts, but Helvetica lacks every letter in them.
 pub fn cjk(c: char) -> bool {
     matches!(c as u32,
         0x2EA..=0x2EB // Bopomofo tone marks
@@ -67,8 +66,11 @@ fn line_width(line: &str) -> f32 {
 }
 
 /// Width of a line of note text in the UI, relative to the font size.
+/// Letters its monospace font lacks come from other fonts: Chinese,
+/// Japanese and Korean, and with them ① or ※, from fonts that draw them
+/// as wide as the size.
 pub fn ui_width(line: &str) -> f32 {
-    line.chars().map(|c| if cjk(c) { 1.0 } else { CHAR_WIDTH }).sum()
+    line.chars().map(|c| if crate::fonts::monospace_has(c) { CHAR_WIDTH } else { 1.0 }).sum()
 }
 
 /// Width of a note that holds `text` with no line wrapped.
@@ -195,6 +197,19 @@ mod tests {
         let text = "see 日本 and 한국 ok";
         let w = natural_width(text, 10.0);
         assert!((w - ((12.0 * CHAR_WIDTH + 4.0) * 10.0 + 2.0 * NOTE_PADDING)).abs() < 1e-3, "{w}");
+        assert_eq!(wrap(text, w, 10.0), [text]);
+    }
+
+    #[test]
+    fn notes_fit_symbols_from_other_fonts() {
+        // The UI draws é and → from its monospace font, but ① and ※,
+        // which it lacks, from a font for Chinese or Japanese, as wide as
+        // the size.
+        assert_eq!(ui_width("é→"), 2.0 * CHAR_WIDTH);
+        assert_eq!(ui_width("①※"), 2.0);
+        let text = "see ① and ※ ok";
+        let w = natural_width(text, 10.0);
+        assert!((w - ((12.0 * CHAR_WIDTH + 2.0) * 10.0 + 2.0 * NOTE_PADDING)).abs() < 1e-3, "{w}");
         assert_eq!(wrap(text, w, 10.0), [text]);
     }
 
