@@ -282,21 +282,26 @@ impl View {
     }
 
     /// Scrolls the minimum needed for `r` (in world units) to be at least
-    /// `margin` inside the viewport.
+    /// `margin` inside the viewport, or where it is the larger, to fill
+    /// the viewport.
     pub fn ensure_visible(&mut self, r: Rect, margin: f32) {
         let view = self.viewport();
-        let m = margin.min((self.size.y - r.height()) / 2.0).max(0.0);
-        if r.max.y + m > view.max.y {
-            self.center.y += r.max.y + m - view.max.y;
-        } else if r.min.y - m < view.min.y {
-            self.center.y -= view.min.y - (r.min.y - m);
-        }
-        let mx = margin.min((self.size.x - r.width()) / 2.0).max(0.0);
-        if r.max.x + mx > view.max.x {
-            self.center.x += r.max.x + mx - view.max.x;
-        } else if r.min.x - mx < view.min.x {
-            self.center.x -= view.min.x - (r.min.x - mx);
-        }
+        // How far the viewport moves along an axis, from `lo..hi`, for
+        // `a..b` to be shown.
+        let by = |lo: f32, hi: f32, a: f32, b: f32| {
+            let m = margin.min((hi - lo - (b - a)) / 2.0).max(0.0);
+            let (a, b) = (a - m, b + m);
+            if b - a <= hi - lo {
+                (b - hi).max(0.0) + (a - lo).min(0.0)
+            } else {
+                // The larger fills it, moved as little as that takes, so
+                // that as it moves it is followed, rather than shown from
+                // each end in turn.
+                (b - hi).min(0.0) + (a - lo).max(0.0)
+            }
+        };
+        self.center.x += by(view.min.x, view.max.x, r.min.x, r.max.x);
+        self.center.y += by(view.min.y, view.max.y, r.min.y, r.max.y);
         self.clamp();
     }
 
@@ -913,6 +918,28 @@ mod tests {
         v.ensure_visible(r, 20.0);
         let view = v.viewport();
         assert!((view.min.y - (r.min.y - 20.0)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ensure_visible_fills_the_viewport_with_what_is_larger() {
+        let mut v = view();
+        // 600pt high, in a viewport 400 high.
+        let tall = |v: &View, top: f32| v.rect_to_world(1, Rect::from_corners(Vec2::new(10.0, top), Vec2::new(20.0, top + 600.0)));
+        v.ensure_visible(tall(&v, 100.0), 20.0);
+        assert!((v.viewport().max.y - tall(&v, 100.0).max.y).abs() < 1e-3);
+        // Moved a little down, it is followed as little, rather than
+        // shown from its other end.
+        for top in [110.0, 120.0, 130.0] {
+            let before = v.center;
+            v.ensure_visible(tall(&v, top), 20.0);
+            assert!((v.center - before).length() <= 10.0 + 1e-3, "{top}: {:?}", v.center - before);
+            let (r, view) = (tall(&v, top), v.viewport());
+            assert!(r.min.y <= view.min.y && view.max.y <= r.max.y, "{top}");
+        }
+        // Over all of the viewport, it is shown as it is.
+        let before = v.center;
+        v.ensure_visible(tall(&v, 0.0), 20.0);
+        assert_eq!(v.center, before);
     }
 
     #[test]
