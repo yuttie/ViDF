@@ -1822,7 +1822,9 @@ impl Editor {
     fn jump_shapes(&self, out: &mut Vec<Shape>, view: &View) {
         let size = LABEL_SIZE / view.zoom;
         let pad = size * 0.15;
-        for (i, (label, a, b)) in self.jump.targets.iter().enumerate() {
+        // A label can be wider than the way to the next match, and cover
+        // its label: the nearer is drawn later, on top.
+        for (i, (label, a, b)) in self.jump.targets.iter().enumerate().rev() {
             // The nearest is where Enter goes.
             let fill = if i == 0 { CURRENT_MATCH_FILL } else { MATCH_FILL };
             for (page, quad) in self.text.line_quads(*a, *b) {
@@ -1843,8 +1845,10 @@ impl Editor {
             let width = shown.chars().count() as f32 * CHAR_WIDTH * size;
             let rect = Rect::from_corners(at, at + Vec2::new(width + 2.0 * pad, size * 1.2));
             out.push(Shape::Rect { page: b.page, rect, color: LABEL_FILL, z: 5.0 });
+            // As high as its background, so that each label is drawn whole,
+            // rather than the letters of all over the backgrounds of all.
             let text = shown.to_owned();
-            out.push(Shape::Text { page: b.page, at: at + Vec2::new(pad, size * 0.1), text, size, color: LABEL_INK, z: 5.5 });
+            out.push(Shape::Text { page: b.page, at: at + Vec2::new(pad, size * 0.1), text, size, color: LABEL_INK, z: 5.0 });
         }
     }
 
@@ -2131,6 +2135,38 @@ mod tests {
         assert_eq!(refused(&mut e, "X"), 1);
         keys(&mut e, &label[1..]);
         assert_eq!((e.mode, e.cursor.idx), (Mode::Normal, at));
+    }
+
+    /// The labels' backgrounds and letters, in the order the app draws
+    /// them: by z, and as given where it is the same.
+    fn labels_drawn(e: &Editor) -> Vec<Shape> {
+        let still = Drawn::still(e.view.center);
+        let z = |s: &Shape| match s {
+            Shape::Highlight { z, .. }
+            | Shape::Quad { z, .. }
+            | Shape::Outline { z, .. }
+            | Shape::Rect { z, .. }
+            | Shape::Text { z, .. } => *z,
+        };
+        let mut shapes = e.shapes(still, still);
+        shapes.sort_by(|a, b| z(a).total_cmp(&z(b)));
+        shapes.retain(|s| matches!(s, Shape::Rect { color: LABEL_FILL, .. } | Shape::Text { color: LABEL_INK, .. }));
+        shapes
+    }
+
+    #[test]
+    fn jump_labels_are_drawn_whole_the_nearest_on_top() {
+        // Letters 6pt apart, closer than labels of two are wide.
+        let mut e = editor_with(&[(&"x".repeat(40), 20.0, 100.0)]);
+        keys(&mut e, "sx");
+        let drawn = labels_drawn(&e);
+        let rects: Vec<Rect> = drawn.iter().filter_map(|s| if let Shape::Rect { rect, .. } = s { Some(*rect) } else { None }).collect();
+        assert!(rects.windows(2).any(|r| r[0].max.x > r[1].min.x), "{rects:?}");
+        // Each label's letters straight over its own background.
+        assert_eq!(drawn.len(), 2 * e.jump.targets.len());
+        assert!(drawn.chunks(2).all(|l| matches!(l, [Shape::Rect { .. }, Shape::Text { .. }])));
+        let Some(Shape::Text { text, .. }) = drawn.last() else { panic!() };
+        assert_eq!(*text, e.jump.targets[0].0);
     }
 
     #[test]
