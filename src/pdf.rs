@@ -459,7 +459,10 @@ fn draw_note(
     };
     let name = |key: Option<Collection>| key.map_or("Helv", Collection::ordering);
     let (mut ap, bbox) = note_appearance(annot)?;
-    let h = bbox[3] - bbox[1];
+    // On a page turned a quarter, MuPDF turns the text upright with it,
+    // and sets it from what is the box's width on the page.
+    let rotate = annot.get_dict("Rotate").map_err(err)?.map(|r| r.as_int()).transpose().map_err(err)?;
+    let h = if matches!(rotate, Some(90 | 270)) { bbox[2] - bbox[0] } else { bbox[3] - bbox[1] };
     // What MuPDF drew before its text: the callout line, and the clip to
     // the box, from whose corner the text is set.
     let drawn = ap.read_stream().map_err(err)?;
@@ -836,7 +839,13 @@ mod tests {
 
     #[test]
     fn notes_are_laid_out_as_mupdf_lays_them_out() {
-        let base = classic_pdf(0);
+        laid_out_as_mupdf(classic_pdf(0));
+        // MuPDF turns the text on a page turned a quarter.
+        laid_out_as_mupdf(turned_pdf());
+    }
+
+    /// Checks that ViDF draws notes on page 0 of `base` as MuPDF does.
+    fn laid_out_as_mupdf(base: Vec<u8>) {
         let mut wrapped = note("wrapped onto lines, with a line to what it is about");
         if let AnnotKind::Note { at, width, anchor, .. } = &mut wrapped.kind {
             (*at, *width, *anchor) = (Vec2::new(300.0, 60.0), 60.0, Some(Vec2::new(100.0, 70.0)));
