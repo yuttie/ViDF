@@ -4048,6 +4048,38 @@ mod tests {
     }
 
     #[test]
+    fn what_is_composed_wraps_at_spaces_and_line_breaks() {
+        let mut e = editor();
+        let text = |e: &Editor| {
+            let still = Drawn::still(e.view.center);
+            let text = e.shapes(still, still).into_iter().find_map(|s| match s {
+                Shape::Text { text, underline, .. } => Some((text, underline)),
+                _ => None,
+            });
+            text.unwrap()
+        };
+        // 10 cells wide, room for 9 narrow letters.
+        keys(&mut e, "i0v9l\nsee");
+        let left = e.composing().unwrap().1.min.x + NOTE_PADDING;
+        // As pinyin is composed, a syllable at a time.
+        e.compose("ni hao ma");
+        assert_eq!(text(&e), ("seeni hao\nma|".to_owned(), 3..12));
+        assert_eq!(e.composing().unwrap().2, left + 3.0 * CHAR_WIDTH * NOTE_SIZE);
+        // After a space that breaks the row, on the next.
+        e.compose("");
+        keys(&mut e, "ni hao ");
+        e.compose("ma");
+        assert_eq!(text(&e), ("seeni hao\nma|".to_owned(), 10..12));
+        assert_eq!(e.composing().unwrap().2, left);
+        // After a line break.
+        e.compose("");
+        keys(&mut e, "\u{8}\n");
+        e.compose("ma");
+        assert_eq!(text(&e), ("seeni hao\nma|".to_owned(), 10..12));
+        assert_eq!(e.composing().unwrap().2, left);
+    }
+
+    #[test]
     fn ctrl_c_keeps_the_note() {
         let mut e = editor();
         keys(&mut e, "i\nhello");
