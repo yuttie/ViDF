@@ -1354,12 +1354,15 @@ impl Editor {
         let (edge_l, edge_r) = (page.origin.x + NOTE_EDGE, page.origin.x + page.size.x - NOTE_EDGE);
         let height = note_rect(Vec2::ZERO, 0.0, "", NOTE_SIZE).height();
         // Text set sideways, such as the identifier arXiv prints down the
-        // margin, is not where the margin ends.
+        // margin, is not where the margin ends, unless all of it is, as on
+        // a table turned to fit its page.
         let level = |g: &&crate::text::Glyph| {
             let along = g.quad.ur - g.quad.ul;
             along.x.abs() > along.y.abs()
         };
-        let glyphs = self.text.page(about.page)?.glyphs.iter().filter(level).map(|g| g.quad.bbox());
+        let glyphs = &self.text.page(about.page)?.glyphs;
+        let any_level = glyphs.iter().any(|g| level(&g));
+        let glyphs = glyphs.iter().filter(|g| !any_level || level(g)).map(|g| g.quad.bbox());
         let (left, right) = glyphs.fold((f32::MAX, f32::MIN), |(l, r), g| (l.min(g.min.x), r.max(g.max.x)));
         let wide = |a: f32, b: f32| (b - a >= MARGIN_CELLS * CELL.x).then_some((a, b));
         let margin_l = wide(edge_l, left - NOTE_GAP);
@@ -3030,6 +3033,22 @@ mod tests {
         e.set_text(0, t);
         keys(&mut e, "i\nhi\x1b");
         assert_eq!(note_rect_of(&e, 0).max.x, 100.0 - NOTE_GAP);
+    }
+
+    #[test]
+    fn notes_about_text_all_set_sideways_start_in_a_margin() {
+        // A table turned to fit its page, all of its text read upwards.
+        let mut e = editor_with(&[]);
+        let v = |x, y| Vec2::new(x, y);
+        let mut t = PageText::default();
+        t.push_line(0, (0..5).map(|i| {
+            let y = 300.0 - i as f32 * 6.0;
+            Glyph { c: 'x', quad: Quad { ul: v(200.0, y), ur: v(200.0, y - 6.0), ll: v(210.0, y), lr: v(210.0, y - 6.0) } }
+        }));
+        e.set_text(0, t);
+        keys(&mut e, "i");
+        let r = e.placing.unwrap().rect();
+        assert_eq!((r.min.x, r.max.x), (210.0 + NOTE_GAP, 600.0 - NOTE_EDGE));
     }
 
     #[test]
