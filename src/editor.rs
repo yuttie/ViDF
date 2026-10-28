@@ -305,7 +305,7 @@ impl Editor {
                 self.message.clear();
                 self.help_key(k);
             }
-            Mode::Jump => self.jump_key(k),
+            Mode::Jump => self.jump_key(k, &mut fx),
         }
         // What is composed is for the mode it was composed in.
         if self.mode != before.1 {
@@ -1454,9 +1454,10 @@ impl Editor {
         self.mode = std::mem::take(&mut self.line_back);
     }
 
-    fn jump_key(&mut self, k: Key) {
+    fn jump_key(&mut self, k: Key, fx: &mut Vec<Effect>) {
         let jump = &mut self.jump;
         match k {
+            Key::Ctrl('v') => fx.push(Effect::Paste),
             Key::Esc | Key::Ctrl('c') => self.mode = Mode::Normal,
             // To the nearest, as the match a search typed goes to.
             Key::Enter => match jump.targets.first() {
@@ -3643,6 +3644,8 @@ mod tests {
         keys(&mut e, "\x1b:");
         assert_eq!(e.key(Key::Ctrl('v')), [Effect::Paste]);
         keys(&mut e, "\x1b/");
+        assert_eq!(e.key(Key::Ctrl('v')), [Effect::Paste]);
+        keys(&mut e, "\x1bs");
         assert_eq!(e.key(Key::Ctrl('v')), [Effect::Paste]);
     }
 }
