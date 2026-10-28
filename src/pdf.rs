@@ -388,8 +388,7 @@ impl Collection {
         ["LC_ALL", "LC_CTYPE", "LANG"].iter().filter_map(|k| std::env::var(k).ok()).find(|v| !v.is_empty()).unwrap_or_default()
     }
 
-    /// The font, a CIDFont of the collection set in Unicode, under the
-    /// names MuPDF gives these.
+    /// The name of the collection, as Adobe gives it.
     fn ordering(self) -> &'static str {
         match self {
             Collection::Japan1 => "Japan1",
@@ -399,7 +398,9 @@ impl Collection {
         }
     }
 
-    fn font(self) -> String {
+    /// Adds the font to `doc`: a CIDFont of the collection set in Unicode,
+    /// its descriptor an object of its own, as PDF requires.
+    fn font(self, doc: &mut PdfDocument) -> Result<PdfObject, String> {
         let ordering = self.ordering();
         let (name, supplement, encoding) = match self {
             Collection::Japan1 => ("HeiseiKakuGo-W5", 6, "UniJIS-UTF16-H"),
@@ -407,13 +408,19 @@ impl Collection {
             Collection::Cns1 => ("MHei-Medium", 7, "UniCNS-UTF16-H"),
             Collection::Korea1 => ("HYGoThic-Medium", 2, "UniKS-UTF16-H"),
         };
-        format!(
+        let descriptor = format!(
+            "<< /Type /FontDescriptor /FontName /{name} /Flags 4 /ItalicAngle 0 \
+             /FontBBox [ -100 -140 1100 880 ] /Ascent 880 /Descent -120 /CapHeight 700 /StemV 80 >>"
+        );
+        let descriptor = doc.add_object(&doc.new_object_from_str(&descriptor).map_err(err)?).map_err(err)?;
+        let font = format!(
             "<< /Type /Font /Subtype /Type0 /BaseFont /{name} /Encoding /{encoding} /DescendantFonts [ \
              << /Type /Font /Subtype /CIDFontType0 /BaseFont /{name} /DW 1000 \
              /CIDSystemInfo << /Registry (Adobe) /Ordering ({ordering}) /Supplement {supplement} >> \
-             /FontDescriptor << /Type /FontDescriptor /FontName /{name} /Flags 4 /ItalicAngle 0 \
-             /FontBBox [ -100 -140 1100 880 ] /Ascent 880 /Descent -120 /CapHeight 700 /StemV 80 >> >> ] >>"
-        )
+             /FontDescriptor {} 0 R >> ] >>",
+            descriptor.as_indirect().map_err(err)?
+        );
+        doc.add_object(&doc.new_object_from_str(&font).map_err(err)?).map_err(err)
     }
 }
 
@@ -501,11 +508,11 @@ fn draw_note(
         let font = match fonts.iter().find(|(k, _)| *k == key) {
             Some((_, f)) => f.try_clone().map_err(err)?,
             None => {
-                let src = match key {
-                    None => "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
-                    Some(c) => c.font(),
+                let helvetica = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>";
+                let f = match key {
+                    None => doc.add_object(&doc.new_object_from_str(helvetica).map_err(err)?).map_err(err)?,
+                    Some(c) => c.font(doc)?,
                 };
-                let f = doc.add_object(&doc.new_object_from_str(&src).map_err(err)?).map_err(err)?;
                 fonts.push((key, f.try_clone().map_err(err)?));
                 f
             }
@@ -837,6 +844,18 @@ mod tests {
         assert_eq!(notes[0].1, ["Helv", "Japan1", "Korea1"]);
         // A note MuPDF can draw is drawn by it.
         assert!(notes[1].0.contains("(next) Tj"), "{}", notes[1].0);
+    }
+
+    #[test]
+    fn notes_refer_to_the_descriptors_of_their_fonts() {
+        // As PDF requires of a CIDFont, its descriptor is an object of its own.
+        let pdf = with_annots(&classic_pdf(0), &[note("日本の")]).unwrap();
+        let doc = PdfDocument::from_bytes(&pdf).unwrap();
+        let annot = doc.load_pdf_page(0).unwrap().annotations().next().unwrap();
+        let (ap, _) = note_appearance(&annot.object()).unwrap();
+        let font = ap.get_dict("Resources").unwrap().unwrap().get_dict("Font").unwrap().unwrap().get_dict("Japan1").unwrap().unwrap();
+        let cid_font = font.get_dict("DescendantFonts").unwrap().unwrap().get_array(0).unwrap().unwrap();
+        assert!(cid_font.get_dict("FontDescriptor").unwrap().unwrap().is_indirect().unwrap());
     }
 
     #[test]
