@@ -119,12 +119,14 @@ pub fn wrap(text: &str, width: f32, size: f32) -> Vec<String> {
                 }
             }
             // Too long for a line of its own: as many letters as fit, each
-            // as drawn, which may take more than one char.
+            // as drawn, which may take more than one char, up to where a
+            // line may break, if it may within them.
             let mut rest = std::mem::take(&mut line);
             while !fits(&rest) && rest.graphemes(true).nth(1).is_some() {
-                let mut cut = rest.grapheme_indices(true).skip(1).map(|(i, _)| i).take_while(|&i| fits(&rest[..i])).last();
-                let cut = cut.get_or_insert_with(|| rest.graphemes(true).next().map_or(0, str::len));
-                let tail = rest.split_off(*cut);
+                let cuts: Vec<usize> = rest.grapheme_indices(true).skip(1).map(|(i, _)| i).take_while(|&i| fits(&rest[..i])).collect();
+                let cut = cuts.iter().rev().find(|&&i| may_break(&rest[..i], &rest[i..])).or(cuts.last()).copied();
+                let cut = cut.unwrap_or_else(|| rest.graphemes(true).next().map_or(0, str::len));
+                let tail = rest.split_off(cut);
                 out.push(std::mem::replace(&mut rest, tail));
             }
             line = rest;
@@ -132,6 +134,26 @@ pub fn wrap(text: &str, width: f32, size: f32) -> Vec<String> {
         out.push(line);
     }
     out
+}
+
+/// Marks that a line may not start with, as they close or end what is
+/// before them: those of Unicode's line breaking classes CL, CP, EX, IS
+/// and NS that Chinese and Japanese use, and the quotes that close in
+/// them.
+const CLOSING: &str = "!),.:;?]}’”‼‽⁆⁇⁈⁉、。々〉》」』】〕〗〙〛〜〞〟〻〼゛゜ゝゞ゠・ヽヾ\
+    ︐︑︒︓︔︕︖︘︶︸︺︼︾﹀﹂﹄﹈﹐﹒﹔﹕﹖﹗﹚﹜﹞！），．：；？］｝｠｡｣､･ﾞﾟ";
+
+/// Marks that a line may not end with, as they open what follows them:
+/// class OP, and the quotes that open in Chinese and Japanese.
+const OPENING: &str = "([{‘‚“„⁅〈《「『【〔〖〘〚〝︗︵︷︹︻︽︿﹁﹃﹇﹙﹛﹝（［｛｟｢";
+
+/// Whether a line may break between `before` and `after` within a word:
+/// beside a letter of Chinese, Japanese or Korean, which are written
+/// without spaces, but neither before a mark that closes nor after one
+/// that opens.
+fn may_break(before: &str, after: &str) -> bool {
+    let (Some(a), Some(b)) = (before.chars().next_back(), after.chars().next()) else { return false };
+    (cjk(a) || cjk(b)) && !CLOSING.contains(b) && !OPENING.contains(a)
 }
 
 pub fn note_rect(at: Vec2, width: f32, text: &str, size: f32) -> Rect {
@@ -252,6 +274,21 @@ mod tests {
         assert_eq!(lines("か\u{3099}か\u{3099}", 3.0), ["か\u{3099}", "か\u{3099}"]);
         // However narrow the note.
         assert_eq!(lines("👍🏽", 1.0), ["👍🏽"]);
+    }
+
+    #[test]
+    fn chinese_and_japanese_break_where_a_line_may() {
+        let lines = |text, letters: f32| wrap(text, letters * 10.0 + 2.0 * NOTE_PADDING, 10.0);
+        // Not before a mark that closes, which takes the letter before it
+        // down with it, nor after one that opens.
+        assert_eq!(lines("これはテストです。次へ", 8.0), ["これはテストで", "す。次へ"]);
+        assert_eq!(lines("彼は「はい」と言った", 3.0), ["彼は", "「は", "い」と", "言った"]);
+        assert_eq!(lines("見た！次", 2.0), ["見", "た！", "次"]);
+        // Nor within a word of letters of other scripts among them.
+        assert_eq!(lines("日本語のPDFビューア", 5.5), ["日本語の", "PDFビュー", "ア"]);
+        // Where it must, it does.
+        assert_eq!(lines("。。。。", 2.0), ["。。", "。。"]);
+        assert_eq!(lines("abcdefghij", 3.6), ["abcdef", "ghij"]);
     }
 
     #[test]
