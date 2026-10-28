@@ -1442,6 +1442,11 @@ impl Editor {
             self.pending.clear();
             if k != Key::Char('g') {
                 self.count = None;
+                // Esc drops the command begun, as in normal mode, and
+                // leaves the note to place.
+                if matches!(k, Key::Esc | Key::Ctrl('c')) {
+                    return;
+                }
                 return self.fail("place the note (h j k l), or write it here (Enter)");
             }
         } else if self.count_digit(k) {
@@ -3069,6 +3074,21 @@ mod tests {
         assert_eq!((e.mode, e.annots.len()), (Mode::Normal, 1));
         assert_eq!(refused(&mut e, "io"), 1);
         assert_eq!(e.mode, Mode::Place);
+    }
+
+    #[test]
+    fn esc_drops_a_command_begun_while_placing_a_note_but_not_the_note() {
+        let mut e = editor();
+        keys(&mut e, "i");
+        for begun in ["g\x1b", "3g\x1b"] {
+            assert_eq!(refused(&mut e, begun), 0);
+            assert_eq!((e.mode, e.pending.as_str(), e.count), (Mode::Place, "", None));
+        }
+        e.key(Key::Char('g'));
+        e.key(Key::Ctrl('c'));
+        assert_eq!((e.mode, e.pending.as_str()), (Mode::Place, ""));
+        keys(&mut e, "\x1b");
+        assert_eq!(e.mode, Mode::Normal);
     }
 
     #[test]
