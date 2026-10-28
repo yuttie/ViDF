@@ -822,7 +822,8 @@ mod tests {
     fn notes_draw_chinese_japanese_and_korean_from_adobe_collections() {
         let base = classic_pdf(0);
         // Followed by another note, which must not make MuPDF draw the first again.
-        let annots = [note("see 日本語 and 한국어, ×😀"), note("next")];
+        // Kana makes the collection Japanese whatever the locale.
+        let annots = [note("see 日本の and 한국어, ×😀"), note("next")];
         let pdf = with_annots(&base, &annots).unwrap();
         // ViDF reads the text back as it was written...
         let doc = PdfDocument::from_bytes(&pdf).unwrap();
@@ -830,7 +831,7 @@ mod tests {
         // ...and draws Hangul from Korea1, other such letters from one
         // collection, and a dot for a letter none has.
         let notes = note_appearances(&pdf);
-        let runs = "/Helv 9 Tf <73656520> Tj\n/Japan1 9 Tf <65e5672c8a9e> Tj\n/Helv 9 Tf <20616e6420> Tj\n\
+        let runs = "/Helv 9 Tf <73656520> Tj\n/Japan1 9 Tf <65e5672c306e> Tj\n/Helv 9 Tf <20616e6420> Tj\n\
                     /Korea1 9 Tf <d55cad6dc5b4> Tj\n/Helv 9 Tf <2c20d7b7> Tj\n";
         assert!(notes[0].0.contains(runs), "{}", notes[0].0);
         assert_eq!(notes[0].1, ["Helv", "Japan1", "Korea1"]);
