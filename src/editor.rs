@@ -779,6 +779,7 @@ impl Editor {
     /// view, as it does only in the current window.
     pub fn resize_window(&mut self, i: usize, size: Vec2) {
         let searching = i == self.current && matches!(self.mode, Mode::Search { .. });
+        let jumping = i == self.current && self.mode == Mode::Jump;
         self.with_window(i, |e| {
             if e.view.size == size {
                 return;
@@ -789,8 +790,9 @@ impl Editor {
             if shown && !searching {
                 e.follow_cursor();
             }
-            // Matches labelled may have gone off screen, or others come on.
-            if e.mode == Mode::Jump {
+            // Matches labelled may have gone off screen, or others come on,
+            // in the current window, which alone labels them.
+            if jumping {
                 e.label_matches();
             }
         });
@@ -2106,6 +2108,17 @@ mod tests {
         assert_eq!(refused(&mut e, "X"), 1);
         keys(&mut e, &label[1..]);
         assert_eq!((e.mode, e.cursor.idx), (Mode::Normal, at));
+    }
+
+    #[test]
+    fn jumps_label_the_matches_on_the_current_window_only() {
+        let mut e = editor();
+        keys(&mut e, ":sp\nJsta");
+        let targets = e.jump.targets.clone();
+        assert!(!targets.is_empty() && targets.iter().all(|t| t.1.page == 1), "{targets:?}");
+        // Not those of the other window, on the first page, made smaller.
+        e.resize_window(0, Vec2::new(624.0, 300.0));
+        assert_eq!(e.jump.targets, targets);
     }
 
     #[test]
