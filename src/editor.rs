@@ -1,8 +1,10 @@
 //! Modal, Vim-like editing state: keys in, cursor/annotation/view changes out.
 
+use std::ops::Range;
+
 use crate::geom::{Rect, Vec2};
 
-use crate::annot::{leader_end, note_rect, wrap, CHAR_WIDTH, LINE_HEIGHT, swatch_by_key, swatch_by_name, Annot, AnnotKind, NOTE_PADDING, NOTE_SIZE, PALETTE};
+use crate::annot::{leader_end, note_rect, wrap, CHAR_WIDTH, LINE_HEIGHT, swatch_by_key, swatch_by_name, ui_width, Annot, AnnotKind, NOTE_PADDING, NOTE_SIZE, PALETTE};
 use crate::layout::Layout;
 use crate::pdf::PageInfo;
 use crate::split::Split;
@@ -58,7 +60,8 @@ pub enum Shape {
     Rect { page: usize, rect: Rect, color: [f32; 4], z: f32 },
     /// Drawn the same width at any zoom.
     Line { page: usize, from: Vec2, to: Vec2, color: [f32; 4], z: f32 },
-    Text { page: usize, at: Vec2, text: String, size: f32, color: [f32; 3], z: f32 },
+    /// Text with the bytes `underline` underlined.
+    Text { page: usize, at: Vec2, text: String, underline: Range<usize>, size: f32, color: [f32; 3], z: f32 },
 }
 
 const SELECTION: [f32; 4] = [0.25, 0.45, 1.0, 0.3];
@@ -173,8 +176,9 @@ pub struct Editor {
     insert: Option<(usize, Vec2, f32, Option<Vec2>)>,
     /// The annotation that the note being typed replaces.
     editing: Option<usize>,
-    /// What the input method composes for the command line, shown after
-    /// its text until it comes as keys or is dropped.
+    /// What the input method composes for the command line or the note
+    /// being written, shown after its text until it comes as keys or is
+    /// dropped.
     preedit: String,
     pub color: usize,
     pub message: String,
@@ -1454,7 +1458,7 @@ impl Editor {
     fn follow_insert(&mut self) {
         if let Some((page, at, width, _)) = self.insert {
             let margin = SCROLL_OFF * self.view.zoom;
-            let r = note_rect(at, width, &self.line, NOTE_SIZE);
+            let r = note_rect(at, width, &self.written(), NOTE_SIZE);
             self.view.ensure_visible(self.view.rect_to_world(page, r), margin);
             let last = Rect { min: Vec2::new(r.min.x, r.max.y - CELL.y - 2.0 * NOTE_PADDING), max: r.max };
             self.view.ensure_visible(self.view.rect_to_world(page, last), margin);
@@ -1600,6 +1604,24 @@ impl Editor {
         self.changed();
     }
 
+    /// The note being written as shown, with the text composed for it.
+    fn written(&self) -> String {
+        format!("{}{}", self.line, self.preedit)
+    }
+
+    /// The note being written, beside which the input method offers what
+    /// it may compose: its page, its rect, and where across it the text
+    /// composed starts, on the row it starts on.
+    pub fn composing(&self) -> Option<(usize, Rect, f32)> {
+        let (page, at, width, _) = self.insert?;
+        let written = self.written();
+        let wrapped = wrap(&written, width, NOTE_SIZE).join("\n");
+        let start = wrapped_at(&written, &wrapped, self.line.len());
+        let row = wrapped[..start].rsplit('\n').next().unwrap_or_default();
+        let x = at.x + NOTE_PADDING + ui_width(row) * NOTE_SIZE;
+        Some((page, note_rect(at, width, &written, NOTE_SIZE), x))
+    }
+
     fn finish_insert(&mut self) {
         self.mode = Mode::Normal;
         let text = std::mem::take(&mut self.line).trim_end().to_owned();
@@ -1624,10 +1646,10 @@ impl Editor {
         self.changed();
     }
 
-    /// What the input method composes, for the command line. It comes
-    /// as keys once composed.
+    /// What the input method composes, for the command line or a note
+    /// being written. It comes as keys once composed.
     pub fn compose(&mut self, text: &str) {
-        if self.line_preedit().is_some() && self.preedit != text {
+        if (self.line_preedit().is_some() || self.mode == Mode::Insert) && self.preedit != text {
             self.preedit = text.to_owned();
             self.changed();
         }
@@ -2062,10 +2084,12 @@ impl Editor {
         if let Some((page, at, width, anchor)) = self.insert.filter(|&(page, ..)| view.laid_out(page)) {
             // A note edited keeps its own color.
             let color = self.editing.map_or(PALETTE[self.color].ink, |i| self.annots[i].color);
-            note_shapes(&mut out, page, at, width, &self.line, NOTE_SIZE, anchor, color);
-            // The text cursor after the text, wrapped as it will be written
-            // rather than with it.
-            if let Some(Shape::Text { text, .. }) = out.last_mut() {
+            let written = self.written();
+            note_shapes(&mut out, page, at, width, &written, NOTE_SIZE, anchor, color);
+            // What is composed underlined, and the text cursor after the
+            // text, wrapped as it will be written rather than with it.
+            if let Some(Shape::Text { text, underline, .. }) = out.last_mut() {
+                *underline = wrapped_at(&written, text, self.line.len())..text.len();
                 text.push('|');
             }
         }
@@ -2133,7 +2157,7 @@ impl Editor {
             // As high as its background, so that each label is drawn whole,
             // rather than the letters of all over the backgrounds of all.
             let (at, text) = (rect.min + Vec2::new(pad, size * 0.1), shown.to_owned());
-            out.push(Shape::Text { page: b.page, at, text, size, color: LABEL_INK, z: 5.0 });
+            out.push(Shape::Text { page: b.page, at, text, underline: 0..0, size, color: LABEL_INK, z: 5.0 });
         }
     }
 
@@ -2221,6 +2245,27 @@ fn moved_into(r: Rect, bounds: Rect) -> Rect {
     Rect { min: r.min + by, max: r.max + by }
 }
 
+/// Where byte `i` of `text` is in `wrapped`, its lines as `wrap` gives
+/// them joined: the same letters, but for a space where a line breaks
+/// and the breaks within a word.
+fn wrapped_at(text: &str, wrapped: &str, i: usize) -> usize {
+    let mut from = text[..i].chars().peekable();
+    // At a break within a word, on the line after it.
+    let next = text[i..].chars().next().filter(|&c| c != ' ' && c != '\n');
+    for (j, c) in wrapped.char_indices() {
+        match from.peek() {
+            None if c == '\n' && next.is_some() => return j + 1,
+            None => return j,
+            Some(&d) if d == c || (d == ' ' && c == '\n') => {
+                from.next();
+            }
+            // A break within a word, which `text` lacks.
+            _ => {}
+        }
+    }
+    wrapped.len()
+}
+
 /// What a note covers, with the line to its anchor.
 fn note_bounds(at: Vec2, width: f32, text: &str, size: f32, anchor: Option<Vec2>) -> Rect {
     let r = note_rect(at, width, text, size);
@@ -2241,7 +2286,7 @@ fn note_shapes(out: &mut Vec<Shape>, page: usize, at: Vec2, width: f32, text: &s
     let border = Rect::from_corners(rect.min, Vec2::new(rect.min.x + 1.0, rect.max.y));
     out.push(Shape::Rect { page, rect: border, color: [r, g, b, 1.0], z: 2.0 });
     let pad = Vec2::splat(crate::annot::NOTE_PADDING);
-    out.push(Shape::Text { page, at: at + pad, text: wrap(text, width, size).join("\n"), size, color, z: 2.0 });
+    out.push(Shape::Text { page, at: at + pad, text: wrap(text, width, size).join("\n"), underline: 0..0, size, color, z: 2.0 });
 }
 
 #[cfg(test)]
@@ -3937,6 +3982,56 @@ mod tests {
         assert_eq!(e.line_preedit(), None);
         keys(&mut e, ":");
         assert_eq!(e.status().0, ":");
+    }
+
+    #[test]
+    fn notes_show_what_is_composed_until_it_comes() {
+        let mut e = editor();
+        // Only for a note being written, not one being placed.
+        e.compose("に");
+        assert_eq!(e.composing(), None);
+        keys(&mut e, "i");
+        e.compose("に");
+        assert_eq!(e.composing(), None);
+        // 21 cells wide, room for 12 letters as wide as the size.
+        keys(&mut e, "0v20l\nメモ");
+        let (_, before, x) = e.composing().unwrap();
+        e.compose("日本");
+        let texts = |e: &Editor| -> Vec<(String, Range<usize>)> {
+            let still = Drawn::still(e.view.center);
+            let shapes = e.shapes(still, still);
+            let texts = shapes.into_iter().filter_map(|s| match s {
+                Shape::Text { text, underline, .. } => Some((text, underline)),
+                _ => None,
+            });
+            texts.collect()
+        };
+        assert_eq!(texts(&e), [("メモ日本|".to_owned(), 6..12)]);
+        // It starts after the text typed, in the note as it will be.
+        let (_, rect, at) = e.composing().unwrap();
+        assert_eq!(at, x);
+        assert_eq!(rect, before);
+        assert_eq!(x, before.min.x + NOTE_PADDING + 2.0 * NOTE_SIZE);
+        // Wrapped with the note, underlined on each row.
+        e.compose("日本語の文章を書いています");
+        let wrapped = "メモ日本語の文章を書いて\nいます";
+        assert_eq!(texts(&e), [(format!("{wrapped}|"), 6..wrapped.len())]);
+        assert!(e.composing().unwrap().1.height() > before.height());
+        // Composed, it comes as keys.
+        e.compose("");
+        keys(&mut e, "日本語");
+        assert_eq!(texts(&e), [("メモ日本語|".to_owned(), 15..15)]);
+        // Starting a row of its own, where a row just filled breaks.
+        keys(&mut e, "の文章を書いて");
+        e.compose("い");
+        assert_eq!(texts(&e), [("メモ日本語の文章を書いて\nい|".to_owned(), 37..40)]);
+        assert_eq!(e.composing().unwrap().2, before.min.x + NOTE_PADDING);
+        e.compose("か");
+        keys(&mut e, "\x1b");
+        let AnnotKind::Note { text, .. } = &e.annots[0].kind else { panic!() };
+        assert_eq!(text, "メモ日本語の文章を書いて");
+        assert_eq!(e.composing(), None);
+        assert_eq!(texts(&e), [("メモ日本語の文章を書いて".to_owned(), 0..0)]);
     }
 
     #[test]

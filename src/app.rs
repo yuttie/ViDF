@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use eframe::egui::{
     self, Align2, Color32, Event, FontId, ImeEvent, Key as EguiKey, Pos2, Shape as EShape, Stroke, TextureHandle,
-    TextureOptions, emath::TSTransform, epaint::TextShape,
+    TextureOptions, emath::TSTransform, epaint::TextShape, text::CCursor,
 };
 
 use crate::editor::{CURSOR, Editor, Effect, Key, Shape};
@@ -342,6 +342,11 @@ fn trail_mesh(head: [Pos2; 4], tail: [Pos2; 4], color: Color32) -> egui::Mesh {
         mesh.add_triangle(0, i as u32 + 1, (i as u32 + 1) % n + 1);
     }
     mesh
+}
+
+/// Where a world position is on the screen, over `area` drawn as `d`.
+fn screen(area: egui::Rect, d: Drawn) -> impl Fn(Vec2) -> Pos2 {
+    move |w: Vec2| area.center() + egui::vec2(w.x - d.center.x, d.center.y - w.y) * d.scale
 }
 
 /// Draws the overview of keys over `area`, in no more columns than fit,
@@ -675,9 +680,7 @@ impl Viewer {
     ) {
         let pane = &self.panes[i];
         let (view, moved) = (self.ed.window_view(i), &pane.page_glide);
-        let screen = |d: Drawn| {
-            move |w: Vec2| area.center() + egui::vec2(w.x - d.center.x, d.center.y - w.y) * d.scale
-        };
+        let screen = |d: Drawn| screen(area, d);
         // How far the pages move on the screen at most, at a corner.
         let span = ((trail.center - drawn.center).length() + moved.span()) * drawn.scale
             + (trail.scale / drawn.scale - 1.0).abs() * area.size().length() / 2.0;
@@ -754,9 +757,24 @@ impl Viewer {
             // at a size of its own each time, egui would render its glyphs
             // again at every size.
             let galley = match shape {
-                Shape::Text { text, size, color: [r, g, b], .. } => {
+                Shape::Text { text, underline, size, color: [r, g, b], .. } => {
                     let (font, ink) = (FontId::monospace(size * view.zoom), color([*r, *g, *b, 1.0]));
-                    Some((painter.layout_no_wrap(text.clone(), font, ink), ink))
+                    let galley = painter.layout_no_wrap(text.clone(), font, ink);
+                    // Along the bottom of each row, not egui's underline,
+                    // which goes as high as a letter from another font
+                    // would be without fonts::Aligned moving it down.
+                    let at = |i: usize| galley.pos_from_cursor(CCursor::new(text[..i].chars().count()));
+                    let mut rows = Vec::new();
+                    let mut from = underline.start;
+                    let breaks = text[underline.clone()].match_indices('\n').map(|(i, _)| underline.start + i);
+                    for to in breaks.chain([underline.end]) {
+                        if from < to {
+                            let (a, b) = (at(from), at(to));
+                            rows.push([a.left_bottom(), egui::pos2(b.left(), a.bottom())]);
+                        }
+                        from = to + 1;
+                    }
+                    Some((galley, ink, rows))
                 }
                 _ => None,
             };
@@ -785,15 +803,19 @@ impl Viewer {
                         painter.line_segment([to_page(*page, *from), to_page(*page, *to)], Stroke::new(LINE_WIDTH, fade(*c)));
                     }
                     Shape::Text { page, at, .. } => {
-                        let Some((galley, ink)) = &galley else { continue };
+                        let Some((galley, ink, rows)) = &galley else { continue };
                         let pos = to_page(*page, *at);
-                        let mut text = TextShape::new(pos, galley.clone(), *ink)
-                            .with_opacity_factor(blur_alpha(1.0, k, times.len()));
+                        let opacity = blur_alpha(1.0, k, times.len());
+                        let mut text = TextShape::new(pos, galley.clone(), *ink).with_opacity_factor(opacity);
                         if d.scale != 1.0 {
                             // Scaled about where it starts.
                             text.transform(TSTransform::new(pos.to_vec2() * (1.0 - d.scale), d.scale));
                         }
                         painter.add(text);
+                        for row in rows {
+                            let ends = row.map(|p| pos + p.to_vec2() * d.scale);
+                            painter.line_segment(ends, Stroke::new(1.0, ink.gamma_multiply(opacity)));
+                        }
                     }
                 }
             }
@@ -915,6 +937,18 @@ impl Viewer {
             // Shaken all together, so not blurred.
             let by = if current { shake } else { 0.0 };
             let shaken = |d: Drawn| Drawn { center: d.center - Vec2::new(by / d.scale, 0.0), ..d };
+            // Only while a note is written, in its window: in the other
+            // modes keys are commands, which an input method would take.
+            if let Some((page, rect, x)) = self.ed.composing().filter(|_| current) {
+                let to_screen = |p: Vec2| screen(pages, shaken(drawn))(view.to_world(page, p));
+                let rect = egui::Rect::from_two_pos(to_screen(rect.min), to_screen(rect.max));
+                // What it offers goes below the note, by where it composes.
+                let x = to_screen(Vec2::new(x, 0.0)).x;
+                let cursor_rect = egui::Rect::from_x_y_ranges(x..=x, rect.y_range());
+                let purpose = egui::IMEPurpose::Normal;
+                let ime = egui::output::IMEOutput { purpose, rect, cursor_rect, should_interrupt_composition: false };
+                ui.ctx().output_mut(|o| o.ime = Some(ime));
+            }
             self.draw_pages(i, &ui.painter_at(pages), pages, ppp, shaken(drawn), shaken(trail), cursor);
         }
         if moving {
@@ -1254,6 +1288,49 @@ mod tests {
         let mut out = egui::Context::default().run_ui(input, |ui| v.keyboard(ui.ctx()));
         out.textures_delta.clear();
         assert_eq!(v.ed.status().0, "/日本");
+    }
+
+    #[test]
+    fn an_input_method_composes_notes_only() {
+        use crate::annot::AnnotKind;
+        use eframe::App;
+        let mut v = viewer_on_a_glyph();
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        // What the viewer asks of the input method after a frame given `events`.
+        let mut frame_with = |v: &mut Viewer, events: Vec<Event>| {
+            let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0 + STATUS_HEIGHT)));
+            let input = egui::RawInput { screen_rect, events, ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| v.ui(ui, &mut frame));
+            out.textures_delta.clear();
+            out.platform_output.ime
+        };
+        let preedit = |text: &str| Event::Ime(ImeEvent::Preedit { text: text.into(), active_range_chars: None });
+        let key = |key: EguiKey| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        // In normal mode, and as a note is placed, keys are commands.
+        assert_eq!(frame_with(&mut v, vec![preedit("に")]), None);
+        assert_eq!(frame_with(&mut v, vec![Event::Text("i".into())]), None);
+        assert_eq!(frame_with(&mut v, vec![key(EguiKey::Enter)]).map(|o| o.purpose), Some(egui::IMEPurpose::Normal));
+        frame_with(&mut v, vec![preedit("にほん")]);
+        assert_eq!(v.ed.status().0, "-- INSERT -- (Esc to finish)");
+        let ime = frame_with(&mut v, vec![Event::Ime(ImeEvent::Commit("日本".into())), preedit("ご")]).unwrap();
+        // What it offers goes below the note.
+        let (page, note, _) = v.ed.composing().unwrap();
+        let on_screen = screen(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)), Drawn::still(v.ed.view.center));
+        let bottom = on_screen(v.ed.view.to_world(page, note.max)).y;
+        assert!((ime.rect.bottom() - bottom).abs() < 1e-3, "{:?} at {bottom}", ime.rect);
+        assert_eq!(ime.cursor_rect.bottom(), ime.rect.bottom());
+        assert!(ime.rect.left() < ime.cursor_rect.left() && ime.cursor_rect.left() < ime.rect.right());
+        // Only what is committed is kept.
+        assert_eq!(frame_with(&mut v, vec![key(EguiKey::Escape)]), None);
+        let AnnotKind::Note { text, .. } = &v.ed.annots[0].kind else { panic!() };
+        assert_eq!(text, "日本");
     }
 
     #[test]

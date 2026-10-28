@@ -63,8 +63,12 @@ pub fn cjk(c: char) -> bool {
 fn line_width(line: &str) -> f32 {
     let helvetica = |c: char| HELVETICA.get((c as usize).wrapping_sub(32)).map_or(1.0, |&w| f32::from(w) / 1000.0);
     let pdf: f32 = line.chars().map(helvetica).sum();
-    let ui: f32 = line.chars().map(|c| if cjk(c) { 1.0 } else { CHAR_WIDTH }).sum();
-    pdf.max(ui)
+    pdf.max(ui_width(line))
+}
+
+/// Width of a line of note text in the UI, relative to the font size.
+pub fn ui_width(line: &str) -> f32 {
+    line.chars().map(|c| if cjk(c) { 1.0 } else { CHAR_WIDTH }).sum()
 }
 
 /// Width of a note that holds `text` with no line wrapped.
