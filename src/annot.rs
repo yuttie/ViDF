@@ -68,9 +68,23 @@ fn line_width(line: &str) -> f32 {
 /// Width of a line of note text in the UI, relative to the font size.
 /// Letters its monospace font lacks come from other fonts: Chinese,
 /// Japanese and Korean, and with them ① or ※, from fonts that draw them
-/// as wide as the size.
+/// as wide as the size, and emoji wider.
 pub fn ui_width(line: &str) -> f32 {
-    line.chars().map(|c| if crate::fonts::monospace_has(c) { CHAR_WIDTH } else { 1.0 }).sum()
+    let width = |c| match c {
+        _ if crate::fonts::monospace_has(c) => CHAR_WIDTH,
+        _ if emoji(c) => EMOJI_WIDTH,
+        _ => 1.0,
+    };
+    line.chars().map(width).sum()
+}
+
+/// Width of an emoji relative to the font size, as Noto Color Emoji, the
+/// emoji of most Linux systems, draws them: 2550 of its 2048 units.
+const EMOJI_WIDTH: f32 = 1.25;
+
+/// Whether `c` is in the blocks of emoji.
+fn emoji(c: char) -> bool {
+    matches!(c as u32, 0x2600..=0x27BF | 0x2B00..=0x2BFF | 0x1F000..=0x1FAFF)
 }
 
 /// Width of a note that holds `text` with no line wrapped.
@@ -211,6 +225,18 @@ mod tests {
         let w = natural_width(text, 10.0);
         assert!((w - ((12.0 * CHAR_WIDTH + 2.0) * 10.0 + 2.0 * NOTE_PADDING)).abs() < 1e-3, "{w}");
         assert_eq!(wrap(text, w, 10.0), [text]);
+    }
+
+    #[test]
+    fn notes_fit_emoji() {
+        // As wide as Noto Color Emoji, the emoji of most Linux systems,
+        // draws them: 2550 of its 2048 units, wider than the size.
+        assert!(ui_width("👍😀🚀") >= 3.0 * 2550.0 / 2048.0, "{}", ui_width("👍😀🚀"));
+        // So a note that three letters as wide as the size would fill
+        // holds two of them.
+        assert_eq!(wrap("👍😀🚀", 3.0 * 10.0 + 2.0 * NOTE_PADDING, 10.0), ["👍😀", "🚀"]);
+        // But as wide as the rest of Hack where it has them, as ♪.
+        assert_eq!(ui_width("♪"), CHAR_WIDTH);
     }
 
     #[test]
