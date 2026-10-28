@@ -840,10 +840,12 @@ impl Editor {
     /// Gives window `i` a viewport of `size`, keeping the view on the
     /// document, and the cursor on screen if it was, as Vim keeps it in
     /// a window made smaller, unless a search being typed has moved the
-    /// view, as it does only in the current window.
+    /// view, as it does only in the current window. There, a note being
+    /// placed or written is kept on screen instead.
     pub fn resize_window(&mut self, i: usize, size: Vec2) {
         let searching = i == self.current && matches!(self.mode, Mode::Search { .. });
         let jumping = i == self.current && self.mode == Mode::Jump;
+        let writing = i == self.current && matches!(self.mode, Mode::Place | Mode::Insert);
         self.with_window(i, |e| {
             if e.view.size == size {
                 return;
@@ -851,7 +853,10 @@ impl Editor {
             let shown = e.cursor_world().is_some_and(|r| e.view.viewport().contains(r.center()));
             e.view.size = size;
             e.view.scroll(Vec2::ZERO);
-            if shown && !searching {
+            if writing {
+                e.follow_placing();
+                e.follow_insert();
+            } else if shown && !searching {
                 e.follow_cursor();
             }
             // Matches labelled may have gone off screen, or others come on,
@@ -4227,6 +4232,23 @@ mod tests {
         keys(&mut e, ":");
         e.resize_window(0, Vec2::new(624.0, 180.0));
         assert!(e.view.viewport().contains(e.cursor_world().unwrap().center()));
+    }
+
+    #[test]
+    fn windows_made_smaller_keep_a_note_being_placed_or_written_on_screen() {
+        let mut e = editor();
+        let shown = |e: &Editor, r: Rect| {
+            let (r, view) = (e.view.rect_to_world(0, r), e.view.viewport());
+            view.contains(r.min) && view.contains(r.max)
+        };
+        // At the bottom of the screen, below its glyph, which is hidden.
+        keys(&mut e, "i3J");
+        e.resize_window(0, Vec2::new(624.0, 200.0));
+        assert!(shown(&e, e.placing.unwrap().rect()));
+        keys(&mut e, "\nhi");
+        e.resize_window(0, Vec2::new(624.0, 100.0));
+        let (_, at, width, _) = e.insert.unwrap();
+        assert!(shown(&e, note_rect(at, width, "hi|", NOTE_SIZE)));
     }
 
     #[test]
