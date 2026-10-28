@@ -1570,6 +1570,8 @@ impl Editor {
         let color = PALETTE[self.color].ink;
         match editing {
             Some(i) if text.is_empty() => self.delete_annots(vec![i]),
+            // No step to undo when nothing changes.
+            Some(i) if matches!(&self.annots[i].kind, AnnotKind::Note { text: t, .. } if *t == text) => {}
             Some(i) => {
                 self.snapshot();
                 if let AnnotKind::Note { text: t, .. } = &mut self.annots[i].kind {
@@ -2962,6 +2964,17 @@ mod tests {
         assert_eq!(refused(&mut e, "a\x1b"), 0);
         assert_eq!(e.pending, "");
         keys(&mut e, "x");
+        assert!(e.annots.is_empty());
+    }
+
+    #[test]
+    fn notes_left_as_they_were_leave_nothing_to_undo() {
+        let mut e = editor();
+        keys(&mut e, "i\nhi\x1b");
+        let undo = e.undo.len();
+        keys(&mut e, "i\x1bi!\u{8}\x1b");
+        assert_eq!(e.undo.len(), undo);
+        keys(&mut e, "u");
         assert!(e.annots.is_empty());
     }
 
