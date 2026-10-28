@@ -1840,15 +1840,13 @@ impl Editor {
                 None => label.as_str(),
             };
             let Some(g) = self.text.glyph(*b) else { continue };
-            let r = g.quad.bbox();
-            let at = Vec2::new(r.max.x, r.min.y);
             let width = shown.chars().count() as f32 * CHAR_WIDTH * size;
-            let rect = Rect::from_corners(at, at + Vec2::new(width + 2.0 * pad, size * 1.2));
+            let rect = label_rect(&g.quad, Vec2::new(width + 2.0 * pad, size * 1.2));
             out.push(Shape::Rect { page: b.page, rect, color: LABEL_FILL, z: 5.0 });
             // As high as its background, so that each label is drawn whole,
             // rather than the letters of all over the backgrounds of all.
-            let text = shown.to_owned();
-            out.push(Shape::Text { page: b.page, at: at + Vec2::new(pad, size * 0.1), text, size, color: LABEL_INK, z: 5.0 });
+            let (at, text) = (rect.min + Vec2::new(pad, size * 0.1), shown.to_owned());
+            out.push(Shape::Text { page: b.page, at, text, size, color: LABEL_INK, z: 5.0 });
         }
     }
 
@@ -1907,6 +1905,21 @@ fn labels(keys: &[char], n: usize) -> Vec<String> {
     let (single, first) = keys.split_at(single);
     let pairs = first.iter().flat_map(|&a| keys.iter().map(move |&b| format!("{a}{b}")));
     single.iter().map(|c| c.to_string()).chain(pairs).take(n).collect()
+}
+
+/// Where a label of `size` goes after the glyph of `q`: past its end
+/// along the text, and from its top down across it, so that it covers
+/// what follows rather than the glyph, however the text is turned.
+fn label_rect(q: &Quad, size: Vec2) -> Rect {
+    let (along, down) = (q.ur - q.ul, q.ll - q.ul);
+    // On the axis nearer the text's way, the label goes on along it; on
+    // the other, down across it.
+    let level = along.x.abs() >= along.y.abs();
+    let way = Vec2::ONE.copysign(if level { Vec2::new(along.x, down.y) } else { Vec2::new(down.x, along.y) });
+    let r = q.bbox();
+    let side = |way: f32, lo: f32, hi: f32, past: bool| if (way > 0.0) == past { hi } else { lo };
+    let at = Vec2::new(side(way.x, r.min.x, r.max.x, level), side(way.y, r.min.y, r.max.y, !level));
+    Rect::from_corners(at, at + size * way)
 }
 
 fn note_shapes(out: &mut Vec<Shape>, page: usize, at: Vec2, text: &str, size: f32, color: [f32; 3]) {
@@ -2167,6 +2180,49 @@ mod tests {
         assert!(drawn.chunks(2).all(|l| matches!(l, [Shape::Rect { .. }, Shape::Text { .. }])));
         let Some(Shape::Text { text, .. }) = drawn.last() else { panic!() };
         assert_eq!(*text, e.jump.targets[0].0);
+    }
+
+    /// Where each label of a jump is drawn, by the index of its match's
+    /// last glyph.
+    fn label_rects(e: &Editor) -> Vec<(usize, Rect)> {
+        let drawn = labels_drawn(e);
+        let label = |t: &str| e.jump.targets.iter().find(|j| j.0 == t).unwrap().2.idx;
+        let at = |l: &[Shape]| match l {
+            [Shape::Rect { rect, .. }, Shape::Text { text, .. }] => (label(text), *rect),
+            _ => panic!(),
+        };
+        drawn.chunks(2).map(at).collect()
+    }
+
+    #[test]
+    fn jump_labels_go_after_their_match_however_the_text_is_turned() {
+        let mut e = editor_with(&[("x", 400.0, 200.0)]);
+        let mut t = e.text.page(0).unwrap().clone();
+        let v = |x, y| Vec2::new(x, y);
+        // Upside down, read leftwards, and read upwards, as down a margin.
+        t.push_line(1, "zebra".chars().enumerate().map(|(i, c)| {
+            let x = 300.0 - i as f32 * 6.0;
+            Glyph { c, quad: Quad { ul: v(x, 110.0), ur: v(x - 6.0, 110.0), ll: v(x, 100.0), lr: v(x - 6.0, 100.0) } }
+        }));
+        t.push_line(2, "zebra".chars().enumerate().map(|(i, c)| {
+            let y = 300.0 - i as f32 * 6.0;
+            Glyph { c, quad: Quad { ul: v(20.0, y), ur: v(20.0, y - 6.0), ll: v(30.0, y), lr: v(30.0, y - 6.0) } }
+        }));
+        e.set_text(0, t);
+        keys(&mut e, "szeb");
+        let glyph = |i: usize| e.text.page(0).unwrap().glyphs[i].quad.bbox();
+        let rects = label_rects(&e);
+        assert_eq!(rects.len(), 2);
+        for (end, r) in rects {
+            let b = glyph(end);
+            match end {
+                // Left of the b, as high as it.
+                3 => assert!(r.max.x == b.min.x && r.max.y == b.max.y, "{r:?} {b:?}"),
+                // Above the b, as far left.
+                8 => assert!(r.max.y == b.min.y && r.min.x == b.min.x, "{r:?} {b:?}"),
+                _ => panic!("{end}"),
+            }
+        }
     }
 
     #[test]
