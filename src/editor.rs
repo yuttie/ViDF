@@ -168,7 +168,8 @@ pub struct Editor {
 #[derive(Default)]
 struct Jump {
     needle: String,
-    /// Matches labelled, the nearest to the cursor first.
+    /// Matches on screen, the nearest to the cursor first, with their
+    /// labels, empty past as many as there are.
     targets: Vec<(String, Pos, Pos)>,
     /// The first letter of a label of two typed.
     prefix: Option<char>,
@@ -1513,7 +1514,8 @@ impl Editor {
     /// Labels the matches on screen of the letters typed for `s`, the
     /// nearest to the cursor with a letter alone, but not one at the
     /// cursor, already there. No label is a letter that could be typed on
-    /// to match, so that typing on is never taken for a label.
+    /// to match, so that typing on is never taken for a label; past as
+    /// many as those make, matches have none.
     fn label_matches(&mut self) {
         let needle = &self.jump.needle;
         let mut found = self.matches_on_screen(needle);
@@ -1526,8 +1528,10 @@ impl Editor {
         } else {
             LABEL_KEYS.chars().filter(|&c| self.matches_on_screen(&format!("{needle}{c}")).is_empty()).collect()
         };
-        let labels = labels(&keys, found.len());
-        let targets: Vec<_> = labels.into_iter().zip(found).map(|(l, (a, b))| (l, a, b)).collect();
+        // Those past the labels are still shown, and the nearest gone to
+        // with Enter, as when every letter could be typed on.
+        let labels = labels(&keys, found.len()).into_iter().chain(std::iter::repeat(String::new()));
+        let targets: Vec<_> = labels.zip(found).map(|(l, (a, b))| (l, a, b)).collect();
         // The first letter of a label of two typed stands while the labels
         // do, as when the text read since adds no match on screen.
         if targets != self.jump.targets {
@@ -1825,6 +1829,7 @@ impl Editor {
                     Some(rest) => rest,
                     None => continue,
                 },
+                None if label.is_empty() => continue,
                 None => label.as_str(),
             };
             let Some(g) = self.text.glyph(*b) else { continue };
@@ -2121,6 +2126,23 @@ mod tests {
         assert_eq!(refused(&mut e, "X"), 1);
         keys(&mut e, &label[1..]);
         assert_eq!((e.mode, e.cursor.idx), (Mode::Normal, at));
+    }
+
+    #[test]
+    fn jumps_go_to_the_nearest_match_with_no_letter_left_for_labels() {
+        // Every letter comes after an x.
+        let line: String = ('a'..='z').map(|c| format!("x{c} ")).collect();
+        let mut e = editor_with(&[(&line, 20.0, 100.0)]);
+        keys(&mut e, "sx");
+        // Shown with no labels, and Enter still goes to the nearest.
+        assert_eq!(e.jump.targets.len(), 26);
+        assert!(e.jump.targets.iter().all(|t| t.0.is_empty()));
+        let d = Drawn::still(e.view.center);
+        let shapes = e.shapes(d, d);
+        assert!(!shapes.iter().any(|s| matches!(s, Shape::Rect { color: LABEL_FILL, .. })));
+        assert_eq!(shapes.iter().filter(|s| matches!(s, Shape::Outline { .. })).count(), 26);
+        keys(&mut e, "\n");
+        assert_eq!((e.mode, e.cursor.idx), (Mode::Normal, 3));
     }
 
     #[test]
