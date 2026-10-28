@@ -451,10 +451,11 @@ fn draw_note(
 ) -> Result<(), String> {
     let main = Collection::of(text, locale);
     // The font of each letter: Helvetica, or that of a collection. A
-    // letter that the collection lacks gets a dot, as MuPDF draws.
+    // letter that its collection lacks, such as the jamo of old Hangul,
+    // gets a dot, as MuPDF draws.
     let font_of = |c: char| match c {
         _ if win_ansi(c).is_some() => None,
-        _ if hangul(c) => Some(Collection::Korea1),
+        _ if hangul(c) => Some(Collection::Korea1).filter(|k| k.has(c)),
         _ => Some(main).filter(|m| m.has(c)),
     };
     let name = |key: Option<Collection>| key.map_or("Helv", Collection::ordering);
@@ -835,6 +836,14 @@ mod tests {
         assert_eq!(notes[0].1, ["Helv", "Japan1", "Korea1"]);
         // A note MuPDF can draw is drawn by it.
         assert!(notes[1].0.contains("(next) Tj"), "{}", notes[1].0);
+    }
+
+    #[test]
+    fn notes_draw_a_dot_for_hangul_korea1_lacks() {
+        // A syllable, then one of old Hangul, in jamo that no collection has.
+        let pdf = with_annots(&classic_pdf(0), &[note("가 \u{1112}\u{119e}\u{11ab}")]).unwrap();
+        let notes = note_appearances(&pdf);
+        assert!(notes[0].0.contains("/Korea1 9 Tf <ac00> Tj\n/Helv 9 Tf <20b7b7b7> Tj\n"), "{}", notes[0].0);
     }
 
     #[test]
