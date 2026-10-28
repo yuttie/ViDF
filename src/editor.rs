@@ -2,7 +2,7 @@
 
 use crate::geom::{Rect, Vec2};
 
-use crate::annot::{note_rect, swatch_by_key, swatch_by_name, Annot, AnnotKind, NOTE_SIZE, PALETTE};
+use crate::annot::{note_rect, swatch_by_key, swatch_by_name, Annot, AnnotKind, CHAR_WIDTH, NOTE_SIZE, PALETTE};
 use crate::layout::Layout;
 use crate::pdf::PageInfo;
 use crate::split::Split;
@@ -33,6 +33,9 @@ pub enum Mode {
     Search { forward: bool },
     /// Showing the overview of keys.
     Help,
+    /// Typing letters to label their matches on screen, and then a
+    /// label to go to its match, as with flash.nvim.
+    Jump,
 }
 
 #[derive(Debug, PartialEq)]
@@ -66,6 +69,13 @@ const MATCH_FILL: [f32; 4] = [1.0, 0.6, 0.0, 0.15];
 /// stands out, as with Neovim's CurSearch.
 const CURRENT_MATCH_FILL: [f32; 4] = [1.0, 0.6, 0.0, 0.45];
 const NOTE_BACKGROUND: [f32; 4] = [1.0, 1.0, 0.97, 1.0];
+/// Letters labels are made of, those easiest to reach first, as
+/// flash.nvim's.
+const LABEL_KEYS: &str = "asdfghjklqwertyuiopzxcvbnm";
+const LABEL_FILL: [f32; 4] = [0.85, 0.1, 0.55, 1.0];
+const LABEL_INK: [f32; 3] = [1.0, 1.0, 1.0];
+/// The size of labels on screen at any zoom, in logical pixels.
+const LABEL_SIZE: f32 = 12.0;
 /// Lines kept between the cursor and the edge of the viewport, in points.
 const SCROLL_OFF: f32 = 36.0;
 /// What a paste where text cannot go says.
@@ -144,6 +154,7 @@ pub struct Editor {
     pub help_end: Option<usize>,
     /// The mode the command line was opened from, to go back to.
     line_back: Mode,
+    jump: Jump,
     /// Bumped whenever what is drawn over the pages changes.
     pub generation: u64,
     /// Bumped once for each key refused, where Vim would ring the bell:
@@ -151,6 +162,17 @@ pub struct Editor {
     /// or a key or command that ends in an error. Also for an error that
     /// comes otherwise, as when a write fails.
     pub refused: u64,
+}
+
+/// What `s` has typed, and the matches on screen it labels.
+#[derive(Default)]
+struct Jump {
+    needle: String,
+    /// Matches on screen, the nearest to the cursor first, with their
+    /// labels, empty past as many as there are.
+    targets: Vec<(String, Pos, Pos)>,
+    /// The first letter of a label of two typed.
+    prefix: Option<char>,
 }
 
 impl Default for Mode {
@@ -174,6 +196,7 @@ impl Editor {
         if let Some(slot) = self.text.pages.get_mut(page) {
             *slot = Some(text);
         }
+        let cursor = self.cursor;
         // Put the cursor on the first text that is visible, in each window.
         for i in 0..self.window_count() {
             let current = i == self.current;
@@ -188,6 +211,12 @@ impl Editor {
                     e.changed();
                 }
             });
+        }
+        // Matches may have come on screen with the text read since, or the
+        // cursor their labels go by nearness to moved onto it; the text of
+        // a page off screen, read as a PDF opens, changes neither.
+        if self.mode == Mode::Jump && (self.view.shows(page) || self.cursor != cursor) {
+            self.label_matches();
         }
         // A search being typed may find a nearer match in the text read since.
         if let Mode::Search { forward } = self.mode
@@ -276,6 +305,7 @@ impl Editor {
                 self.message.clear();
                 self.help_key(k);
             }
+            Mode::Jump => self.jump_key(k, &mut fx),
         }
         // What is composed is for the mode it was composed in.
         if self.mode != before.1 {
@@ -604,6 +634,10 @@ impl Editor {
             Key::Char('v') => self.enter_visual(false),
             Key::Char('V') => self.enter_visual(true),
             Key::Char('i') => self.start_insert(),
+            Key::Char('s') => {
+                self.jump = Jump::default();
+                self.mode = Mode::Jump;
+            }
             Key::Char('x') => self.delete_at_cursor(),
             Key::Char('u') => self.undo(),
             Key::Ctrl('r') => self.redo(),
@@ -749,6 +783,7 @@ impl Editor {
     /// view, as it does only in the current window.
     pub fn resize_window(&mut self, i: usize, size: Vec2) {
         let searching = i == self.current && matches!(self.mode, Mode::Search { .. });
+        let jumping = i == self.current && self.mode == Mode::Jump;
         self.with_window(i, |e| {
             if e.view.size == size {
                 return;
@@ -758,6 +793,11 @@ impl Editor {
             e.view.scroll(Vec2::ZERO);
             if shown && !searching {
                 e.follow_cursor();
+            }
+            // Matches labelled may have gone off screen, or others come on,
+            // in the current window, which alone labels them.
+            if jumping {
+                e.label_matches();
             }
         });
     }
@@ -1276,15 +1316,19 @@ impl Editor {
     }
 
     /// Text from the clipboard, as ^V asks for it, for a note being
-    /// written or the command line. Elsewhere it would run as keys, so it
-    /// is refused.
+    /// written, the command line or a jump. Elsewhere it would run as
+    /// keys, so it is refused.
     pub fn paste(&mut self, text: &str) {
         let blank = |c: char| if c == '\t' { Some(' ') } else { (!c.is_control()).then_some(c) };
+        // Its line breaks as spaces, as the text searched reads them.
+        let one_line = || -> String {
+            let text = text.trim_end_matches('\n');
+            text.chars().filter_map(|c| if c == '\n' { Some(' ') } else { blank(c) }).collect()
+        };
         match self.mode {
             Mode::Insert => self.line.extend(text.chars().filter_map(|c| if c == '\n' { Some(c) } else { blank(c) })),
             Mode::Command | Mode::Search { .. } => {
-                let text = text.trim_end_matches('\n');
-                self.line.extend(text.chars().filter_map(|c| if c == '\n' { Some(' ') } else { blank(c) }));
+                self.line.push_str(&one_line());
                 self.preview_search();
             }
             Mode::Normal | Mode::Visual { .. } => {
@@ -1294,6 +1338,7 @@ impl Editor {
                 self.fail(PASTE_HINT);
             }
             Mode::Help => {}
+            Mode::Jump => self.type_jump(&one_line()),
         }
         self.changed();
     }
@@ -1407,6 +1452,98 @@ impl Editor {
             self.preview = None;
         }
         self.mode = std::mem::take(&mut self.line_back);
+    }
+
+    fn jump_key(&mut self, k: Key, fx: &mut Vec<Effect>) {
+        let jump = &mut self.jump;
+        match k {
+            Key::Ctrl('v') => fx.push(Effect::Paste),
+            Key::Esc | Key::Ctrl('c') => self.mode = Mode::Normal,
+            // To the nearest, as the match a search typed goes to.
+            Key::Enter => match jump.targets.first() {
+                Some(&(_, p, _)) => self.jump_to(p),
+                None => self.mode = Mode::Normal,
+            },
+            Key::Backspace if jump.prefix.take().is_some() => self.changed(),
+            Key::Backspace if jump.needle.is_empty() => self.mode = Mode::Normal,
+            Key::Backspace => {
+                jump.needle.pop();
+                self.label_matches();
+            }
+            Key::Char(c) => {
+                let label = |l: &str| jump.targets.iter().find(|t| t.0 == l).map(|t| t.1);
+                if let Some(first) = jump.prefix {
+                    match label(&format!("{first}{c}")) {
+                        Some(p) => self.jump_to(p),
+                        None => self.refused += 1,
+                    }
+                } else if let Some(p) = label(&c.to_string()) {
+                    self.jump_to(p);
+                } else if jump.targets.iter().any(|t| t.0.starts_with(c)) {
+                    jump.prefix = Some(c);
+                    self.changed();
+                } else {
+                    self.type_jump(&c.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Types `text` on after the letters typed for `s`, refused if none
+    /// of the matches on screen would be left.
+    fn type_jump(&mut self, text: &str) {
+        let needle = format!("{}{text}", self.jump.needle);
+        if text.is_empty() || self.matches_on_screen(&needle).is_empty() {
+            self.refused += 1;
+            return;
+        }
+        self.jump.needle = needle;
+        self.label_matches();
+    }
+
+    fn jump_to(&mut self, p: Pos) {
+        self.cursor = p;
+        self.follow_cursor();
+        self.mode = Mode::Normal;
+    }
+
+    /// The matches of `needle` that start on screen.
+    fn matches_on_screen(&self, needle: &str) -> Vec<(Pos, Pos)> {
+        let v = self.view.viewport();
+        let pages = (0..self.view.pages.len()).filter(|&page| self.view.shows(page));
+        let on_screen = |&(a, _): &(Pos, Pos)| self.glyph_world(a).is_some_and(|r| v.contains(r.center()));
+        pages.flat_map(|page| self.text.matches(page, needle)).filter(on_screen).collect()
+    }
+
+    /// Labels the matches on screen of the letters typed for `s`, the
+    /// nearest to the cursor with a letter alone, but not one at the
+    /// cursor, already there. No label is a letter that could be typed on
+    /// to match, so that typing on is never taken for a label; past as
+    /// many as those make, matches have none.
+    fn label_matches(&mut self) {
+        let needle = &self.jump.needle;
+        let mut found = self.matches_on_screen(needle);
+        found.retain(|&(a, _)| a != self.cursor);
+        let from = self.cursor_world().map_or(self.view.center, |r| r.center());
+        let away = |p: Pos| self.glyph_world(p).map_or(f32::MAX, |r| (r.center() - from).length());
+        found.sort_by(|a, b| away(a.0).total_cmp(&away(b.0)));
+        let keys: Vec<char> = if found.is_empty() {
+            Vec::new()
+        } else {
+            LABEL_KEYS.chars().filter(|&c| self.matches_on_screen(&format!("{needle}{c}")).is_empty()).collect()
+        };
+        // Those past the labels are still shown, and the nearest gone to
+        // with Enter, as when every letter could be typed on.
+        let labels = labels(&keys, found.len()).into_iter().chain(std::iter::repeat(String::new()));
+        let targets: Vec<_> = labels.zip(found).map(|(l, (a, b))| (l, a, b)).collect();
+        // The first letter of a label of two typed stands while the labels
+        // do, as when the text read since adds no match on screen.
+        if targets != self.jump.targets {
+            self.jump.targets = targets;
+            self.jump.prefix = None;
+            self.changed();
+        }
     }
 
     /// Whether the overview of keys is on screen.
@@ -1639,8 +1776,10 @@ impl Editor {
                 _ => {}
             }
         }
-        // A search being typed shows its matches instead.
+        // A search being typed shows its matches instead, and a jump does
+        // in its own window, the only one it labels.
         let needle = match self.mode {
+            Mode::Jump if current => None,
             Mode::Search { .. } if !self.line.is_empty() => Some(&self.line),
             _ if self.matches_shown => self.last_search.as_ref().map(|(s, _)| s),
             _ => None,
@@ -1672,7 +1811,48 @@ impl Editor {
                 out.push(Shape::Quad { page, quad, color: SELECTION, z: 4.0 });
             }
         }
+        if current && self.mode == Mode::Jump {
+            self.jump_shapes(&mut out, view);
+        }
         out
+    }
+
+    /// The matches a jump labels, and after each its label, or once the
+    /// first letter of a label of two is typed, the second of those
+    /// starting with it.
+    fn jump_shapes(&self, out: &mut Vec<Shape>, view: &View) {
+        let size = LABEL_SIZE / view.zoom;
+        let pad = size * 0.15;
+        let vp = view.viewport();
+        // A label can be wider than the way to the next match, and cover
+        // its label: the nearer is drawn later, on top.
+        for (i, (label, a, b)) in self.jump.targets.iter().enumerate().rev() {
+            // The nearest is where Enter goes.
+            let fill = if i == 0 { CURRENT_MATCH_FILL } else { MATCH_FILL };
+            for (page, quad) in self.text.line_quads(*a, *b) {
+                out.push(Shape::Quad { page, quad, color: fill, z: 1.5 });
+                out.push(Shape::Outline { page, quad, color: MATCH, z: 1.5 });
+            }
+            let shown = match self.jump.prefix {
+                Some(first) => match label.strip_prefix(first) {
+                    Some(rest) => rest,
+                    None => continue,
+                },
+                None if label.is_empty() => continue,
+                None => label.as_str(),
+            };
+            let Some(g) = self.text.glyph(*b) else { continue };
+            let width = shown.chars().count() as f32 * CHAR_WIDTH * size;
+            let rect = label_rect(&g.quad, Vec2::new(width + 2.0 * pad, size * 1.2));
+            // On screen, as its match starts, even where that ends off it.
+            let screen = Rect::from_corners(view.to_page(b.page, vp.min), view.to_page(b.page, vp.max));
+            let rect = moved_into(rect, screen);
+            out.push(Shape::Rect { page: b.page, rect, color: LABEL_FILL, z: 5.0 });
+            // As high as its background, so that each label is drawn whole,
+            // rather than the letters of all over the backgrounds of all.
+            let (at, text) = (rect.min + Vec2::new(pad, size * 0.1), shown.to_owned());
+            out.push(Shape::Text { page: b.page, at, text, size, color: LABEL_INK, z: 5.0 });
+        }
     }
 
     /// The page and quad of the glyph at the cursor, if it is shown.
@@ -1685,6 +1865,7 @@ impl Editor {
         let left = match self.mode {
             Mode::Command => format!(":{}{}", self.line, self.preedit),
             Mode::Search { forward } => format!("{}{}{}", if forward { '/' } else { '?' }, self.line, self.preedit),
+            Mode::Jump => format!("jump: {}", self.jump.needle),
             _ if !self.message.is_empty() => self.message.clone(),
             Mode::Help => "-- HELP --".into(),
             Mode::Visual { line: false } => "-- VISUAL --".into(),
@@ -1692,7 +1873,10 @@ impl Editor {
             Mode::Insert => "-- INSERT -- (Esc to finish)".into(),
             Mode::Normal => String::new(),
         };
-        let pending = format!("{}{}", self.count.map(|c| c.to_string()).unwrap_or_default(), self.pending);
+        // The first letter of a label of two typed, with a command begun
+        // rather than among the letters to match.
+        let label = self.jump.prefix.filter(|_| self.mode == Mode::Jump).map(String::from).unwrap_or_default();
+        let pending = format!("{}{}{label}", self.count.map(|c| c.to_string()).unwrap_or_default(), self.pending);
         // Once split, each window's status line says where it is instead.
         let ruler = if self.window_count() == 1 { format!("  {}", self.window_ruler(0)) } else { String::new() };
         let right = format!(
@@ -1711,6 +1895,46 @@ impl Editor {
         };
         format!("{}/{}  {:.0}%", self.page_in(view, cursor) + 1, view.pages.len(), view.zoom * 100.0)
     }
+}
+
+/// Labels for `n` places, of `keys` alone or two of them, as few of two
+/// as will do, the first of those of one; as many of two as there are
+/// when they will not do for all.
+fn labels(keys: &[char], n: usize) -> Vec<String> {
+    let k = keys.len();
+    // Letters alone that leave the others enough to start labels of two.
+    let single = if n <= k {
+        n
+    } else if k < 2 {
+        k
+    } else {
+        (k * k).saturating_sub(n) / (k - 1)
+    };
+    let (single, first) = keys.split_at(single);
+    let pairs = first.iter().flat_map(|&a| keys.iter().map(move |&b| format!("{a}{b}")));
+    single.iter().map(|c| c.to_string()).chain(pairs).take(n).collect()
+}
+
+/// Where a label of `size` goes after the glyph of `q`: past its end
+/// along the text, and from its top down across it, so that it covers
+/// what follows rather than the glyph, however the text is turned.
+fn label_rect(q: &Quad, size: Vec2) -> Rect {
+    let (along, down) = (q.ur - q.ul, q.ll - q.ul);
+    // On the axis nearer the text's way, the label goes on along it; on
+    // the other, down across it.
+    let level = along.x.abs() >= along.y.abs();
+    let way = Vec2::ONE.copysign(if level { Vec2::new(along.x, down.y) } else { Vec2::new(down.x, along.y) });
+    let r = q.bbox();
+    let side = |way: f32, lo: f32, hi: f32, past: bool| if (way > 0.0) == past { hi } else { lo };
+    let at = Vec2::new(side(way.x, r.min.x, r.max.x, level), side(way.y, r.min.y, r.max.y, !level));
+    Rect::from_corners(at, at + size * way)
+}
+
+/// `r` moved as little as puts it inside `bounds`, or where it is the
+/// larger, at their least x or y.
+fn moved_into(r: Rect, bounds: Rect) -> Rect {
+    let by = (bounds.max - r.max).min(Vec2::ZERO).max(bounds.min - r.min);
+    Rect { min: r.min + by, max: r.max + by }
 }
 
 fn note_shapes(out: &mut Vec<Shape>, page: usize, at: Vec2, text: &str, size: f32, color: [f32; 3]) {
@@ -1757,12 +1981,18 @@ mod tests {
         editor_pages(&[true, true])
     }
 
-    /// One page with lines starting at the given points. Letters are 6pt
-    /// wide and spaces 3pt, like the spaces MuPDF puts between words.
+    /// One page with lines as `text_with` lays them out.
     fn editor_with(lines: &[(&str, f32, f32)]) -> Editor {
         let mut e = Editor::default();
         let page = PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
         e.open(vec![page], vec![], Vec2::new(624.0, 400.0));
+        e.set_text(0, text_with(lines));
+        e
+    }
+
+    /// Lines starting at the given points. Letters are 6pt wide and
+    /// spaces 3pt, like the spaces MuPDF puts between words.
+    fn text_with(lines: &[(&str, f32, f32)]) -> PageText {
         let mut t = PageText::default();
         for (li, &(s, mut x, y)) in lines.iter().enumerate() {
             let glyphs: Vec<Glyph> = s
@@ -1777,8 +2007,7 @@ mod tests {
                 .collect();
             t.push_line(li as u32, glyphs);
         }
-        e.set_text(0, t);
-        e
+        t
     }
 
     fn keys(e: &mut Editor, s: &str) -> Vec<Effect> {
@@ -1787,6 +2016,7 @@ mod tests {
                 let k = match c {
                     '\x1b' => Key::Esc,
                     '\n' => Key::Enter,
+                    '\u{8}' => Key::Backspace,
                     c => Key::Char(c),
                 };
                 e.key(k)
@@ -1855,6 +2085,266 @@ mod tests {
         keys(&mut e, "0vf ");
         assert_eq!((e.mode, e.cursor.idx), (Mode::Visual { line: false }, 5));
         assert_eq!(refused(&mut editor(), ";"), 1);
+    }
+
+    #[test]
+    fn labels_are_of_one_letter_while_they_will_do() {
+        let keys: Vec<char> = "abc".chars().collect();
+        assert_eq!(labels(&keys, 2), ["a", "b"]);
+        assert_eq!(labels(&keys, 3), ["a", "b", "c"]);
+        // As many alone as leave enough to start labels of two.
+        assert_eq!(labels(&keys, 5), ["a", "b", "ca", "cb", "cc"]);
+        assert_eq!(labels(&keys, 7), ["a", "ba", "bb", "bc", "ca", "cb", "cc"]);
+        assert_eq!(labels(&keys, 10).len(), 9);
+        assert_eq!(labels(&['a'], 3), ["a"]);
+        assert!(labels(&[], 3).is_empty());
+    }
+
+    fn label_of(e: &Editor, idx: usize) -> String {
+        e.jump.targets.iter().find(|t| t.1.idx == idx).map(|t| t.0.clone()).unwrap()
+    }
+
+    #[test]
+    fn jumps_to_a_match_on_screen_by_its_label() {
+        // "alpha beta gamma", "delta epsilon": "ta" in beta and delta.
+        let mut e = editor();
+        keys(&mut e, "sta");
+        assert_eq!(e.mode, Mode::Jump);
+        let found: Vec<usize> = e.jump.targets.iter().map(|t| t.1.idx).collect();
+        // Both pages show the text; the nearest first, the line below.
+        assert_eq!(&found[..2], [19, 8]);
+        let label = label_of(&e, 8);
+        keys(&mut e, &label);
+        assert_eq!((e.mode, e.cursor.idx), (Mode::Normal, 8));
+        // Not to the match at the cursor; Enter to the nearest, Esc nowhere.
+        keys(&mut e, "sta");
+        assert!(e.jump.targets.iter().all(|t| t.1 != e.cursor));
+        keys(&mut e, "\n");
+        assert_eq!(e.cursor.idx, 19);
+        keys(&mut e, "sta\x1b");
+        assert_eq!((e.mode, e.cursor.idx), (Mode::Normal, 19));
+    }
+
+    #[test]
+    fn labels_are_never_letters_typed_on_to_match() {
+        // After "a": "l" in alpha, "m" in gamma, " " and the line break.
+        let mut e = editor();
+        keys(&mut e, "sa");
+        let labels: Vec<&str> = e.jump.targets.iter().map(|t| t.0.as_str()).collect();
+        assert!(labels.iter().all(|l| !l.starts_with(['l', 'm'])), "{labels:?}");
+        keys(&mut e, "l");
+        assert_eq!((e.mode, e.jump.needle.as_str()), (Mode::Jump, "al"));
+        // In capitals, a label is typed on as the search does.
+        keys(&mut e, "\x1bsA");
+        assert_eq!(e.jump.needle, "A");
+        assert_eq!(refused(&mut e, "z"), 1);
+        assert_eq!(e.jump.needle, "A");
+        // Back over what was typed, and out.
+        assert_eq!(refused(&mut e, "\u{8}"), 0);
+        keys(&mut e, "\u{8}");
+        assert_eq!(e.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn jumps_take_labels_of_two_letters_with_many_matches() {
+        let line = "x ".repeat(40);
+        let mut e = editor_with(&[(&line, 20.0, 100.0)]);
+        keys(&mut e, "sx");
+        // All but the one at the cursor.
+        assert_eq!(e.jump.targets.len(), 39);
+        let (label, at) = e.jump.targets.iter().map(|t| (t.0.clone(), t.1.idx)).find(|t| t.0.len() == 2).unwrap();
+        keys(&mut e, &label[..1]);
+        assert_eq!(e.jump.prefix, label.chars().next());
+        // The first letter is taken back, and typed again.
+        keys(&mut e, "\u{8}");
+        assert_eq!((e.mode, e.jump.prefix), (Mode::Jump, None));
+        keys(&mut e, &label[..1]);
+        // A second letter no label has is refused.
+        assert_eq!(refused(&mut e, "X"), 1);
+        keys(&mut e, &label[1..]);
+        assert_eq!((e.mode, e.cursor.idx), (Mode::Normal, at));
+    }
+
+    #[test]
+    fn jumps_show_the_first_letter_of_a_label_apart_from_the_letters_to_match() {
+        let line = "x ".repeat(40);
+        let mut e = editor_with(&[(&line, 20.0, 100.0)]);
+        keys(&mut e, "sx");
+        let label = e.jump.targets.iter().map(|t| t.0.clone()).find(|l| l.len() == 2).unwrap();
+        keys(&mut e, &label[..1]);
+        let (left, right) = e.status();
+        assert_eq!((left.as_str(), &right[..4]), ("jump: x", format!("{:>4}", &label[..1]).as_str()));
+        keys(&mut e, "\x1b");
+        assert_eq!(&e.status().1[..4], "    ");
+    }
+
+    /// The labels' backgrounds and letters, in the order the app draws
+    /// them: by z, and as given where it is the same.
+    fn labels_drawn(e: &Editor) -> Vec<Shape> {
+        let still = Drawn::still(e.view.center);
+        let z = |s: &Shape| match s {
+            Shape::Highlight { z, .. }
+            | Shape::Quad { z, .. }
+            | Shape::Outline { z, .. }
+            | Shape::Rect { z, .. }
+            | Shape::Text { z, .. } => *z,
+        };
+        let mut shapes = e.shapes(still, still);
+        shapes.sort_by(|a, b| z(a).total_cmp(&z(b)));
+        shapes.retain(|s| matches!(s, Shape::Rect { color: LABEL_FILL, .. } | Shape::Text { color: LABEL_INK, .. }));
+        shapes
+    }
+
+    #[test]
+    fn jump_labels_are_drawn_whole_the_nearest_on_top() {
+        // Letters 6pt apart, closer than labels of two are wide.
+        let mut e = editor_with(&[(&"x".repeat(40), 20.0, 100.0)]);
+        keys(&mut e, "sx");
+        let drawn = labels_drawn(&e);
+        let rects: Vec<Rect> = drawn.iter().filter_map(|s| if let Shape::Rect { rect, .. } = s { Some(*rect) } else { None }).collect();
+        assert!(rects.windows(2).any(|r| r[0].max.x > r[1].min.x), "{rects:?}");
+        // Each label's letters straight over its own background.
+        assert_eq!(drawn.len(), 2 * e.jump.targets.len());
+        assert!(drawn.chunks(2).all(|l| matches!(l, [Shape::Rect { .. }, Shape::Text { .. }])));
+        let Some(Shape::Text { text, .. }) = drawn.last() else { panic!() };
+        assert_eq!(*text, e.jump.targets[0].0);
+    }
+
+    /// Where each label of a jump is drawn, by the index of its match's
+    /// last glyph.
+    fn label_rects(e: &Editor) -> Vec<(usize, Rect)> {
+        let drawn = labels_drawn(e);
+        let label = |t: &str| e.jump.targets.iter().find(|j| j.0 == t).unwrap().2.idx;
+        let at = |l: &[Shape]| match l {
+            [Shape::Rect { rect, .. }, Shape::Text { text, .. }] => (label(text), *rect),
+            _ => panic!(),
+        };
+        drawn.chunks(2).map(at).collect()
+    }
+
+    #[test]
+    fn jump_labels_go_after_their_match_however_the_text_is_turned() {
+        let mut e = editor_with(&[("x", 400.0, 200.0)]);
+        let mut t = e.text.page(0).unwrap().clone();
+        let v = |x, y| Vec2::new(x, y);
+        // Upside down, read leftwards, and read upwards, as down a margin.
+        t.push_line(1, "zebra".chars().enumerate().map(|(i, c)| {
+            let x = 300.0 - i as f32 * 6.0;
+            Glyph { c, quad: Quad { ul: v(x, 110.0), ur: v(x - 6.0, 110.0), ll: v(x, 100.0), lr: v(x - 6.0, 100.0) } }
+        }));
+        t.push_line(2, "zebra".chars().enumerate().map(|(i, c)| {
+            let y = 300.0 - i as f32 * 6.0;
+            Glyph { c, quad: Quad { ul: v(20.0, y), ur: v(20.0, y - 6.0), ll: v(30.0, y), lr: v(30.0, y - 6.0) } }
+        }));
+        e.set_text(0, t);
+        keys(&mut e, "szeb");
+        let glyph = |i: usize| e.text.page(0).unwrap().glyphs[i].quad.bbox();
+        let rects = label_rects(&e);
+        assert_eq!(rects.len(), 2);
+        for (end, r) in rects {
+            let b = glyph(end);
+            match end {
+                // Left of the b, as high as it.
+                3 => assert!(r.max.x == b.min.x && r.max.y == b.max.y, "{r:?} {b:?}"),
+                // Above the b, as far left.
+                8 => assert!(r.max.y == b.min.y && r.min.x == b.min.x, "{r:?} {b:?}"),
+                _ => panic!("{end}"),
+            }
+        }
+    }
+
+    #[test]
+    fn jumps_take_a_paste_on_one_line_as_a_search_does() {
+        // "gamma", "delta" copied across the line break between them.
+        let mut e = editor();
+        keys(&mut e, "s");
+        let before = e.refused;
+        e.paste("gamma\r\ndelta\n");
+        assert_eq!((e.refused, e.jump.needle.as_str()), (before, "gamma delta"));
+        assert!(!e.jump.targets.is_empty() && e.jump.targets.iter().all(|t| t.1.idx == 11));
+        keys(&mut e, "\x1bs");
+        e.paste("beta\tgamma");
+        assert_eq!(e.jump.needle, "beta gamma");
+    }
+
+    #[test]
+    fn jumps_go_to_the_nearest_match_with_no_letter_left_for_labels() {
+        // Every letter comes after an x.
+        let line: String = ('a'..='z').map(|c| format!("x{c} ")).collect();
+        let mut e = editor_with(&[(&line, 20.0, 100.0)]);
+        keys(&mut e, "sx");
+        // Shown with no labels, and Enter still goes to the nearest.
+        assert_eq!(e.jump.targets.len(), 26);
+        assert!(e.jump.targets.iter().all(|t| t.0.is_empty()));
+        let d = Drawn::still(e.view.center);
+        let shapes = e.shapes(d, d);
+        assert!(!shapes.iter().any(|s| matches!(s, Shape::Rect { color: LABEL_FILL, .. })));
+        assert_eq!(shapes.iter().filter(|s| matches!(s, Shape::Outline { .. })).count(), 26);
+        keys(&mut e, "\n");
+        assert_eq!((e.mode, e.cursor.idx), (Mode::Normal, 3));
+    }
+
+    #[test]
+    fn jumps_keep_the_first_letter_of_a_label_as_text_is_read() {
+        let mut e = Editor::default();
+        let page = PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+        e.open(vec![page; 2], vec![], Vec2::new(624.0, 400.0));
+        e.set_text(0, text_with(&[(&"x ".repeat(40), 20.0, 100.0)]));
+        keys(&mut e, ":zoom 40\nsx");
+        let (label, at) = e.jump.targets.iter().map(|t| (t.0.clone(), t.1)).find(|t| t.0.len() == 2).unwrap();
+        keys(&mut e, &label[..1]);
+        // The page below, on screen, read with none of the matches.
+        assert!(e.view.shows(1));
+        e.set_text(1, sample_text());
+        keys(&mut e, &label[1..]);
+        assert_eq!((e.mode, e.cursor), (Mode::Normal, at));
+    }
+
+    #[test]
+    fn jumps_label_the_matches_on_the_current_window_only() {
+        let mut e = editor();
+        keys(&mut e, ":sp\nJsta");
+        let targets = e.jump.targets.clone();
+        assert!(!targets.is_empty() && targets.iter().all(|t| t.1.page == 1), "{targets:?}");
+        // Not those of the other window, on the first page, made smaller.
+        e.resize_window(0, Vec2::new(624.0, 300.0));
+        assert_eq!(e.jump.targets, targets);
+    }
+
+    #[test]
+    fn jumps_leave_the_matches_shown_in_other_windows() {
+        let mut e = editor();
+        keys(&mut e, "/beta\n:sp\n");
+        let outlines = |e: &Editor, i: usize| {
+            let still = Drawn::still(e.window_view(i).center);
+            e.window_shapes(i, still, still).iter().filter(|s| matches!(s, Shape::Outline { .. })).count()
+        };
+        let (current, other) = (e.current_window(), 1 - e.current_window());
+        let shown = outlines(&e, other);
+        assert!(shown > 0);
+        // Only the jump's own in its window.
+        keys(&mut e, "sgam");
+        assert_eq!(outlines(&e, other), shown);
+        assert_eq!(outlines(&e, current), e.jump.targets.len());
+    }
+
+    #[test]
+    fn jump_labels_stay_on_screen() {
+        // The screen's top at y 104 and its right at x 300: "zebu" across
+        // the top, its glyphs from 100 down, and "zebra" from 296, its z
+        // but not its b on screen.
+        let mut e = editor_with(&[("zebu", 100.0, 100.0), ("x", 20.0, 150.0), ("zebra", 296.0, 200.0)]);
+        keys(&mut e, "j");
+        let corner = e.view.to_world(0, Vec2::new(300.0, 104.0));
+        e.view.center = corner - e.view.size / 2.0;
+        keys(&mut e, "szeb");
+        let vp = e.view.viewport();
+        let screen = Rect::from_corners(e.view.to_page(0, vp.min), e.view.to_page(0, vp.max));
+        let rects = label_rects(&e);
+        assert_eq!(rects.len(), 2);
+        for (_, r) in rects {
+            assert!(r.min.cmpge(screen.min - 1e-3).all() && r.max.cmple(screen.max + 1e-3).all(), "{r:?} {screen:?}");
+        }
     }
 
     #[test]
@@ -3310,6 +3800,8 @@ mod tests {
         keys(&mut e, "\x1b:");
         assert_eq!(e.key(Key::Ctrl('v')), [Effect::Paste]);
         keys(&mut e, "\x1b/");
+        assert_eq!(e.key(Key::Ctrl('v')), [Effect::Paste]);
+        keys(&mut e, "\x1bs");
         assert_eq!(e.key(Key::Ctrl('v')), [Effect::Paste]);
     }
 }
