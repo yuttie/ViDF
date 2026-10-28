@@ -1454,7 +1454,7 @@ impl Editor {
     fn follow_insert(&mut self) {
         if let Some((page, at, width, _)) = self.insert {
             let margin = SCROLL_OFF * self.view.zoom;
-            let r = note_rect(at, width, &format!("{}|", self.line), NOTE_SIZE);
+            let r = note_rect(at, width, &self.line, NOTE_SIZE);
             self.view.ensure_visible(self.view.rect_to_world(page, r), margin);
             let last = Rect { min: Vec2::new(r.min.x, r.max.y - CELL.y - 2.0 * NOTE_PADDING), max: r.max };
             self.view.ensure_visible(self.view.rect_to_world(page, last), margin);
@@ -2062,7 +2062,12 @@ impl Editor {
         if let Some((page, at, width, anchor)) = self.insert.filter(|&(page, ..)| view.laid_out(page)) {
             // A note edited keeps its own color.
             let color = self.editing.map_or(PALETTE[self.color].ink, |i| self.annots[i].color);
-            note_shapes(&mut out, page, at, width, &format!("{}|", self.line), NOTE_SIZE, anchor, color);
+            note_shapes(&mut out, page, at, width, &self.line, NOTE_SIZE, anchor, color);
+            // The text cursor after the text, wrapped as it will be written
+            // rather than with it.
+            if let Some(Shape::Text { text, .. }) = out.last_mut() {
+                text.push('|');
+            }
         }
         // Only in the window it is placed in, as a selection is.
         if let Some(p) = self.placing.filter(|_| current) {
@@ -3077,6 +3082,22 @@ mod tests {
     }
 
     #[test]
+    fn notes_being_written_wrap_as_they_will_be_written() {
+        let mut e = editor();
+        // Six letters fill a line of a note in the margin, 40pt wide.
+        keys(&mut e, "wi\nabc de");
+        let still = Drawn::still(e.view.center);
+        let shapes = e.shapes(still, still);
+        let text = shapes.iter().find_map(|s| if let Shape::Text { text, .. } = s { Some(text.clone()) } else { None });
+        let background = shapes.iter().find_map(|s| if let Shape::Rect { rect, color: NOTE_BACKGROUND, .. } = s { Some(*rect) } else { None });
+        // With the text cursor after the text, rather than it, and the
+        // word before it, on a line of their own.
+        assert_eq!(text.as_deref(), Some("abc de|"));
+        keys(&mut e, "\x1b");
+        assert_eq!(background, Some(note_rect_of(&e, 0)));
+    }
+
+    #[test]
     fn notes_move_on_a_grid_and_take_an_area_marked() {
         let mut e = editor();
         keys(&mut e, "$i");
@@ -3132,7 +3153,7 @@ mod tests {
         // The line typed on, at the bottom of the note.
         let typed_shown = |e: &Editor| {
             let (page, at, width, _) = e.insert.unwrap();
-            let r = e.view.rect_to_world(page, note_rect(at, width, &format!("{}|", e.line), NOTE_SIZE));
+            let r = e.view.rect_to_world(page, note_rect(at, width, &e.line, NOTE_SIZE));
             e.view.viewport().contains(r.min)
         };
         // Down past the bottom of the screen as it grows.
@@ -4283,7 +4304,7 @@ mod tests {
         keys(&mut e, "\nhi");
         e.resize_window(0, Vec2::new(624.0, 100.0));
         let (_, at, width, _) = e.insert.unwrap();
-        assert!(shown(&e, note_rect(at, width, "hi|", NOTE_SIZE)));
+        assert!(shown(&e, note_rect(at, width, "hi", NOTE_SIZE)));
     }
 
     #[test]
