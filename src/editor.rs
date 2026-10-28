@@ -221,6 +221,14 @@ struct Jump {
     prefix: Option<char>,
 }
 
+/// What puts annotation `index` under a glyph: being the glyph it is
+/// about, or the glyph's centre being in one of its areas.
+struct Hit {
+    index: usize,
+    about: Option<Pos>,
+    areas: Vec<Rect>,
+}
+
 impl Default for Mode {
     fn default() -> Self {
         Mode::Normal
@@ -1181,36 +1189,51 @@ impl Editor {
 
     /// Annotations under the cursor glyph, topmost first.
     fn annots_at(&self, p: Pos) -> Vec<usize> {
-        let Some(g) = self.text.glyph(p) else { return vec![] };
-        let c = g.quad.center();
-        let mut hits: Vec<usize> = self
-            .annots
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.page == p.page)
-            .filter(|(_, a)| match &a.kind {
-                AnnotKind::Highlight { quads } => quads.iter().any(|q| q.bbox().contains(c)),
+        self.annots_in(&self.hits_on(p.page), p)
+    }
+
+    /// What puts each annotation on `page` under a glyph, worked out once
+    /// for all the glyphs looked at: finding the glyph a note is about
+    /// goes through the page, and its box wraps its text.
+    fn hits_on(&self, page: usize) -> Vec<Hit> {
+        let on_page = self.annots.iter().enumerate().filter(|(_, a)| a.page == page);
+        let hit = |(index, a): (usize, &Annot)| {
+            let (about, areas) = match &a.kind {
+                AnnotKind::Highlight { quads } => (None, quads.iter().map(Quad::bbox).collect()),
                 AnnotKind::Note { anchor: Some(_), at, width, text, size } => {
-                    self.annot_target(a) == Some(p) || note_rect(*at, *width, text, *size).contains(c)
+                    (self.annot_target(a), vec![note_rect(*at, *width, text, *size)])
                 }
                 AnnotKind::Note { anchor: None, at, width, text, size } => {
                     // A note sits below the glyph it was attached to.
                     let mut r = note_rect(*at, *width, text, *size);
                     r.min.y -= size * 1.5;
-                    r.contains(c)
+                    (None, vec![r])
                 }
-            })
-            .map(|(i, _)| i)
-            .collect();
-        hits.sort_by_key(|&i| (!matches!(self.annots[i].kind, AnnotKind::Note { .. }), std::cmp::Reverse(i)));
-        hits
+            };
+            Hit { index, about, areas }
+        };
+        on_page.map(hit).collect()
+    }
+
+    /// As `annots_at`, with `hits` those `hits_on` the page of `p`.
+    fn annots_in(&self, hits: &[Hit], p: Pos) -> Vec<usize> {
+        let Some(g) = self.text.glyph(p) else { return vec![] };
+        let c = g.quad.center();
+        let under = |h: &&Hit| h.about == Some(p) || h.areas.iter().any(|r| r.contains(c));
+        let mut found: Vec<usize> = hits.iter().filter(under).map(|h| h.index).collect();
+        found.sort_by_key(|&i| (!matches!(self.annots[i].kind, AnnotKind::Note { .. }), std::cmp::Reverse(i)));
+        found
     }
 
     fn annots_touching(&self, a: Pos, b: Pos) -> Vec<usize> {
         let mut hits = Vec::new();
+        let mut on = (a.page, self.hits_on(a.page));
         let mut p = a;
         loop {
-            for i in self.annots_at(p) {
+            if on.0 != p.page {
+                on = (p.page, self.hits_on(p.page));
+            }
+            for i in self.annots_in(&on.1, p) {
                 if !hits.contains(&i) {
                     hits.push(i);
                 }
@@ -2978,6 +3001,15 @@ mod tests {
         let still = Drawn::still(e.view.center);
         let lines = e.shapes(still, still).into_iter().filter(|s| matches!(s, Shape::Line { .. })).count();
         assert_eq!(lines, 3);
+    }
+
+    #[test]
+    fn selections_across_pages_touch_the_notes_about_their_text() {
+        let mut e = editor();
+        keys(&mut e, "wi\na\x1b2ggwi\nb\x1b");
+        assert_eq!((e.annots[0].page, e.annots[1].page), (0, 1));
+        keys(&mut e, "ggvGd");
+        assert_eq!(e.message, "deleted 2 annotations");
     }
 
     #[test]
