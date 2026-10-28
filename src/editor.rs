@@ -1822,6 +1822,7 @@ impl Editor {
     fn jump_shapes(&self, out: &mut Vec<Shape>, view: &View) {
         let size = LABEL_SIZE / view.zoom;
         let pad = size * 0.15;
+        let vp = view.viewport();
         // A label can be wider than the way to the next match, and cover
         // its label: the nearer is drawn later, on top.
         for (i, (label, a, b)) in self.jump.targets.iter().enumerate().rev() {
@@ -1842,6 +1843,9 @@ impl Editor {
             let Some(g) = self.text.glyph(*b) else { continue };
             let width = shown.chars().count() as f32 * CHAR_WIDTH * size;
             let rect = label_rect(&g.quad, Vec2::new(width + 2.0 * pad, size * 1.2));
+            // On screen, as its match starts, even where that ends off it.
+            let screen = Rect::from_corners(view.to_page(b.page, vp.min), view.to_page(b.page, vp.max));
+            let rect = moved_into(rect, screen);
             out.push(Shape::Rect { page: b.page, rect, color: LABEL_FILL, z: 5.0 });
             // As high as its background, so that each label is drawn whole,
             // rather than the letters of all over the backgrounds of all.
@@ -1920,6 +1924,13 @@ fn label_rect(q: &Quad, size: Vec2) -> Rect {
     let side = |way: f32, lo: f32, hi: f32, past: bool| if (way > 0.0) == past { hi } else { lo };
     let at = Vec2::new(side(way.x, r.min.x, r.max.x, level), side(way.y, r.min.y, r.max.y, !level));
     Rect::from_corners(at, at + size * way)
+}
+
+/// `r` moved as little as puts it inside `bounds`, or where it is the
+/// larger, at their least x or y.
+fn moved_into(r: Rect, bounds: Rect) -> Rect {
+    let by = (bounds.max - r.max).min(Vec2::ZERO).max(bounds.min - r.min);
+    Rect { min: r.min + by, max: r.max + by }
 }
 
 fn note_shapes(out: &mut Vec<Shape>, page: usize, at: Vec2, text: &str, size: f32, color: [f32; 3]) {
@@ -2281,6 +2292,25 @@ mod tests {
         // Not those of the other window, on the first page, made smaller.
         e.resize_window(0, Vec2::new(624.0, 300.0));
         assert_eq!(e.jump.targets, targets);
+    }
+
+    #[test]
+    fn jump_labels_stay_on_screen() {
+        // The screen's top at y 104 and its right at x 300: "zebu" across
+        // the top, its glyphs from 100 down, and "zebra" from 296, its z
+        // but not its b on screen.
+        let mut e = editor_with(&[("zebu", 100.0, 100.0), ("x", 20.0, 150.0), ("zebra", 296.0, 200.0)]);
+        keys(&mut e, "j");
+        let corner = e.view.to_world(0, Vec2::new(300.0, 104.0));
+        e.view.center = corner - e.view.size / 2.0;
+        keys(&mut e, "szeb");
+        let vp = e.view.viewport();
+        let screen = Rect::from_corners(e.view.to_page(0, vp.min), e.view.to_page(0, vp.max));
+        let rects = label_rects(&e);
+        assert_eq!(rects.len(), 2);
+        for (_, r) in rects {
+            assert!(r.min.cmpge(screen.min - 1e-3).all() && r.max.cmple(screen.max + 1e-3).all(), "{r:?} {screen:?}");
+        }
     }
 
     #[test]
