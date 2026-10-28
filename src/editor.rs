@@ -1430,10 +1430,15 @@ impl Editor {
         Rect { min: page.origin + NOTE_EDGE, max: page.origin + page.size - NOTE_EDGE }
     }
 
+    /// Shows the box of the note being placed, and while an area is
+    /// marked, the cell the cursor is on, if not all of the area fits.
     fn follow_placing(&mut self) {
         if let Some(p) = self.placing {
-            let r = self.view.rect_to_world(p.page, p.rect());
-            self.view.ensure_visible(r, SCROLL_OFF * self.view.zoom);
+            let margin = SCROLL_OFF * self.view.zoom;
+            self.view.ensure_visible(self.view.rect_to_world(p.page, p.rect()), margin);
+            if p.mark.is_some() {
+                self.view.ensure_visible(self.view.rect_to_world(p.page, Rect { min: p.at, max: p.at + CELL }), margin);
+            }
         }
     }
 
@@ -3092,6 +3097,21 @@ mod tests {
         assert_eq!((e.mode, e.pending.as_str()), (Mode::Place, ""));
         keys(&mut e, "\x1b");
         assert_eq!(e.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn the_corner_of_an_area_marked_stays_on_screen() {
+        let mut e = editor();
+        e.view.set_zoom(2.0);
+        keys(&mut e, "iv");
+        // Down past the bottom of the screen, and back up past its top.
+        for k in "JJJJJJKKKKKK".chars() {
+            e.key(Key::Char(k));
+            let p = e.placing.unwrap();
+            let cell = e.view.rect_to_world(0, Rect { min: p.at, max: p.at + CELL });
+            let shown = |v: Vec2| e.view.viewport().contains(v);
+            assert!(shown(cell.min) && shown(cell.max), "{k}: {cell:?} off {:?}", e.view.viewport());
+        }
     }
 
     #[test]
