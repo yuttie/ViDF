@@ -20,6 +20,7 @@ use mupdf::pdf::{Intent, PdfAnnotationType, PdfDocument, PdfObject, PdfWriteOpti
 use mupdf::{Buffer, Colorspace, Matrix, TextPageFlags};
 
 use crate::annot::{cjk, leader_end, note_rect, wrap, Annot, AnnotKind};
+use crate::cjk_coverage;
 use crate::text::{Glyph, PageText, Quad};
 
 const BASE_KEY: &str = "ViDFBase";
@@ -300,13 +301,12 @@ fn set_callout(an: &mut mupdf::pdf::PdfAnnotation, page: &mupdf::pdf::PdfPage, d
     an.object().dict_put("CL", cl).map_err(err)
 }
 
-/// MuPDF ignores /IC for FreeText, so paint an opaque box under the text
-/// ourselves; it keeps the note readable over body text in any viewer.
-/// The box is the text's, without the callout line around it.
-fn fill_note_background(annot: &PdfObject) -> Result<(), String> {
+/// The appearance stream of a note, and the box of its text: its
+/// bounding box without the callout line around it.
+fn note_appearance(annot: &PdfObject) -> Result<(PdfObject, [f32; 4]), String> {
     let missing = || "note has no appearance stream".to_string();
     let ap = annot.get_dict("AP").map_err(err)?.ok_or_else(missing)?;
-    let mut ap = ap.get_dict("N").map_err(err)?.ok_or_else(missing)?;
+    let ap = ap.get_dict("N").map_err(err)?.ok_or_else(missing)?;
     let bbox = ap.get_dict("BBox").map_err(err)?.ok_or_else(missing)?;
     let mut b = [0.0; 4];
     for (i, v) in b.iter_mut().enumerate() {
@@ -318,12 +318,200 @@ fn fill_note_background(annot: &PdfObject) -> Result<(), String> {
             *v += if i < 2 { d } else { -d };
         }
     }
-    let [r, g, bl] = NOTE_FILL;
-    let fill = format!("q {r} {g} {bl} rg {} {} {} {} re f Q\n", b[0], b[1], b[2] - b[0], b[3] - b[1]);
+    Ok((ap, b))
+}
+
+/// Paints an opaque box, which MuPDF would not as it ignores /IC for
+/// FreeText; it keeps the note readable over body text in any viewer.
+fn note_fill([x0, y0, x1, y1]: [f32; 4]) -> String {
+    let [r, g, b] = NOTE_FILL;
+    format!("q {r} {g} {b} rg {x0} {y0} {} {} re f Q\n", x1 - x0, y1 - y0)
+}
+
+/// Paints the box under the text MuPDF drew.
+fn fill_note_background(annot: &PdfObject) -> Result<(), String> {
+    let (mut ap, bbox) = note_appearance(annot)?;
     // The stream holds text in the font's encoding, which is not UTF-8.
-    let mut content = fill.into_bytes();
+    let mut content = note_fill(bbox).into_bytes();
     content.extend(ap.read_stream().map_err(err)?);
     ap.write_stream_buffer(&Buffer::from_bytes(&content).map_err(err)?).map_err(err)
+}
+
+/// An Adobe collection of the letters of Chinese, Japanese or Korean,
+/// which viewers draw from a font of their own, as ViDF embeds none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Collection {
+    Japan1,
+    Gb1,
+    Cns1,
+    Korea1,
+}
+
+impl Collection {
+    /// The collection with the most of the letters of `text` that
+    /// Helvetica lacks, but Hangul, which Korea1 has: all of them, mostly.
+    /// Preferred is Japanese for a note with kana, and otherwise the
+    /// language of `locale`, or Japanese, as each draws Han its own way.
+    fn of(text: &str, locale: &str) -> Collection {
+        let kana = |c: char| matches!(c as u32, 0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F);
+        let locale = locale.to_ascii_lowercase();
+        let preferred = if text.chars().any(kana) {
+            Collection::Japan1
+        } else if locale.starts_with("ko") {
+            Collection::Korea1
+        } else if !locale.starts_with("zh") {
+            Collection::Japan1
+        } else if ["tw", "hk", "mo", "hant"].iter().any(|r| locale[2..].contains(r)) {
+            Collection::Cns1
+        } else {
+            Collection::Gb1
+        };
+        let letters: Vec<char> = text.chars().filter(|&c| win_ansi(c).is_none() && c != '\n' && !hangul(c)).collect();
+        let all = [preferred, Collection::Japan1, Collection::Gb1, Collection::Cns1, Collection::Korea1];
+        // The first of those with the most.
+        all.into_iter().rev().max_by_key(|c| letters.iter().filter(|&&l| c.has(l)).count()).unwrap()
+    }
+
+    fn has(self, c: char) -> bool {
+        let ranges = match self {
+            Collection::Japan1 => cjk_coverage::JAPAN1,
+            Collection::Gb1 => cjk_coverage::GB1,
+            Collection::Cns1 => cjk_coverage::CNS1,
+            Collection::Korea1 => cjk_coverage::KOREA1,
+        };
+        let c = c as u32;
+        ranges.binary_search_by(|&(lo, hi)| if hi < c { std::cmp::Ordering::Less } else if lo > c { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).is_ok()
+    }
+
+    /// The locale of letters, as the C library would read it.
+    fn locale() -> String {
+        ["LC_ALL", "LC_CTYPE", "LANG"].iter().filter_map(|k| std::env::var(k).ok()).find(|v| !v.is_empty()).unwrap_or_default()
+    }
+
+    /// The font, a CIDFont of the collection set in Unicode, under the
+    /// names MuPDF gives these.
+    fn ordering(self) -> &'static str {
+        match self {
+            Collection::Japan1 => "Japan1",
+            Collection::Gb1 => "GB1",
+            Collection::Cns1 => "CNS1",
+            Collection::Korea1 => "Korea1",
+        }
+    }
+
+    fn font(self) -> String {
+        let ordering = self.ordering();
+        let (name, supplement, encoding) = match self {
+            Collection::Japan1 => ("HeiseiKakuGo-W5", 6, "UniJIS-UTF16-H"),
+            Collection::Gb1 => ("AdobeHeitiStd-Regular", 5, "UniGB-UTF16-H"),
+            Collection::Cns1 => ("MHei-Medium", 7, "UniCNS-UTF16-H"),
+            Collection::Korea1 => ("HYGoThic-Medium", 2, "UniKS-UTF16-H"),
+        };
+        format!(
+            "<< /Type /Font /Subtype /Type0 /BaseFont /{name} /Encoding /{encoding} /DescendantFonts [ \
+             << /Type /Font /Subtype /CIDFontType0 /BaseFont /{name} /DW 1000 \
+             /CIDSystemInfo << /Registry (Adobe) /Ordering ({ordering}) /Supplement {supplement} >> \
+             /FontDescriptor << /Type /FontDescriptor /FontName /{name} /Flags 4 /ItalicAngle 0 \
+             /FontBBox [ -100 -140 1100 880 ] /Ascent 880 /Descent -120 /CapHeight 700 /StemV 80 >> >> ] >>"
+        )
+    }
+}
+
+/// Whether `c` is Hangul, which only Korea1 has, and fonts for it may
+/// lack the kana and Han letters it has as well.
+fn hangul(c: char) -> bool {
+    matches!(c as u32, 0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF | 0xFFA0..=0xFFDC)
+}
+
+/// `c` in WinAnsiEncoding, that of Helvetica in notes.
+fn win_ansi(c: char) -> Option<u8> {
+    const HIGH: [char; 32] = [
+        '€', '\0', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\0', 'Ž', '\0', //
+        '\0', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\0', 'ž', 'Ÿ',
+    ];
+    match c as u32 {
+        0x20..=0x7E | 0xA0..=0xFF => Some(c as u8),
+        _ => HIGH.iter().position(|&h| h == c && h != '\0').map(|i| 0x80 + i as u8),
+    }
+}
+
+/// Draws the `text` of a note, its lines wrapped, as MuPDF would, but
+/// its letters that Helvetica lacks from fonts of Adobe collections,
+/// which MuPDF cannot draw as ViDF is built without such fonts: Hangul
+/// from Korea1, the rest from the one `Collection::of` picks for
+/// `locale`.
+fn draw_note(
+    doc: &mut PdfDocument,
+    fonts: &mut Vec<(Option<Collection>, PdfObject)>,
+    annot: &PdfObject,
+    text: &str,
+    size: f32,
+    [r, g, b]: [f32; 3],
+    locale: &str,
+) -> Result<(), String> {
+    let main = Collection::of(text, locale);
+    // The font of each letter: Helvetica, or that of a collection. A
+    // letter that the collection lacks gets a dot, as MuPDF draws.
+    let font_of = |c: char| match c {
+        _ if win_ansi(c).is_some() => None,
+        _ if hangul(c) => Some(Collection::Korea1),
+        _ => Some(main).filter(|m| m.has(c)),
+    };
+    let name = |key: Option<Collection>| key.map_or("Helv", Collection::ordering);
+    let (mut ap, bbox) = note_appearance(annot)?;
+    let h = bbox[3] - bbox[1];
+    // What MuPDF drew before its text: the callout line, and the clip to
+    // the box, from whose corner the text is set.
+    let drawn = ap.read_stream().map_err(err)?;
+    let bt = drawn.windows(3).position(|w| w == b"BT\n").ok_or("note has no text drawn")?;
+    let mut s = note_fill(bbox);
+    s += std::str::from_utf8(&drawn[..bt]).map_err(err)?;
+    s += &format!("BT\n{r} {g} {b} rg\n");
+    // As MuPDF: the first baseline 0.8 of the size below the top, and the
+    // rest 1.2 of it apart.
+    s += &format!("0 {} Td\n", h + 0.4 * size);
+    let mut used = Vec::new();
+    for line in text.lines() {
+        s += &format!("0 {} Td\n", -1.2 * size);
+        let mut chars = line.chars().peekable();
+        while let Some(&c) = chars.peek() {
+            let key = font_of(c);
+            let mut hex = String::new();
+            while let Some(c) = chars.next_if(|&c| font_of(c) == key) {
+                match (key, win_ansi(c)) {
+                    (None, byte) => hex += &format!("{:02x}", byte.unwrap_or(0xB7)),
+                    (Some(_), _) => c.encode_utf16(&mut [0; 2]).iter().for_each(|u| hex += &format!("{u:04x}")),
+                }
+            }
+            s += &format!("/{} {size} Tf <{hex}> Tj\n", name(key));
+            if !used.contains(&key) {
+                used.push(key);
+            }
+        }
+    }
+    s += "ET\nQ\n";
+    ap.write_stream_string(&s).map_err(err)?;
+    let mut font_dict = doc.new_dict().map_err(err)?;
+    for key in used {
+        // Each font is written once, for all the notes that use it.
+        let font = match fonts.iter().find(|(k, _)| *k == key) {
+            Some((_, f)) => f.try_clone().map_err(err)?,
+            None => {
+                let src = match key {
+                    None => "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
+                    Some(c) => c.font(),
+                };
+                let f = doc.add_object(&doc.new_object_from_str(&src).map_err(err)?).map_err(err)?;
+                fonts.push((key, f.try_clone().map_err(err)?));
+                f
+            }
+        };
+        font_dict.dict_put(name(key), font).map_err(err)?;
+    }
+    let mut res = doc.new_dict().map_err(err)?;
+    res.dict_put("Font", font_dict).map_err(err)?;
+    ap.dict_put("Resources", res).map_err(err)?;
+    Ok(())
 }
 
 /// A private file for MuPDF to write to, removed when dropped.
@@ -354,14 +542,22 @@ impl Drop for TempFile {
 /// Note text that MuPDF can draw. It draws a dot for a letter Helvetica
 /// lacks, but Chinese, Japanese and Korean need a font that ViDF is built
 /// without, and MuPDF then fails to draw the note at all; so these get the
-/// dot here.
+/// dot here, and `draw_note` draws the note again.
 fn drawable(text: &str) -> String {
     text.chars().map(|c| if cjk(c) { '·' } else { c }).collect()
 }
 
 /// `base` followed by an incremental update holding `annots`.
 fn with_annots(base: &[u8], annots: &[Annot]) -> Result<Vec<u8>, String> {
-    let doc = PdfDocument::from_bytes(base).map_err(err)?;
+    annotate(base, annots, |text| text.chars().any(cjk))
+}
+
+/// As `with_annots`, ViDF drawing the notes whose text is `own`, and
+/// MuPDF the rest.
+fn annotate(base: &[u8], annots: &[Annot], own: fn(&str) -> bool) -> Result<Vec<u8>, String> {
+    let mut doc = PdfDocument::from_bytes(base).map_err(err)?;
+    let mut fonts = Vec::new();
+    let locale = Collection::locale();
     if !doc.can_be_saved_incrementally() {
         return Err(DAMAGED.into());
     }
@@ -406,8 +602,13 @@ fn with_annots(base: &[u8], annots: &[Annot]) -> Result<Vec<u8>, String> {
         if !an.update().map_err(err)? {
             return Err(format!("could not create the appearance of annotation {}", i + 1));
         }
-        if let AnnotKind::Note { text, .. } = &a.kind {
-            fill_note_background(&an.object())?;
+        if let AnnotKind::Note { width, text, size, .. } = &a.kind {
+            if own(text) {
+                let lines = wrap(text, *width, *size).join("\n");
+                draw_note(&mut doc, &mut fonts, &an.object(), &lines, *size, a.color, &locale)?;
+            } else {
+                fill_note_background(&an.object())?;
+            }
             // Drawn, the note gets its own text back; set this way, MuPDF
             // does not draw it again.
             obj.dict_put("Contents", PdfObject::new_string(text).map_err(err)?).map_err(err)?;
@@ -596,20 +797,92 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The appearance streams of the notes on page 0 of `pdf`, and the
+    /// names of the fonts each uses.
+    fn note_appearances(pdf: &[u8]) -> Vec<(String, Vec<String>)> {
+        let doc = PdfDocument::from_bytes(pdf).unwrap();
+        let page = doc.load_pdf_page(0).unwrap();
+        let notes = page.annotations().filter(|a| a.r#type().unwrap() == PdfAnnotationType::FreeText);
+        let appearances = notes.map(|a| {
+            let (ap, _) = note_appearance(&a.object()).unwrap();
+            // Text in Helvetica is in its own encoding.
+            let stream = String::from_utf8_lossy(&ap.read_stream().unwrap()).into_owned();
+            let fonts = ap.get_dict("Resources").unwrap().unwrap().get_dict("Font").unwrap().unwrap();
+            let names = (0..fonts.dict_len().unwrap() as i32).map(|i| fonts.get_dict_key(i).unwrap().unwrap().as_name().unwrap());
+            (stream, names.map(|n| String::from_utf8(n.to_vec()).unwrap()).collect())
+        });
+        appearances.collect()
+    }
+
     #[test]
-    fn notes_keep_text_other_viewers_cannot_draw() {
-        let Some((dir, path)) = scratch("undrawn") else { return };
-        let mut opened = open(&path).unwrap();
+    fn notes_draw_chinese_japanese_and_korean_from_adobe_collections() {
+        let base = classic_pdf(0);
         // Followed by another note, which must not make MuPDF draw the first again.
         let annots = [note("see 日本語 and 한국어, ×😀"), note("next")];
-        save(&path, opened.base_len, &annots, &mut opened.stamp).unwrap();
+        let pdf = with_annots(&base, &annots).unwrap();
         // ViDF reads the text back as it was written...
-        assert_eq!(open(&path).unwrap().annots, annots);
-        // ...and other viewers show a dot for a letter Helvetica lacks.
-        let shown = shown_lines(&path).concat();
-        let drawn = "see ··· and ···, ×·next";
-        assert!(shown.contains(drawn), "{drawn:?} not drawn; got {:?}", &shown[shown.len().saturating_sub(80)..]);
-        fs::remove_dir_all(&dir).unwrap();
+        let doc = PdfDocument::from_bytes(&pdf).unwrap();
+        assert_eq!(own_update(&doc, &pdf).unwrap().1, annots);
+        // ...and draws Hangul from Korea1, other such letters from one
+        // collection, and a dot for a letter none has.
+        let notes = note_appearances(&pdf);
+        let runs = "/Helv 9 Tf <73656520> Tj\n/Japan1 9 Tf <65e5672c8a9e> Tj\n/Helv 9 Tf <20616e6420> Tj\n\
+                    /Korea1 9 Tf <d55cad6dc5b4> Tj\n/Helv 9 Tf <2c20d7b7> Tj\n";
+        assert!(notes[0].0.contains(runs), "{}", notes[0].0);
+        assert_eq!(notes[0].1, ["Helv", "Japan1", "Korea1"]);
+        // A note MuPDF can draw is drawn by it.
+        assert!(notes[1].0.contains("(next) Tj"), "{}", notes[1].0);
+    }
+
+    #[test]
+    fn notes_are_laid_out_as_mupdf_lays_them_out() {
+        let base = classic_pdf(0);
+        let mut wrapped = note("wrapped onto lines, with a line to what it is about");
+        if let AnnotKind::Note { at, width, anchor, .. } = &mut wrapped.kind {
+            (*at, *width, *anchor) = (Vec2::new(300.0, 60.0), 60.0, Some(Vec2::new(100.0, 70.0)));
+        }
+        let annots = [note("Wide café “q”\n\nthird line"), wrapped, note("x")];
+        // Each letter drawn on page 0, and where.
+        let drawn = |pdf: &[u8]| {
+            let doc = PdfDocument::from_bytes(pdf).unwrap();
+            let list = doc.load_page(0).unwrap().to_display_list(true).unwrap();
+            let tp = list.to_text_page(TextPageFlags::empty()).unwrap();
+            let mut chars = Vec::new();
+            for block in tp.blocks() {
+                for line in block.lines() {
+                    chars.extend(line.chars().map(|c| (c.char(), c.origin().x, c.origin().y, c.size())));
+                }
+            }
+            chars
+        };
+        let (by_mupdf, by_own) = (with_annots(&base, &annots).unwrap(), annotate(&base, &annots, |_| true).unwrap());
+        // The same box and line under the text.
+        let under = |pdf: &[u8]| -> Vec<String> {
+            note_appearances(pdf).into_iter().map(|(s, _)| s[..s.find("BT\n").unwrap()].to_owned()).collect()
+        };
+        assert_eq!(under(&by_own), under(&by_mupdf));
+        assert!(under(&by_own)[1].contains(" l\nS\n"), "{:?}", under(&by_own)[1]);
+        let (mupdf, own) = (drawn(&by_mupdf), drawn(&by_own));
+        assert!(mupdf.iter().any(|c| c.0 == Some('é')));
+        assert_eq!(mupdf.len(), own.len());
+        for (m, o) in mupdf.iter().zip(&own) {
+            assert!(m.0 == o.0 && (m.1 - o.1).abs() < 0.01 && (m.2 - o.2).abs() < 0.01 && m.3 == o.3, "{m:?} {o:?}");
+        }
+    }
+
+    #[test]
+    fn notes_pick_the_collection_that_has_their_letters() {
+        use Collection::*;
+        // Han letters as the locale's language draws them, Japanese by default.
+        assert_eq!(Collection::of("漢字", "en_US.UTF-8"), Japan1);
+        assert_eq!(Collection::of("漢字", "zh_CN.UTF-8"), Gb1);
+        assert_eq!(Collection::of("漢字", "zh_TW.UTF-8"), Cns1);
+        assert_eq!(Collection::of("漢字", "ko_KR.UTF-8"), Korea1);
+        // Japanese for kana, and Hangul aside.
+        assert_eq!(Collection::of("かな漢字 한국어", "zh_CN.UTF-8"), Japan1);
+        // But one that has them all: Japan1 lacks 记.
+        assert_eq!(Collection::of("中文笔记", "en_US.UTF-8"), Gb1);
+        assert_eq!(Collection::of("中文笔记", "zh_TW.UTF-8"), Gb1);
     }
 
     #[test]
