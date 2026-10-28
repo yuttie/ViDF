@@ -66,7 +66,7 @@ pub const SECTIONS: &[Section] = &[
         title: "Annotating",
         keys: &[
             ("v V", "select characters, lines"),
-            ("i", "write a note, or edit the one at the cursor"),
+            ("i", "place a note and write it, or edit one here"),
             ("x dd", "delete the annotation at the cursor"),
             ("\"g cg", "green from now on, here; also y b r p o"),
             ("u ^R", "undo, redo"),
@@ -85,12 +85,12 @@ pub const SECTIONS: &[Section] = &[
         ],
     },
     Section {
-        title: "In a note",
+        title: "Writing a note",
         keys: &[
-            ("Enter", "new line"),
-            ("^W", "delete the word before"),
-            ("^V", "paste; also on the command line"),
-            ("Esc", "finish; also ^C"),
+            ("h j k l", "place it; H J K L 8 cells; 0 $ gg G edges"),
+            ("v o", "mark an area for it, go to its other corner"),
+            ("Enter Esc", "write there, or none; then new line, finish"),
+            ("^W ^V", "delete a word, paste; ^V also in : and /"),
         ],
     },
     Section {

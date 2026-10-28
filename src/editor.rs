@@ -2,7 +2,7 @@
 
 use crate::geom::{Rect, Vec2};
 
-use crate::annot::{note_rect, swatch_by_key, swatch_by_name, Annot, AnnotKind, CHAR_WIDTH, NOTE_SIZE, PALETTE};
+use crate::annot::{leader_end, note_rect, wrap, CHAR_WIDTH, LINE_HEIGHT, swatch_by_key, swatch_by_name, Annot, AnnotKind, NOTE_PADDING, NOTE_SIZE, PALETTE};
 use crate::layout::Layout;
 use crate::pdf::PageInfo;
 use crate::split::Split;
@@ -28,6 +28,8 @@ pub enum Key {
 pub enum Mode {
     Normal,
     Visual { line: bool },
+    /// Placing a note before writing it.
+    Place,
     Insert,
     Command,
     Search { forward: bool },
@@ -54,6 +56,8 @@ pub enum Shape {
     /// The edges of a quad, drawn the same width at any zoom.
     Outline { page: usize, quad: Quad, color: [f32; 4], z: f32 },
     Rect { page: usize, rect: Rect, color: [f32; 4], z: f32 },
+    /// Drawn the same width at any zoom.
+    Line { page: usize, from: Vec2, to: Vec2, color: [f32; 4], z: f32 },
     Text { page: usize, at: Vec2, text: String, size: f32, color: [f32; 3], z: f32 },
 }
 
@@ -76,10 +80,51 @@ const LABEL_FILL: [f32; 4] = [0.85, 0.1, 0.55, 1.0];
 const LABEL_INK: [f32; 3] = [1.0, 1.0, 1.0];
 /// The size of labels on screen at any zoom, in logical pixels.
 const LABEL_SIZE: f32 = 12.0;
+/// Space between a note in the margin and the text, and between notes.
+const NOTE_GAP: f32 = 4.0;
+/// Space between a note in the margin and the edge of the page.
+const NOTE_EDGE: f32 = 6.0;
+/// A cell of the grid a note is placed on: a letter wide, a line high.
+const CELL: Vec2 = Vec2::new(CHAR_WIDTH * NOTE_SIZE, LINE_HEIGHT * NOTE_SIZE);
+/// Cells that H, J, K and L move a note by.
+const CELL_JUMP: f32 = 8.0;
+/// Width of the narrowest margin a note is placed in, in cells.
+const MARGIN_CELLS: f32 = 6.0;
+/// Width of a note placed below its glyph, in cells.
+const BELOW_CELLS: f32 = 30.0;
+/// The note being placed.
+const PLACING: [f32; 4] = [0.25, 0.45, 1.0, 0.15];
+const PLACING_EDGE: [f32; 4] = [0.25, 0.45, 1.0, 0.9];
+
+/// A note being placed.
+#[derive(Clone, Copy, Debug)]
+struct Placing {
+    page: usize,
+    /// The point the note is about, if any.
+    anchor: Option<Vec2>,
+    /// Top-left corner of the box, or of the cell the cursor is on while
+    /// an area is marked.
+    at: Vec2,
+    /// Size of the box, but while an area is marked.
+    size: Vec2,
+    /// Top-left corner of the cell an area is marked from.
+    mark: Option<Vec2>,
+}
+
+impl Placing {
+    fn rect(&self) -> Rect {
+        match self.mark {
+            None => Rect { min: self.at, max: self.at + self.size },
+            Some(m) => Rect { min: m.min(self.at), max: m.max(self.at) + CELL },
+        }
+    }
+}
 /// Lines kept between the cursor and the edge of the viewport, in points.
 const SCROLL_OFF: f32 = 36.0;
 /// What a paste where text cannot go says.
 const PASTE_HINT: &str = "paste into a note (i) or the command line (:)";
+/// What it says while a note is placed, before it takes text.
+const PLACE_PASTE_HINT: &str = "write the note here (Enter), then paste";
 /// Least width or height of a window split off, in logical pixels, as
 /// Vim refuses to split a window with no room for another.
 const MIN_WINDOW: f32 = 80.0;
@@ -122,8 +167,11 @@ pub struct Editor {
     /// The id the next window split off takes.
     next_id: u64,
     pub line: String,
-    /// Note being typed in insert mode, and the annotation it replaces.
-    insert: Option<(usize, Vec2)>,
+    placing: Option<Placing>,
+    /// Note being typed in insert mode: its page, where it is, its width,
+    /// and the point it is about, if any.
+    insert: Option<(usize, Vec2, f32, Option<Vec2>)>,
+    /// The annotation that the note being typed replaces.
     editing: Option<usize>,
     /// What the input method composes for the command line, shown after
     /// its text until it comes as keys or is dropped.
@@ -173,6 +221,14 @@ struct Jump {
     targets: Vec<(String, Pos, Pos)>,
     /// The first letter of a label of two typed.
     prefix: Option<char>,
+}
+
+/// What puts annotation `index` under a glyph: being the glyph it is
+/// about, or the glyph's centre being in one of its areas.
+struct Hit {
+    index: usize,
+    about: Option<Pos>,
+    areas: Vec<Rect>,
 }
 
 impl Default for Mode {
@@ -298,6 +354,10 @@ impl Editor {
             Mode::Visual { .. } => {
                 self.message.clear();
                 self.visual(k, &mut fx);
+            }
+            Mode::Place => {
+                self.message.clear();
+                self.place_key(k);
             }
             Mode::Insert => self.insert_key(k, &mut fx),
             Mode::Command | Mode::Search { .. } => self.line_key(k, &mut fx),
@@ -780,10 +840,12 @@ impl Editor {
     /// Gives window `i` a viewport of `size`, keeping the view on the
     /// document, and the cursor on screen if it was, as Vim keeps it in
     /// a window made smaller, unless a search being typed has moved the
-    /// view, as it does only in the current window.
+    /// view, as it does only in the current window. There, a note being
+    /// placed or written is kept on screen instead.
     pub fn resize_window(&mut self, i: usize, size: Vec2) {
         let searching = i == self.current && matches!(self.mode, Mode::Search { .. });
         let jumping = i == self.current && self.mode == Mode::Jump;
+        let writing = i == self.current && matches!(self.mode, Mode::Place | Mode::Insert);
         self.with_window(i, |e| {
             if e.view.size == size {
                 return;
@@ -791,7 +853,10 @@ impl Editor {
             let shown = e.cursor_world().is_some_and(|r| e.view.viewport().contains(r.center()));
             e.view.size = size;
             e.view.scroll(Vec2::ZERO);
-            if shown && !searching {
+            if writing {
+                e.follow_placing();
+                e.follow_insert();
+            } else if shown && !searching {
                 e.follow_cursor();
             }
             // Matches labelled may have gone off screen, or others come on,
@@ -1131,33 +1196,51 @@ impl Editor {
 
     /// Annotations under the cursor glyph, topmost first.
     fn annots_at(&self, p: Pos) -> Vec<usize> {
+        self.annots_in(&self.hits_on(p.page), p)
+    }
+
+    /// What puts each annotation on `page` under a glyph, worked out once
+    /// for all the glyphs looked at: finding the glyph a note is about
+    /// goes through the page, and its box wraps its text.
+    fn hits_on(&self, page: usize) -> Vec<Hit> {
+        let on_page = self.annots.iter().enumerate().filter(|(_, a)| a.page == page);
+        let hit = |(index, a): (usize, &Annot)| {
+            let (about, areas) = match &a.kind {
+                AnnotKind::Highlight { quads } => (None, quads.iter().map(Quad::bbox).collect()),
+                AnnotKind::Note { anchor: Some(_), at, width, text, size } => {
+                    (self.annot_target(a), vec![note_rect(*at, *width, text, *size)])
+                }
+                AnnotKind::Note { anchor: None, at, width, text, size } => {
+                    // A note sits below the glyph it was attached to.
+                    let mut r = note_rect(*at, *width, text, *size);
+                    r.min.y -= size * 1.5;
+                    (None, vec![r])
+                }
+            };
+            Hit { index, about, areas }
+        };
+        on_page.map(hit).collect()
+    }
+
+    /// As `annots_at`, with `hits` those `hits_on` the page of `p`.
+    fn annots_in(&self, hits: &[Hit], p: Pos) -> Vec<usize> {
         let Some(g) = self.text.glyph(p) else { return vec![] };
         let c = g.quad.center();
-        let mut hits: Vec<usize> = self
-            .annots
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.page == p.page)
-            .filter(|(_, a)| match &a.kind {
-                AnnotKind::Highlight { quads } => quads.iter().any(|q| q.bbox().contains(c)),
-                AnnotKind::Note { at, text, size } => {
-                    // A note sits below the glyph it was attached to.
-                    let mut r = note_rect(*at, text, *size);
-                    r.min.y -= size * 1.5;
-                    r.contains(c)
-                }
-            })
-            .map(|(i, _)| i)
-            .collect();
-        hits.sort_by_key(|&i| (!matches!(self.annots[i].kind, AnnotKind::Note { .. }), std::cmp::Reverse(i)));
-        hits
+        let under = |h: &&Hit| h.about == Some(p) || h.areas.iter().any(|r| r.contains(c));
+        let mut found: Vec<usize> = hits.iter().filter(under).map(|h| h.index).collect();
+        found.sort_by_key(|&i| (!matches!(self.annots[i].kind, AnnotKind::Note { .. }), std::cmp::Reverse(i)));
+        found
     }
 
     fn annots_touching(&self, a: Pos, b: Pos) -> Vec<usize> {
         let mut hits = Vec::new();
+        let mut on = (a.page, self.hits_on(a.page));
         let mut p = a;
         loop {
-            for i in self.annots_at(p) {
+            if on.0 != p.page {
+                on = (p.page, self.hits_on(p.page));
+            }
+            for i in self.annots_in(&on.1, p) {
                 if !hits.contains(&i) {
                     hits.push(i);
                 }
@@ -1234,7 +1317,7 @@ impl Editor {
     }
 
     /// The glyph an annotation starts at: the first glyph of a highlight,
-    /// or the one a note hangs below.
+    /// or the one a note is about, or else hangs below.
     fn annot_target(&self, a: &Annot) -> Option<Pos> {
         let at = match &a.kind {
             AnnotKind::Highlight { quads } => {
@@ -1244,7 +1327,7 @@ impl Editor {
                 let inset = along.normalize_or_zero() * (along.length() / 2.0).min(0.5);
                 (q.ul + q.ll) / 2.0 + inset
             }
-            AnnotKind::Note { at, .. } => *at + Vec2::new(0.5, -1.5),
+            AnnotKind::Note { at, anchor, .. } => anchor.unwrap_or(*at) + Vec2::new(0.5, -1.5),
         };
         self.text.glyph_at(a.page, at).or_else(|| self.text.nearest(a.page, at))
     }
@@ -1271,24 +1354,193 @@ impl Editor {
         }
     }
 
+    /// Edits the note at the cursor, or starts placing a new one.
     fn start_insert(&mut self) {
         let Some(g) = self.text.glyph(self.cursor) else { return };
         let existing = self.annots_at(self.cursor).into_iter().find(|&i| matches!(self.annots[i].kind, AnnotKind::Note { .. }));
-        match existing {
-            Some(i) => {
-                let AnnotKind::Note { at, text, .. } = &self.annots[i].kind else { unreachable!() };
-                self.line = text.clone();
-                self.insert = Some((self.annots[i].page, *at));
-                self.editing = Some(i);
+        if let Some(i) = existing {
+            let AnnotKind::Note { at, width, text, anchor, .. } = &self.annots[i].kind else { unreachable!() };
+            self.line = text.clone();
+            self.insert = Some((self.annots[i].page, *at, *width, *anchor));
+            self.editing = Some(i);
+            self.mode = Mode::Insert;
+            // Which may be far from its glyph.
+            self.follow_insert();
+            return;
+        }
+        let b = g.quad.bbox();
+        let rect = self.suggest_box(self.cursor).unwrap_or(Rect { min: b.min, max: b.min + CELL });
+        let anchor = Some(Vec2::new(b.min.x, b.max.y));
+        self.placing = Some(Placing { page: self.cursor.page, anchor, at: rect.min, size: rect.size(), mark: None });
+        self.mode = Mode::Place;
+        self.follow_placing();
+    }
+
+    /// A box for a note about the glyph at `about` to start from, a line
+    /// high, below the glyph: the margin nearer to the glyph, level with
+    /// it, below the notes already there; or below the glyph, when neither
+    /// margin is wide enough. Always on the page, over a note if need be.
+    fn suggest_box(&self, about: Pos) -> Option<Rect> {
+        let b = self.text.glyph(about)?.quad.bbox();
+        let bounds = self.note_area(about.page);
+        let (edge_l, edge_r) = (bounds.min.x, bounds.max.x);
+        let height = note_rect(Vec2::ZERO, 0.0, "", NOTE_SIZE).height();
+        // Text set sideways, such as the identifier arXiv prints down the
+        // margin, is not where the margin ends, unless all of it is, as on
+        // a table turned to fit its page.
+        let level = |g: &&crate::text::Glyph| {
+            let along = g.quad.ur - g.quad.ul;
+            along.x.abs() > along.y.abs()
+        };
+        let glyphs = &self.text.page(about.page)?.glyphs;
+        let any_level = glyphs.iter().any(|g| level(&g));
+        let glyphs = glyphs.iter().filter(|g| !any_level || level(g)).map(|g| g.quad.bbox());
+        let (left, right) = glyphs.fold((f32::MAX, f32::MIN), |(l, r), g| (l.min(g.min.x), r.max(g.max.x)));
+        let wide = |a: f32, b: f32| (b - a >= MARGIN_CELLS * CELL.x).then_some((a, b));
+        let margin_l = wide(edge_l, left - NOTE_GAP);
+        let margin_r = wide(right + NOTE_GAP, edge_r);
+        let (x0, x1) = match (margin_l, margin_r) {
+            (Some(l), Some(_)) if b.min.x - left < right - b.max.x => l,
+            (_, Some(r)) => r,
+            (Some(l), None) => l,
+            (None, None) => {
+                let x0 = b.min.x.min(edge_r - BELOW_CELLS * CELL.x).max(edge_l);
+                let x1 = (x0 + BELOW_CELLS * CELL.x).min(edge_r);
+                let rect = Rect { min: Vec2::new(x0, b.max.y + 1.0), max: Vec2::new(x1, b.max.y + 1.0 + height) };
+                return Some(moved_into(rect, bounds));
             }
-            None => {
-                let b = g.quad.bbox();
-                self.line.clear();
-                self.insert = Some((self.cursor.page, Vec2::new(b.min.x, b.max.y + 1.0)));
-                self.editing = None;
+        };
+        // The first line of the note level with the glyph.
+        let mut rect = Rect { min: Vec2::new(x0, b.min.y - NOTE_PADDING), max: Vec2::new(x1, b.min.y - NOTE_PADDING + height) };
+        let others: Vec<Rect> = (self.annots.iter())
+            .filter(|a| a.page == about.page)
+            .filter_map(|a| match &a.kind {
+                AnnotKind::Note { at, width, text, size, .. } => Some(note_rect(*at, *width, text, *size)),
+                AnnotKind::Highlight { .. } => None,
+            })
+            .collect();
+        // Each note in the way moves it further down, past that note.
+        let apart = |n: Rect, r: &Rect| {
+            n.max.x + NOTE_GAP <= r.min.x || r.max.x + NOTE_GAP <= n.min.x || n.max.y + NOTE_GAP <= r.min.y || r.max.y + NOTE_GAP <= n.min.y
+        };
+        while let Some(r) = others.iter().find(|r| !apart(rect, r)) {
+            let down = r.max.y + NOTE_GAP - rect.min.y;
+            rect.min.y += down;
+            rect.max.y += down;
+        }
+        Some(moved_into(rect, bounds))
+    }
+
+    /// Where notes go on `page`: inside its edges by `NOTE_EDGE`.
+    fn note_area(&self, page: usize) -> Rect {
+        let page = &self.view.pages[page];
+        Rect { min: page.origin + NOTE_EDGE, max: page.origin + page.size - NOTE_EDGE }
+    }
+
+    /// Shows the box of the note being placed, and while an area is
+    /// marked, the cell the cursor is on, if not all of the area fits.
+    fn follow_placing(&mut self) {
+        if let Some(p) = self.placing {
+            let margin = SCROLL_OFF * self.view.zoom;
+            self.view.ensure_visible(self.view.rect_to_world(p.page, p.rect()), margin);
+            if p.mark.is_some() {
+                self.view.ensure_visible(self.view.rect_to_world(p.page, Rect { min: p.at, max: p.at + CELL }), margin);
             }
         }
-        self.mode = Mode::Insert;
+    }
+
+    /// Shows the note being written, and if not all of it fits, its last
+    /// line, which is typed on.
+    fn follow_insert(&mut self) {
+        if let Some((page, at, width, _)) = self.insert {
+            let margin = SCROLL_OFF * self.view.zoom;
+            let r = note_rect(at, width, &self.line, NOTE_SIZE);
+            self.view.ensure_visible(self.view.rect_to_world(page, r), margin);
+            let last = Rect { min: Vec2::new(r.min.x, r.max.y - CELL.y - 2.0 * NOTE_PADDING), max: r.max };
+            self.view.ensure_visible(self.view.rect_to_world(page, last), margin);
+        }
+    }
+
+    fn place_key(&mut self, k: Key) {
+        let Some(mut p) = self.placing else { return };
+        let gg = !self.pending.is_empty();
+        if gg {
+            self.pending.clear();
+            if k != Key::Char('g') {
+                self.count = None;
+                // Esc drops the command begun, as in normal mode, and
+                // leaves the note to place.
+                if matches!(k, Key::Esc | Key::Ctrl('c')) {
+                    return;
+                }
+                return self.fail("place the note (h j k l), or write it here (Enter)");
+            }
+        } else if self.count_digit(k) {
+            return;
+        }
+        let n = self.count.take().unwrap_or(1) as f32;
+        let bounds = self.note_area(p.page);
+        // What moves: the box, or while an area is marked, the cell.
+        let size = if p.mark.is_some() { CELL } else { p.size };
+        let (x, y) = (Vec2::X * CELL * n, Vec2::Y * CELL * n);
+        let to = match k {
+            Key::Char('h') | Key::Left => p.at - x,
+            Key::Char('l') | Key::Right => p.at + x,
+            Key::Char('k') | Key::Up => p.at - y,
+            Key::Char('j') | Key::Down => p.at + y,
+            Key::Char('H') => p.at - x * CELL_JUMP,
+            Key::Char('L') => p.at + x * CELL_JUMP,
+            Key::Char('K') => p.at - y * CELL_JUMP,
+            Key::Char('J') => p.at + y * CELL_JUMP,
+            Key::Char('0') => Vec2::new(bounds.min.x, p.at.y),
+            Key::Char('$') => Vec2::new(bounds.max.x - size.x, p.at.y),
+            Key::Char('g') if gg => Vec2::new(p.at.x, bounds.min.y),
+            Key::Char('G') => Vec2::new(p.at.x, bounds.max.y - size.y),
+            Key::Char('g') => {
+                self.pending.push('g');
+                return;
+            }
+            Key::Char('v') => {
+                match p.mark {
+                    None => p.mark = Some(p.at),
+                    // The area marked is the box from now on.
+                    Some(_) => {
+                        let r = p.rect();
+                        (p.at, p.size, p.mark) = (r.min, r.size(), None);
+                    }
+                }
+                p.at
+            }
+            Key::Char('o') => match p.mark {
+                Some(m) => {
+                    p.mark = Some(p.at);
+                    m
+                }
+                None => return self.fail("mark an area (v) to go to its other corner"),
+            },
+            Key::Enter => {
+                let r = p.rect();
+                self.placing = None;
+                self.line.clear();
+                self.insert = Some((p.page, r.min, r.width(), p.anchor));
+                self.editing = None;
+                self.mode = Mode::Insert;
+                return;
+            }
+            Key::Esc | Key::Ctrl('c') => {
+                self.placing = None;
+                self.mode = Mode::Normal;
+                return;
+            }
+            Key::Ctrl('v') => return self.fail(PLACE_PASTE_HINT),
+            _ => return self.fail("place the note (h j k l), or write it here (Enter)"),
+        };
+        // Inside the page, unless the box is larger.
+        let size = if p.mark.is_some() { CELL } else { p.size };
+        p.at = to.min(bounds.max - size).max(bounds.min);
+        self.placing = Some(p);
+        self.follow_placing();
+        self.changed();
     }
 
     fn insert_key(&mut self, k: Key, fx: &mut Vec<Effect>) {
@@ -1312,6 +1564,8 @@ impl Editor {
             Key::Char(c) => self.line.push(c),
             _ => return,
         }
+        // As it grows down.
+        self.follow_insert();
         self.changed();
     }
 
@@ -1326,16 +1580,19 @@ impl Editor {
             text.chars().filter_map(|c| if c == '\n' { Some(' ') } else { blank(c) }).collect()
         };
         match self.mode {
-            Mode::Insert => self.line.extend(text.chars().filter_map(|c| if c == '\n' { Some(c) } else { blank(c) })),
+            Mode::Insert => {
+                self.line.extend(text.chars().filter_map(|c| if c == '\n' { Some(c) } else { blank(c) }));
+                self.follow_insert();
+            }
             Mode::Command | Mode::Search { .. } => {
                 self.line.push_str(&one_line());
                 self.preview_search();
             }
-            Mode::Normal | Mode::Visual { .. } => {
+            Mode::Normal | Mode::Visual { .. } | Mode::Place => {
                 // Like a key that no command takes, it ends one begun.
                 self.pending.clear();
                 self.count = None;
-                self.fail(PASTE_HINT);
+                self.fail(if self.mode == Mode::Place { PLACE_PASTE_HINT } else { PASTE_HINT });
             }
             Mode::Help => {}
             Mode::Jump => self.type_jump(&one_line()),
@@ -1345,11 +1602,13 @@ impl Editor {
 
     fn finish_insert(&mut self) {
         self.mode = Mode::Normal;
-        let (Some((page, at)), editing) = (self.insert.take(), self.editing.take()) else { return };
         let text = std::mem::take(&mut self.line).trim_end().to_owned();
+        let (Some((page, at, width, anchor)), editing) = (self.insert.take(), self.editing.take()) else { return };
         let color = PALETTE[self.color].ink;
         match editing {
             Some(i) if text.is_empty() => self.delete_annots(vec![i]),
+            // No step to undo when nothing changes.
+            Some(i) if matches!(&self.annots[i].kind, AnnotKind::Note { text: t, .. } if *t == text) => {}
             Some(i) => {
                 self.snapshot();
                 if let AnnotKind::Note { text: t, .. } = &mut self.annots[i].kind {
@@ -1359,7 +1618,7 @@ impl Editor {
             None if text.is_empty() => {}
             None => {
                 self.snapshot();
-                self.annots.push(Annot { page, color, kind: AnnotKind::Note { at, text, size: NOTE_SIZE } });
+                self.annots.push(Annot { page, color, kind: AnnotKind::Note { at, width, text, size: NOTE_SIZE, anchor } });
             }
         }
         self.changed();
@@ -1770,8 +2029,8 @@ impl Editor {
                     }
                 }
                 // A note may reach past the bottom of its page.
-                AnnotKind::Note { at, text, size } if shows(a.page, note_rect(*at, text, *size)) => {
-                    note_shapes(&mut out, a.page, *at, text, *size, a.color)
+                AnnotKind::Note { at, width, text, size, anchor } if shows(a.page, note_bounds(*at, *width, text, *size, *anchor)) => {
+                    note_shapes(&mut out, a.page, *at, *width, text, *size, *anchor, a.color)
                 }
                 _ => {}
             }
@@ -1800,10 +2059,33 @@ impl Editor {
             }
         }
         // Not in a window leaving its page out, over the top of the layout.
-        if let Some((page, at)) = self.insert.filter(|&(page, _)| view.laid_out(page)) {
+        if let Some((page, at, width, anchor)) = self.insert.filter(|&(page, ..)| view.laid_out(page)) {
             // A note edited keeps its own color.
             let color = self.editing.map_or(PALETTE[self.color].ink, |i| self.annots[i].color);
-            note_shapes(&mut out, page, at, &format!("{}|", self.line), NOTE_SIZE, color);
+            note_shapes(&mut out, page, at, width, &self.line, NOTE_SIZE, anchor, color);
+            // The text cursor after the text, wrapped as it will be written
+            // rather than with it.
+            if let Some(Shape::Text { text, .. }) = out.last_mut() {
+                text.push('|');
+            }
+        }
+        // Only in the window it is placed in, as a selection is.
+        if let Some(p) = self.placing.filter(|_| current) {
+            let rect = p.rect();
+            let [ul, lr] = [rect.min, rect.max];
+            let quad = Quad { ul, ur: Vec2::new(lr.x, ul.y), ll: Vec2::new(ul.x, lr.y), lr };
+            out.push(Shape::Quad { page: p.page, quad, color: PLACING, z: 4.0 });
+            out.push(Shape::Outline { page: p.page, quad, color: PLACING_EDGE, z: 4.0 });
+            if let Some(from) = p.anchor {
+                let [r, g, b] = PALETTE[self.color].ink;
+                out.push(Shape::Line { page: p.page, from, to: leader_end(rect, from), color: [r, g, b, 1.0], z: 4.0 });
+            }
+            // The cell the cursor is on, while an area is marked.
+            if p.mark.is_some() {
+                let [ul, lr] = [p.at, p.at + CELL];
+                let quad = Quad { ul, ur: Vec2::new(lr.x, ul.y), ll: Vec2::new(ul.x, lr.y), lr };
+                out.push(Shape::Quad { page: p.page, quad, color: CURSOR, z: 4.5 });
+            }
         }
         if current && self.selecting().is_some() {
             let (a, b) = self.selection();
@@ -1857,7 +2139,7 @@ impl Editor {
 
     /// The page and quad of the glyph at the cursor, if it is shown.
     pub fn cursor_quad(&self) -> Option<(usize, Quad)> {
-        let g = self.text.glyph(self.cursor).filter(|_| self.mode != Mode::Insert)?;
+        let g = self.text.glyph(self.cursor).filter(|_| !matches!(self.mode, Mode::Insert | Mode::Place))?;
         Some((self.cursor.page, g.quad))
     }
 
@@ -1870,6 +2152,8 @@ impl Editor {
             Mode::Help => "-- HELP --".into(),
             Mode::Visual { line: false } => "-- VISUAL --".into(),
             Mode::Visual { line: true } => "-- VISUAL LINE --".into(),
+            Mode::Place if self.placing.is_some_and(|p| p.mark.is_some()) => "-- PLACE AREA -- (v keeps it, Enter writes)".into(),
+            Mode::Place => "-- PLACE -- (h j k l move, v marks an area, Enter writes)".into(),
             Mode::Insert => "-- INSERT -- (Esc to finish)".into(),
             Mode::Normal => String::new(),
         };
@@ -1937,14 +2221,27 @@ fn moved_into(r: Rect, bounds: Rect) -> Rect {
     Rect { min: r.min + by, max: r.max + by }
 }
 
-fn note_shapes(out: &mut Vec<Shape>, page: usize, at: Vec2, text: &str, size: f32, color: [f32; 3]) {
-    let rect = note_rect(at, text, size);
+/// What a note covers, with the line to its anchor.
+fn note_bounds(at: Vec2, width: f32, text: &str, size: f32, anchor: Option<Vec2>) -> Rect {
+    let r = note_rect(at, width, text, size);
+    anchor.map_or(r, |a| Rect { min: r.min.min(a), max: r.max.max(a) })
+}
+
+/// A note, all of it at one z, so that each is drawn whole over those
+/// before it, as the PDF draws them: the note being written, drawn
+/// last, hides the text of any it grows over.
+#[allow(clippy::too_many_arguments)]
+fn note_shapes(out: &mut Vec<Shape>, page: usize, at: Vec2, width: f32, text: &str, size: f32, anchor: Option<Vec2>, color: [f32; 3]) {
+    let rect = note_rect(at, width, text, size);
     out.push(Shape::Rect { page, rect, color: NOTE_BACKGROUND, z: 2.0 });
     let [r, g, b] = color;
+    if let Some(from) = anchor {
+        out.push(Shape::Line { page, from, to: leader_end(rect, from), color: [r, g, b, 1.0], z: 2.0 });
+    }
     let border = Rect::from_corners(rect.min, Vec2::new(rect.min.x + 1.0, rect.max.y));
-    out.push(Shape::Rect { page, rect: border, color: [r, g, b, 1.0], z: 2.5 });
+    out.push(Shape::Rect { page, rect: border, color: [r, g, b, 1.0], z: 2.0 });
     let pad = Vec2::splat(crate::annot::NOTE_PADDING);
-    out.push(Shape::Text { page, at: at + pad, text: text.to_owned(), size, color, z: 3.0 });
+    out.push(Shape::Text { page, at: at + pad, text: wrap(text, width, size).join("\n"), size, color, z: 2.0 });
 }
 
 #[cfg(test)]
@@ -2187,6 +2484,7 @@ mod tests {
             | Shape::Quad { z, .. }
             | Shape::Outline { z, .. }
             | Shape::Rect { z, .. }
+            | Shape::Line { z, .. }
             | Shape::Text { z, .. } => *z,
         };
         let mut shapes = e.shapes(still, still);
@@ -2691,7 +2989,7 @@ mod tests {
     #[test]
     fn notes_insert_edit_delete() {
         let mut e = editor();
-        keys(&mut e, "w\"rihi\x1b");
+        keys(&mut e, "w\"ri\nhi\x1b");
         assert_eq!(e.annots.len(), 1);
         let AnnotKind::Note { text, .. } = &e.annots[0].kind else { panic!() };
         assert_eq!(text, "hi");
@@ -2715,9 +3013,249 @@ mod tests {
     }
 
     #[test]
+    fn notes_left_as_they_were_leave_nothing_to_undo() {
+        let mut e = editor();
+        keys(&mut e, "i\nhi\x1b");
+        let undo = e.undo.len();
+        keys(&mut e, "i\x1bi!\u{8}\x1b");
+        assert_eq!(e.undo.len(), undo);
+        keys(&mut e, "u");
+        assert!(e.annots.is_empty());
+    }
+
+    fn note_at(e: &Editor, i: usize) -> (Vec2, Option<Vec2>) {
+        let AnnotKind::Note { at, anchor, .. } = e.annots[i].kind else { panic!() };
+        (at, anchor)
+    }
+
+    fn note_rect_of(e: &Editor, i: usize) -> Rect {
+        let AnnotKind::Note { at, width, text, size, .. } = &e.annots[i].kind else { panic!() };
+        note_rect(*at, *width, text, *size)
+    }
+
+    #[test]
+    fn notes_start_in_the_margin_nearer_their_glyph() {
+        let mut e = editor();
+        // "beta" is nearer the left edge of the text, at 50pt.
+        keys(&mut e, "wi");
+        assert_eq!(e.mode, Mode::Place);
+        keys(&mut e, "\nhi\x1b");
+        let r = note_rect_of(&e, 0);
+        assert_eq!((r.min.x, r.max.x, r.min.y), (NOTE_EDGE, 50.0 - NOTE_GAP, 100.0 - NOTE_PADDING));
+        assert_eq!(note_at(&e, 0).1, Some(Vec2::new(86.0, 110.0)));
+        // The end of the line is nearer the right edge, at 146pt.
+        keys(&mut e, "$i\nho\x1b");
+        let r = note_rect_of(&e, 1);
+        assert_eq!((r.min.x, r.max.x, r.min.y), (146.0 + NOTE_GAP, 600.0 - NOTE_EDGE, 100.0 - NOTE_PADDING));
+        // Below the note already there, which it would cover.
+        keys(&mut e, "ji\nho\x1b");
+        assert_eq!(note_rect_of(&e, 2).min.y, r.max.y + NOTE_GAP);
+        // Each is found from its glyph, and drawn with a line to it.
+        keys(&mut e, "ggw]a");
+        assert_eq!(e.cursor.idx, 15);
+        keys(&mut e, "i!\x1b");
+        let AnnotKind::Note { text, .. } = &e.annots[1].kind else { panic!() };
+        assert_eq!(text, "ho!");
+        let still = Drawn::still(e.view.center);
+        let lines = e.shapes(still, still).into_iter().filter(|s| matches!(s, Shape::Line { .. })).count();
+        assert_eq!(lines, 3);
+    }
+
+    #[test]
+    fn selections_across_pages_touch_the_notes_about_their_text() {
+        let mut e = editor();
+        keys(&mut e, "wi\na\x1b2ggwi\nb\x1b");
+        assert_eq!((e.annots[0].page, e.annots[1].page), (0, 1));
+        keys(&mut e, "ggvGd");
+        assert_eq!(e.message, "deleted 2 annotations");
+    }
+
+    #[test]
+    fn notes_wrap_in_their_box_and_grow_down() {
+        let mut e = editor();
+        keys(&mut e, "wi\nthe margin is narrow, so this wraps\x1b");
+        let r = note_rect_of(&e, 0);
+        assert_eq!(r.max.x, 50.0 - NOTE_GAP);
+        assert!(r.height() > 3.0 * CELL.y);
+        let t = e.text.page(0).unwrap();
+        assert!(!t.glyphs.iter().any(|g| r.contains(g.quad.center())));
+    }
+
+    #[test]
+    fn notes_being_written_wrap_as_they_will_be_written() {
+        let mut e = editor();
+        // Six letters fill a line of a note in the margin, 40pt wide.
+        keys(&mut e, "wi\nabc de");
+        let still = Drawn::still(e.view.center);
+        let shapes = e.shapes(still, still);
+        let text = shapes.iter().find_map(|s| if let Shape::Text { text, .. } = s { Some(text.clone()) } else { None });
+        let background = shapes.iter().find_map(|s| if let Shape::Rect { rect, color: NOTE_BACKGROUND, .. } = s { Some(*rect) } else { None });
+        // With the text cursor after the text, rather than it, and the
+        // word before it, on a line of their own.
+        assert_eq!(text.as_deref(), Some("abc de|"));
+        keys(&mut e, "\x1b");
+        assert_eq!(background, Some(note_rect_of(&e, 0)));
+    }
+
+    #[test]
+    fn notes_move_on_a_grid_and_take_an_area_marked() {
+        let mut e = editor();
+        keys(&mut e, "$i");
+        let start = e.placing.unwrap().at;
+        keys(&mut e, "3jhH");
+        assert!((e.placing.unwrap().at - start - Vec2::new(-9.0 * CELL.x, 3.0 * CELL.y)).length() < 1e-3);
+        // Not off the page.
+        keys(&mut e, "100l");
+        let p = e.placing.unwrap();
+        assert_eq!(p.rect().max.x, 600.0 - NOTE_EDGE);
+        keys(&mut e, "0gg");
+        assert_eq!(e.placing.unwrap().at, Vec2::splat(NOTE_EDGE));
+        // An area of 5 cells by 3, from either corner.
+        keys(&mut e, "4l2jv4h2k");
+        assert_eq!(e.status().0, "-- PLACE AREA -- (v keeps it, Enter writes)");
+        let near = |a: Vec2, b: Vec2| (a - b).length() < 1e-3;
+        let marked = e.placing.unwrap().rect();
+        assert!(near(marked.min, Vec2::splat(NOTE_EDGE)));
+        assert!(near(marked.size(), CELL * Vec2::new(5.0, 3.0)));
+        keys(&mut e, "o");
+        assert_eq!(e.placing.unwrap().rect(), marked);
+        // Kept, and moved as a box.
+        keys(&mut e, "vl");
+        assert!(near(e.placing.unwrap().rect().size(), marked.size()));
+        keys(&mut e, "\nhi\x1b");
+        assert!(near(note_rect_of(&e, 0).min, marked.min + Vec2::X * CELL));
+        assert!((note_rect_of(&e, 0).width() - marked.width()).abs() < 1e-3);
+        // Esc places nothing.
+        keys(&mut e, "Gi\x1b");
+        assert_eq!((e.mode, e.annots.len()), (Mode::Normal, 1));
+        assert_eq!(refused(&mut e, "io"), 1);
+        assert_eq!(e.mode, Mode::Place);
+    }
+
+    #[test]
+    fn esc_drops_a_command_begun_while_placing_a_note_but_not_the_note() {
+        let mut e = editor();
+        keys(&mut e, "i");
+        for begun in ["g\x1b", "3g\x1b"] {
+            assert_eq!(refused(&mut e, begun), 0);
+            assert_eq!((e.mode, e.pending.as_str(), e.count), (Mode::Place, "", None));
+        }
+        e.key(Key::Char('g'));
+        e.key(Key::Ctrl('c'));
+        assert_eq!((e.mode, e.pending.as_str()), (Mode::Place, ""));
+        keys(&mut e, "\x1b");
+        assert_eq!(e.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn notes_being_written_stay_on_screen() {
+        let mut e = editor();
+        // The line typed on, at the bottom of the note.
+        let typed_shown = |e: &Editor| {
+            let (page, at, width, _) = e.insert.unwrap();
+            let r = e.view.rect_to_world(page, note_rect(at, width, &e.line, NOTE_SIZE));
+            e.view.viewport().contains(r.min)
+        };
+        // Down past the bottom of the screen as it grows.
+        keys(&mut e, "i3J\n");
+        for c in "a note that grows down past the bottom of the screen ".repeat(4).chars() {
+            keys(&mut e, &c.to_string());
+            assert!(typed_shown(&e), "{:?}", e.line);
+        }
+        e.paste(&"and pasted ".repeat(10));
+        assert!(typed_shown(&e));
+        // Far from its glyph, edited from there.
+        keys(&mut e, "\x1bggwiG\nfar\x1bggw");
+        let r = e.view.rect_to_world(0, note_rect_of(&e, 1));
+        assert!(!e.view.viewport().contains(r.center()));
+        keys(&mut e, "i");
+        assert_eq!(e.editing, Some(1));
+        assert!(typed_shown(&e));
+    }
+
+    #[test]
+    fn the_corner_of_an_area_marked_stays_on_screen() {
+        let mut e = editor();
+        e.view.set_zoom(2.0);
+        keys(&mut e, "iv");
+        // Down past the bottom of the screen, and back up past its top.
+        for k in "JJJJJJKKKKKK".chars() {
+            e.key(Key::Char(k));
+            let p = e.placing.unwrap();
+            let cell = e.view.rect_to_world(0, Rect { min: p.at, max: p.at + CELL });
+            let shown = |v: Vec2| e.view.viewport().contains(v);
+            assert!(shown(cell.min) && shown(cell.max), "{k}: {cell:?} off {:?}", e.view.viewport());
+        }
+    }
+
+    #[test]
+    fn sideways_text_leaves_the_margin_free() {
+        let mut e = editor_with(&[("alpha beta", 100.0, 100.0)]);
+        // A line read upwards down the left edge, as arXiv stamps papers.
+        let mut t = e.text.page(0).unwrap().clone();
+        let v = |x, y| Vec2::new(x, y);
+        t.push_line(1, (0..5).map(|i| {
+            let y = 300.0 - i as f32 * 6.0;
+            Glyph { c: 'x', quad: Quad { ul: v(20.0, y), ur: v(20.0, y - 6.0), ll: v(30.0, y), lr: v(30.0, y - 6.0) } }
+        }));
+        e.set_text(0, t);
+        keys(&mut e, "i\nhi\x1b");
+        assert_eq!(note_rect_of(&e, 0).max.x, 100.0 - NOTE_GAP);
+    }
+
+    #[test]
+    fn notes_about_text_all_set_sideways_start_in_a_margin() {
+        // A table turned to fit its page, all of its text read upwards.
+        let mut e = editor_with(&[]);
+        let v = |x, y| Vec2::new(x, y);
+        let mut t = PageText::default();
+        t.push_line(0, (0..5).map(|i| {
+            let y = 300.0 - i as f32 * 6.0;
+            Glyph { c: 'x', quad: Quad { ul: v(200.0, y), ur: v(200.0, y - 6.0), ll: v(210.0, y), lr: v(210.0, y - 6.0) } }
+        }));
+        e.set_text(0, t);
+        keys(&mut e, "i");
+        let r = e.placing.unwrap().rect();
+        assert_eq!((r.min.x, r.max.x), (210.0 + NOTE_GAP, 600.0 - NOTE_EDGE));
+    }
+
+    #[test]
+    fn notes_start_on_the_page_past_notes_down_to_its_bottom() {
+        let mut e = editor();
+        let at = Vec2::new(200.0, 90.0);
+        let kind = AnnotKind::Note { at, width: 100.0, text: "x\n".repeat(70), size: NOTE_SIZE, anchor: None };
+        e.annots = vec![Annot { page: 0, color: [0.0; 3], kind }];
+        keys(&mut e, "$i");
+        assert_eq!(e.placing.unwrap().rect().max.y, 800.0 - NOTE_EDGE);
+        // As below a glyph on the last line.
+        let mut e = editor_with(&[(&"x".repeat(97), 10.0, 785.0)]);
+        keys(&mut e, "i");
+        assert_eq!(e.placing.unwrap().rect().max.y, 800.0 - NOTE_EDGE);
+    }
+
+    #[test]
+    fn notes_start_below_their_glyph_when_the_margins_are_narrow() {
+        let mut e = editor_with(&[(&"x".repeat(97), 10.0, 100.0)]);
+        keys(&mut e, "i\nhi\x1b");
+        assert_eq!(note_at(&e, 0), (Vec2::new(10.0, 111.0), Some(Vec2::new(10.0, 110.0))));
+        assert_eq!(note_rect_of(&e, 0).width(), BELOW_CELLS * CELL.x);
+    }
+
+    #[test]
+    fn notes_without_an_anchor_stay_where_they_are() {
+        let mut e = editor();
+        let at = Vec2::new(50.0, 111.0);
+        let kind = AnnotKind::Note { at, width: 20.0, text: "hi".into(), size: NOTE_SIZE, anchor: None };
+        e.annots = vec![Annot { page: 0, color: [0.0; 3], kind }];
+        keys(&mut e, "i!\x1b");
+        let AnnotKind::Note { text, .. } = &e.annots[0].kind else { panic!() };
+        assert_eq!((text.as_str(), note_at(&e, 0)), ("hi!", (at, None)));
+    }
+
+    #[test]
     fn recolor_at_cursor_and_in_selection() {
         let mut e = editor();
-        keys(&mut e, "ves\"rihi\x1b");
+        keys(&mut e, "ves\"ri\nhi\x1b");
         assert_eq!(e.color, 3);
         // The note at the cursor, not the highlight under it, and the
         // color for new annotations stays.
@@ -2755,7 +3293,7 @@ mod tests {
     #[test]
     fn notes_being_edited_show_in_their_own_color() {
         let mut e = editor();
-        keys(&mut e, "ihi\x1bcb\"ri");
+        keys(&mut e, "i\nhi\x1bcb\"ri");
         let still = Drawn::still(e.view.center);
         let colors: Vec<_> = e
             .shapes(still, still)
@@ -2765,6 +3303,38 @@ mod tests {
         assert_eq!(colors, [PALETTE[2].ink]);
         keys(&mut e, "!\x1b");
         assert_eq!(e.annots[0].color, PALETTE[2].ink);
+    }
+
+    #[test]
+    fn notes_are_drawn_whole_the_one_written_on_top() {
+        let mut e = editor();
+        let note = |y: f32, text: &str| {
+            let kind = AnnotKind::Note { at: Vec2::new(300.0, y), width: 60.0, text: text.into(), size: NOTE_SIZE, anchor: None };
+            Annot { page: 0, color: [0.0; 3], kind }
+        };
+        // The second over the first, which reaches down under it.
+        e.annots = vec![note(200.0, "a\nb\nc"), note(210.0, "d")];
+        keys(&mut e, "i\nx");
+        // Their backgrounds and text, in the order the app draws them.
+        let still = Drawn::still(e.view.center);
+        let mut shapes = e.shapes(still, still);
+        let z = |s: &Shape| match s {
+            Shape::Highlight { z, .. }
+            | Shape::Quad { z, .. }
+            | Shape::Outline { z, .. }
+            | Shape::Rect { z, .. }
+            | Shape::Line { z, .. }
+            | Shape::Text { z, .. } => *z,
+        };
+        shapes.sort_by(|a, b| z(a).total_cmp(&z(b)));
+        let drawn: Vec<&str> = (shapes.iter())
+            .filter_map(|s| match s {
+                Shape::Rect { color: NOTE_BACKGROUND, .. } => Some("background"),
+                Shape::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(drawn, ["background", "a\nb\nc", "background", "d", "background", "x|"]);
     }
 
     #[test]
@@ -2871,7 +3441,7 @@ mod tests {
         let quad = Quad { ul: v(50.0, 100.0), ur: v(90.0, 100.0), ll: v(50.0, 110.0), lr: v(90.0, 110.0) };
         let highlight = |page| Annot { page, color: [1.0, 0.9, 0.2], kind: AnnotKind::Highlight { quads: vec![quad] } };
         let note = |page, y| {
-            let kind = AnnotKind::Note { at: v(50.0, y), text: "a\nb\nc\nd\ne".into(), size: NOTE_SIZE };
+            let kind = AnnotKind::Note { at: v(50.0, y), width: 20.0, text: "a\nb\nc\nd\ne".into(), size: NOTE_SIZE, anchor: None };
             Annot { page, color: [0.0; 3], kind }
         };
         // The note on page 0 reaches past its bottom into page 1.
@@ -3083,7 +3653,7 @@ mod tests {
         keys(&mut e, "ves");
         assert_eq!(keys(&mut e, "ZZ"), vec![Effect::Save]);
         let written = e.annots.clone();
-        keys(&mut e, "w\"rihi\x1b");
+        keys(&mut e, "w\"ri\nhi\x1b");
         assert!(e.saved(Ok(written)).is_empty());
         assert!(e.dirty());
         assert!(keys(&mut e, ":q\n").is_empty());
@@ -3285,7 +3855,7 @@ mod tests {
         // Not into normal mode, where the text would run as keys.
         e.paste("dd");
         assert!(e.message.starts_with("paste into"));
-        keys(&mut e, "i");
+        keys(&mut e, "i\n");
         e.paste("one\ttwo\nthree\u{7}");
         keys(&mut e, "\x1b");
         let AnnotKind::Note { text, .. } = &e.annots[0].kind else { panic!() };
@@ -3297,6 +3867,20 @@ mod tests {
     }
 
     #[test]
+    fn pastes_while_placing_a_note_wait_for_it_to_be_written() {
+        let mut e = editor();
+        keys(&mut e, "i");
+        e.paste("x");
+        assert_eq!((e.mode, e.message.as_str()), (Mode::Place, PLACE_PASTE_HINT));
+        keys(&mut e, "h");
+        assert!(e.key(Key::Ctrl('v')).is_empty());
+        assert_eq!(e.message, PLACE_PASTE_HINT);
+        // The hint names Enter, which then takes the paste.
+        keys(&mut e, "\n");
+        assert_eq!(e.key(Key::Ctrl('v')), [Effect::Paste]);
+    }
+
+    #[test]
     fn a_refused_paste_ends_the_command_begun() {
         let mut e = editor();
         // The hint names i, which must then start a note.
@@ -3304,7 +3888,7 @@ mod tests {
             keys(&mut e, prefix);
             e.paste("x");
             keys(&mut e, "i");
-            assert_eq!(e.mode, Mode::Insert, "{prefix:?}");
+            assert_eq!(e.mode, Mode::Place, "{prefix:?}");
             keys(&mut e, "\x1b");
         }
     }
@@ -3358,7 +3942,7 @@ mod tests {
     #[test]
     fn ctrl_c_keeps_the_note() {
         let mut e = editor();
-        keys(&mut e, "ihello");
+        keys(&mut e, "i\nhello");
         e.key(Key::Ctrl('c'));
         assert_eq!(e.mode, Mode::Normal);
         assert_eq!(e.annots.len(), 1);
@@ -3367,7 +3951,7 @@ mod tests {
     #[test]
     fn ctrl_w_deletes_the_word_before() {
         let mut e = editor();
-        keys(&mut e, "ione two  ");
+        keys(&mut e, "i\none two  ");
         let mut lines = Vec::new();
         for text in ["", "\nthree", "", "", ""] {
             keys(&mut e, text);
@@ -3707,6 +4291,23 @@ mod tests {
     }
 
     #[test]
+    fn windows_made_smaller_keep_a_note_being_placed_or_written_on_screen() {
+        let mut e = editor();
+        let shown = |e: &Editor, r: Rect| {
+            let (r, view) = (e.view.rect_to_world(0, r), e.view.viewport());
+            view.contains(r.min) && view.contains(r.max)
+        };
+        // At the bottom of the screen, below its glyph, which is hidden.
+        keys(&mut e, "i3J");
+        e.resize_window(0, Vec2::new(624.0, 200.0));
+        assert!(shown(&e, e.placing.unwrap().rect()));
+        keys(&mut e, "\nhi");
+        e.resize_window(0, Vec2::new(624.0, 100.0));
+        let (_, at, width, _) = e.insert.unwrap();
+        assert!(shown(&e, note_rect(at, width, "hi", NOTE_SIZE)));
+    }
+
+    #[test]
     fn goes_to_the_window_beside() {
         let mut e = editor();
         // 1 | 2
@@ -3758,12 +4359,24 @@ mod tests {
         let mut e = editor();
         keys(&mut e, ":sp\n:layout 2-2\n");
         window_keys(&mut e, "w");
-        keys(&mut e, "ix");
+        keys(&mut e, "i\nx");
         let typed = |e: &Editor, i: usize| {
             let still = Drawn::still(e.window_view(i).center);
             e.window_shapes(i, still, still).iter().any(|s| matches!(s, Shape::Text { text, .. } if text == "x|"))
         };
         assert_eq!((typed(&e, 0), typed(&e, 1)), (true, false));
+    }
+
+    #[test]
+    fn notes_being_placed_show_only_in_their_window() {
+        let mut e = editor();
+        keys(&mut e, ":sp\ni");
+        let placing = |e: &Editor, i: usize| {
+            let still = Drawn::still(e.window_view(i).center);
+            e.window_shapes(i, still, still).iter().any(|s| matches!(s, Shape::Quad { color: PLACING, .. }))
+        };
+        let other = 1 - e.current;
+        assert_eq!((placing(&e, e.current), placing(&e, other)), (true, false));
     }
 
     #[test]
@@ -3795,7 +4408,7 @@ mod tests {
         keys(&mut e, "v");
         assert!(e.key(Key::Ctrl('v')).is_empty());
         assert_eq!(e.mode, Mode::Visual { line: false });
-        keys(&mut e, "\x1bi");
+        keys(&mut e, "\x1bi\n");
         assert_eq!(e.key(Key::Ctrl('v')), [Effect::Paste]);
         keys(&mut e, "\x1b:");
         assert_eq!(e.key(Key::Ctrl('v')), [Effect::Paste]);
