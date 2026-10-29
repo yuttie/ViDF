@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use eframe::egui::{Color32, ColorImage};
 
 use crate::annot::Annot;
+use crate::canvas::Item;
 use crate::pdf::{self, PageInfo};
 use crate::text::PageText;
 
@@ -17,16 +18,16 @@ pub enum Request {
     Render { window: u64, page: usize, scale: f32 },
     /// Stops rendering `page` for `window` if a request for it is still queued.
     Cancel { window: u64, page: usize },
-    Save { annots: Vec<Annot> },
+    Save { annots: Vec<Annot>, canvas: Vec<Item> },
 }
 
 pub enum Response {
-    Opened { pages: Vec<PageInfo>, annots: Vec<Annot>, warning: Option<String> },
+    Opened { pages: Vec<PageInfo>, annots: Vec<Annot>, canvas: Vec<Item>, warning: Option<String> },
     Text { page: usize, text: PageText },
     /// Built here rather than on the UI thread, which only uploads it.
     Rendered { window: u64, page: usize, scale: f32, image: ColorImage },
-    /// The annotations written.
-    Saved(Result<Vec<Annot>, String>),
+    /// The annotations and the canvas written.
+    Saved(Result<(Vec<Annot>, Vec<Item>), String>),
     Failed(String),
 }
 
@@ -69,7 +70,14 @@ fn run(path: PathBuf, rx: Receiver<Request>, send: impl Fn(Response) -> bool) {
     let base_len = opened.base_len;
     let mut stamp = opened.stamp;
     let mut texts: VecDeque<usize> = (0..opened.pages.len()).collect();
-    if !send(Response::Opened { pages: opened.pages, annots: opened.annots, warning: opened.warning }) {
+    // A canvas that cannot be read is not written over, nor is the update
+    // that may hold it; one as the original part has is not written again.
+    let (canvas, unreadable) = match opened.canvas {
+        Ok(canvas) => (canvas, None),
+        Err(e) => (Vec::new(), Some(e)),
+    };
+    let base_canvas = opened.base_canvas.ok();
+    if !send(Response::Opened { pages: opened.pages, annots: opened.annots, canvas, warning: opened.warning }) {
         return;
     }
     let mut renders: VecDeque<(u64, usize, f32)> = VecDeque::new();
@@ -91,8 +99,15 @@ fn run(path: PathBuf, rx: Receiver<Request>, send: impl Fn(Response) -> bool) {
                     renders.push_back((window, page, scale));
                 }
                 Request::Cancel { window, page } => renders.retain(|r| (r.0, r.1) != (window, page)),
-                Request::Save { annots } => {
-                    if !send(Response::Saved(pdf::save(&path, base_len, &annots, &mut stamp).map(|()| annots))) {
+                Request::Save { annots, canvas } => {
+                    let result = match &unreadable {
+                        Some(e) => Err(format!("the canvas cannot be read ({e}), so ViDF writes nothing over it")),
+                        None => {
+                            let write = (base_canvas.as_ref() != Some(&canvas)).then_some(&canvas[..]);
+                            pdf::save(&path, base_len, &annots, write, &mut stamp).map(|()| (annots, canvas))
+                        }
+                    };
+                    if !send(Response::Saved(result)) {
                         return;
                     }
                 }

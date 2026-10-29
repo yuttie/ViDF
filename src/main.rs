@@ -19,7 +19,8 @@ use std::process::ExitCode;
 
 const USAGE: &str = "usage: vidf [--clear] FILE.pdf
 
-  --clear  remove all ViDF annotations, restoring the original file
+  --clear  remove all ViDF annotations and the canvas, restoring the
+           original file
 
 In the viewer, :help lists the keys.";
 
@@ -45,16 +46,19 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     };
     if clear {
-        let (n, warning) = match pdf::clear(&path) {
+        let (n, canvas, warning) = match pdf::clear(&path) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("vidf: {e}");
                 return ExitCode::FAILURE;
             }
         };
-        let removed = format!("removed {n} annotation{}", if n == 1 { "" } else { "s" });
+        let removed = match (n, canvas) {
+            (0, true) => "removed the canvas".to_owned(),
+            _ => format!("removed {n} annotation{}{}", if n == 1 { "" } else { "s" }, if canvas { " and the canvas" } else { "" }),
+        };
         return match warning {
-            None if n == 0 => {
+            None if n == 0 && !canvas => {
                 println!("{}: no ViDF annotations", path.display());
                 ExitCode::SUCCESS
             }
@@ -63,7 +67,7 @@ fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
             Some(w) => {
-                if n > 0 {
+                if n > 0 || canvas {
                     println!("{removed}");
                 }
                 eprintln!("vidf: {w}; {} is not the original file", path.display());

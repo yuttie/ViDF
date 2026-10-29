@@ -644,11 +644,11 @@ impl Viewer {
         let responses: Vec<Response> = self.worker.rx.lock().unwrap().try_iter().collect();
         for resp in responses {
             match resp {
-                Response::Opened { pages, annots, warning } => {
+                Response::Opened { pages, annots, canvas, warning } => {
                     let size = ctx.content_rect().size();
                     let viewport = Vec2::new(size.x, (size.y - STATUS_HEIGHT).max(1.0));
                     let n = pages.len();
-                    self.ed.open(pages, annots, viewport);
+                    self.ed.open(pages, annots, canvas, viewport);
                     self.panes = vec![Pane::new(self.ed.window_id(0), n)];
                     if let Some(w) = warning {
                         self.ed.message = w;
@@ -709,8 +709,8 @@ impl Viewer {
         for fx in effects {
             match fx {
                 Effect::Save => {
-                    let annots = self.ed.annots.clone();
-                    let _ = self.worker.tx.send(Request::Save { annots });
+                    let (annots, canvas) = (self.ed.annots.clone(), self.ed.canvas.clone());
+                    let _ = self.worker.tx.send(Request::Save { annots, canvas });
                 }
                 Effect::Quit => self.quit(ctx),
                 Effect::Yank(text) => ctx.copy_text(text),
@@ -1282,7 +1282,7 @@ mod tests {
     fn viewer_on_a_glyph() -> Viewer {
         let mut v = viewer();
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-        v.ed.open(vec![page], Vec::new(), Vec2::new(800.0, 600.0));
+        v.ed.open(vec![page], Vec::new(), Vec::new(), Vec2::new(800.0, 600.0));
         let p = |x, y| Vec2::new(x, y);
         let quad = crate::text::Quad { ul: p(50.0, 100.0), ur: p(56.0, 100.0), ll: p(50.0, 110.0), lr: p(56.0, 110.0) };
         let mut text = crate::text::PageText::default();
@@ -1563,7 +1563,7 @@ mod tests {
             v.shake.moving()
         };
         // A write, which the worker says later is done or has failed.
-        tx.send(Response::Saved(Ok(Vec::new()))).unwrap();
+        tx.send(Response::Saved(Ok((Vec::new(), Vec::new())))).unwrap();
         assert!(!shakes(&mut v, 0.0, false));
         tx.send(Response::Saved(Err("disk full".into()))).unwrap();
         assert!(shakes(&mut v, 0.0, false));
@@ -1590,7 +1590,7 @@ mod tests {
         // A note listed between highlights still goes over both.
         let annots = vec![highlight(100.0), Annot { page: 0, color: [0.0; 3], kind: note }, highlight(110.0)];
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-        v.ed.open(vec![page], annots, Vec2::new(800.0, 600.0));
+        v.ed.open(vec![page], annots, Vec::new(), Vec2::new(800.0, 600.0));
         let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
         let ctx = egui::Context::default();
         // What is drawn, in order: h for a set of highlights, r for a rect,
@@ -1635,7 +1635,7 @@ mod tests {
         let mut v = viewer();
         let note = AnnotKind::Note { at: Vec2::new(60.0, 105.0), width: 20.0, text: "hi".into(), size: NOTE_SIZE, anchor: None };
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-        v.ed.open(vec![page], vec![Annot { page: 0, color: [0.0; 3], kind: note }], Vec2::new(800.0, 600.0));
+        v.ed.open(vec![page], vec![Annot { page: 0, color: [0.0; 3], kind: note }], Vec::new(), Vec2::new(800.0, 600.0));
         let ctx = egui::Context::default();
         let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1708,7 +1708,7 @@ mod tests {
         let mut v = viewer();
         v.panes[0].pages.push(PageTexture::default());
         let page = crate::pdf::PageInfo { size: Vec2::new(500.0, 800.0), origin: Vec2::ZERO };
-        v.ed.open(vec![page; 2], Vec::new(), Vec2::new(800.0, 600.0));
+        v.ed.open(vec![page; 2], Vec::new(), Vec::new(), Vec2::new(800.0, 600.0));
         v.ed.view.set_zoom(1.0);
         v.ed.view.center.y = v.ed.view.page_rect(0).min.y;
         let ctx = egui::Context::default();
@@ -1749,7 +1749,7 @@ mod tests {
         let mut v = viewer();
         v.panes[0].pages.push(PageTexture::default());
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-        v.ed.open(vec![page; 2], Vec::new(), Vec2::new(800.0, 600.0));
+        v.ed.open(vec![page; 2], Vec::new(), Vec::new(), Vec2::new(800.0, 600.0));
         v.ed.view.set_zoom(0.5);
         let ctx = egui::Context::default();
         let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
@@ -1794,7 +1794,7 @@ mod tests {
     fn pages_nearest_the_middle_of_the_screen_are_rendered_first() {
         let mut v = viewer();
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-        v.ed.open(vec![page; 9], Vec::new(), Vec2::new(800.0, 600.0));
+        v.ed.open(vec![page; 9], Vec::new(), Vec::new(), Vec2::new(800.0, 600.0));
         v.panes[0].pages = (0..9).map(|_| PageTexture::default()).collect();
         let (tx, rx) = std::sync::mpsc::channel();
         v.worker.tx = tx;
@@ -1829,7 +1829,7 @@ mod tests {
         for (layout, kept, freed) in [(Layout::horizontal(13), 10, 11), (Layout::vertical(13), 9, 10)] {
             let mut v = viewer();
             let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-            v.ed.open(vec![page; 13], Vec::new(), Vec2::new(800.0, 600.0));
+            v.ed.open(vec![page; 13], Vec::new(), Vec::new(), Vec2::new(800.0, 600.0));
             let shown = || PageTexture { shown: Some((tex.clone(), 0.5)), requested: None };
             v.panes[0].pages = (0..13).map(|_| shown()).collect();
             v.ed.view.set_layout(layout);
@@ -1847,7 +1847,7 @@ mod tests {
         // page is rendered at, and the others smaller.
         let mut v = viewer();
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-        v.ed.open(vec![page], Vec::new(), Vec2::new(800.0, 600.0));
+        v.ed.open(vec![page], Vec::new(), Vec::new(), Vec2::new(800.0, 600.0));
         let ctx = egui::Context::default();
         let scale = v.ed.view.zoom;
         let size = [(600.0 * scale).round() as usize, (800.0 * scale).round() as usize];
@@ -1941,7 +1941,7 @@ mod tests {
         use eframe::App;
         let mut v = viewer();
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-        v.ed.open(vec![page; 12], Vec::new(), Vec2::new(800.0, 600.0));
+        v.ed.open(vec![page; 12], Vec::new(), Vec::new(), Vec2::new(800.0, 600.0));
         v.panes = vec![Pane::new(0, 12)];
         let (tx, rx) = std::sync::mpsc::channel();
         v.worker.tx = tx;

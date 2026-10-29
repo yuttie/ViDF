@@ -713,4 +713,19 @@ mod tests {
         e.key(Key::Ctrl('r'));
         assert_eq!((e.annots.len(), e.canvas.len()), (0, 1));
     }
+
+    #[test]
+    fn the_canvas_is_written_with_the_annotations() {
+        let mut e = on_canvas();
+        keys(&mut e, "iab\x1b");
+        assert!(e.dirty());
+        assert!(keys(&mut e, ":q\n").is_empty());
+        assert_eq!(keys(&mut e, ":wq\n"), [Effect::Save]);
+        assert_eq!(e.saved(Ok((Vec::new(), e.canvas.clone()))), [Effect::Quit]);
+        assert_eq!(e.message, "written: the canvas");
+        assert!(!e.dirty());
+        keys(&mut e, "gcvs");
+        e.saved(Ok((e.annots.clone(), e.canvas.clone())));
+        assert_eq!(e.message, "written: 1 annotation and the canvas");
+    }
 }

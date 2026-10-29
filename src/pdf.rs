@@ -7,6 +7,11 @@
 //! again replaces everything after that length in place, so the file is
 //! always "original bytes + at most one ViDF update", and clearing all
 //! annotations restores the original byte for byte.
+//!
+//! The canvas goes in the same update, as private data of ViDF's in the
+//! document's catalog, which other viewers ignore (`/PieceInfo`, ISO
+//! 32000-1, 14.5): a stream of text that records the base as the
+//! annotations do.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -20,6 +25,7 @@ use mupdf::pdf::{Intent, PdfAnnotationType, PdfDocument, PdfObject, PdfWriteOpti
 use mupdf::{Buffer, Colorspace, Matrix, TextPageFlags};
 
 use crate::annot::{cjk, leader_end, note_rect, wrap, Annot, AnnotKind};
+use crate::canvas::{self, Item};
 use crate::cjk_coverage;
 use crate::text::{Glyph, PageText, Quad};
 
@@ -27,6 +33,9 @@ const BASE_KEY: &str = "ViDFBase";
 const HASH_KEY: &str = "ViDFHash";
 const NAME_PREFIX: &str = "vidf-";
 const AUTHOR: &str = "ViDF";
+/// ViDF's key in the catalog's `/PieceInfo`, whose `/Private` stream
+/// holds the canvas.
+const PIECE_KEY: &str = "ViDF";
 const NOTE_FONT: &str = "Helv";
 const NOTE_FILL: [f32; 3] = [1.0, 1.0, 0.97];
 const DAMAGED: &str = "this PDF is damaged and cannot be annotated without rewriting it";
@@ -47,6 +56,14 @@ pub struct Opened {
     pub annots: Vec<Annot>,
     /// Older ViDF annotations that became part of the original.
     pub stale: usize,
+    /// The canvas, or why it cannot be read.
+    pub canvas: Result<Vec<Item>, String>,
+    /// The canvas in the original part of the file, which an update need
+    /// not hold again, and whether an older ViDF update left it there.
+    pub base_canvas: Result<Vec<Item>, String>,
+    pub stale_canvas: bool,
+    /// Whether the ViDF update holds a canvas.
+    pub own_canvas: bool,
     pub warning: Option<String>,
     pub stamp: Stamp,
 }
@@ -173,22 +190,45 @@ fn load_annots(doc: &PdfDocument) -> Result<Vec<(Option<Base>, Annot)>, String> 
     Ok(out)
 }
 
+/// The stream that holds the canvas in the catalog of `doc`, if any.
+fn canvas_stream(doc: &PdfDocument) -> Result<Option<PdfObject>, String> {
+    let Some(pieces) = doc.catalog().map_err(err)?.get_dict("PieceInfo").map_err(err)? else { return Ok(None) };
+    let Some(ours) = pieces.get_dict(PIECE_KEY).map_err(err)? else { return Ok(None) };
+    Ok(ours.get_dict("Private").map_err(err)?.filter(|p| p.is_stream().unwrap_or(false)))
+}
+
+/// The base that the canvas `stream` records.
+fn canvas_base(stream: &PdfObject) -> Option<Base> {
+    let len = stream.get_dict(BASE_KEY).ok()??.as_int().ok()?;
+    let hash = stream.get_dict(HASH_KEY).ok()?.and_then(|v| u64::from_str_radix(&v.as_string().ok()?, 16).ok());
+    Some(Base { len, hash })
+}
+
+/// What is put on the canvas of `doc`: nothing if it has none.
+fn read_canvas(doc: &PdfDocument) -> Result<Vec<Item>, String> {
+    let Some(stream) = canvas_stream(doc)? else { return Ok(Vec::new()) };
+    let bytes = stream.read_stream().map_err(err)?;
+    canvas::decode(&String::from_utf8(bytes).map_err(|_| "the canvas is not text".to_string())?)
+}
+
 /// Finds the ViDF update of the file `bytes`: the length of the file
-/// before it, and the annotations in it. ViDF annotations elsewhere are
-/// stale and only counted: another program changed the file after they
-/// were written, so they are part of the original now.
-fn own_update(full: &PdfDocument, bytes: &[u8]) -> Result<(usize, Vec<Annot>, usize), String> {
+/// before it, the annotations in it, and whether it holds the canvas.
+/// ViDF annotations elsewhere are stale and only counted: another program
+/// changed the file after they were written, so they are part of the
+/// original now.
+fn own_update(full: &PdfDocument, bytes: &[u8]) -> Result<(usize, Vec<Annot>, usize, bool), String> {
     let found = load_annots(full)?;
-    let latest = found.iter().filter_map(|f| f.0).max();
+    let canvas = canvas_stream(full)?.map(|s| canvas_base(&s));
+    let latest = found.iter().filter_map(|f| f.0).chain(canvas.flatten()).max();
     let intact = |base: Base| {
         let len = usize::try_from(base.len).ok().filter(|&len| len > 0 && len < bytes.len())?;
         // Updates saved before the hash was recorded only had the length.
         let same = base.hash.map_or_else(|| ends_with_eof(&bytes[..len]), |h| h == hash(&bytes[..len]));
         (same && is_last_update(full, len)).then_some(len)
     };
-    let Some(base_len) = latest.and_then(intact) else { return Ok((bytes.len(), Vec::new(), found.len())) };
+    let Some(base_len) = latest.and_then(intact) else { return Ok((bytes.len(), Vec::new(), found.len(), false)) };
     let (own, stale): (Vec<_>, Vec<_>) = found.into_iter().partition(|f| f.0 == latest);
-    Ok((base_len, own.into_iter().map(|f| f.1).collect(), stale.len()))
+    Ok((base_len, own.into_iter().map(|f| f.1).collect(), stale.len(), canvas == Some(latest)))
 }
 
 pub fn open(path: &Path) -> Result<Opened, String> {
@@ -201,10 +241,14 @@ pub fn open(path: &Path) -> Result<Opened, String> {
     if full.needs_password().map_err(err)? {
         return Err("encrypted PDFs are not supported".into());
     }
-    let (base_len, annots, stale) = own_update(&full, &bytes)?;
+    let (base_len, annots, stale, own_canvas) = own_update(&full, &bytes)?;
+    let canvas = read_canvas(&full);
     let mut warnings = Vec::new();
     if stale > 0 {
         warnings.push(stale_warning(stale));
+    }
+    if let Err(e) = &canvas {
+        warnings.push(format!("the canvas cannot be read ({e}), so ViDF will not write over it"));
     }
     if !can_annotate(&bytes[..base_len]) {
         warnings.push("this PDF is damaged, so ViDF cannot save annotations to it".to_string());
@@ -216,12 +260,15 @@ pub fn open(path: &Path) -> Result<Opened, String> {
         drop(full);
         PdfDocument::from_bytes(&bytes[..base_len]).map_err(err)?
     };
+    let base_canvas = if own_canvas { read_canvas(&doc) } else { canvas.clone() };
+    let stale_canvas = canvas_stream(&doc)?.is_some_and(|s| canvas_base(&s).is_some());
     let mut pages = Vec::new();
     for i in 0..doc.page_count().map_err(err)? {
         let b = doc.load_page(i).map_err(err)?.bounds().map_err(err)?;
         pages.push(PageInfo { size: Vec2::new(b.x1 - b.x0, b.y1 - b.y0), origin: Vec2::new(b.x0, b.y0) });
     }
-    Ok(Opened { doc, base_len, pages, annots, stale, warning, stamp: Stamp::of(&bytes) })
+    let stamp = Stamp::of(&bytes);
+    Ok(Opened { doc, base_len, pages, annots, stale, canvas, base_canvas, stale_canvas, own_canvas, warning, stamp })
 }
 
 fn stale_warning(n: usize) -> String {
@@ -562,14 +609,15 @@ fn drawable(text: &str) -> String {
     text.chars().map(|c| if cjk(c) { '·' } else { c }).collect()
 }
 
-/// `base` followed by an incremental update holding `annots`.
-fn with_annots(base: &[u8], annots: &[Annot]) -> Result<Vec<u8>, String> {
-    annotate(base, annots, |text| text.chars().any(cjk))
+/// `base` followed by an incremental update holding `annots`, and
+/// `canvas` if given, rather than the canvas of `base`.
+fn with_annots(base: &[u8], annots: &[Annot], canvas: Option<&[Item]>) -> Result<Vec<u8>, String> {
+    annotate(base, annots, canvas, |text| text.chars().any(cjk))
 }
 
 /// As `with_annots`, ViDF drawing the notes whose text is `own`, and
 /// MuPDF the rest.
-fn annotate(base: &[u8], annots: &[Annot], own: fn(&str) -> bool) -> Result<Vec<u8>, String> {
+fn annotate(base: &[u8], annots: &[Annot], canvas: Option<&[Item]>, own: fn(&str) -> bool) -> Result<Vec<u8>, String> {
     let mut doc = PdfDocument::from_bytes(base).map_err(err)?;
     let mut fonts = Vec::new();
     let locale = Collection::locale();
@@ -630,21 +678,66 @@ fn annotate(base: &[u8], annots: &[Annot], own: fn(&str) -> bool) -> Result<Vec<
         }
     }
     drop(pages);
+    if let Some(items) = canvas {
+        put_canvas(&mut doc, items, &base_obj, &hash_obj)?;
+    }
     let tmp = TempFile::new()?;
     let mut opts = PdfWriteOptions::default();
     opts.set_incremental(true);
+    // The canvas, as text, takes a quarter of the room deflated; so do
+    // the appearances of notes.
+    opts.set_compress(true);
     doc.save_with_options(tmp.0.to_str().ok_or("non UTF-8 temporary directory")?, opts).map_err(err)?;
     let out = fs::read(&tmp.0).map_err(err)?;
     // Saving loads every object, and if one is damaged MuPDF repairs the
     // file and drops the annotations without an error.
+    let back = PdfDocument::from_bytes(&out).map_err(err)?;
     let written = out.len() > base_len
         && out[..base_len] == *base
-        && own_update(&PdfDocument::from_bytes(&out).map_err(err)?, &out)
-            .is_ok_and(|(len, own, _)| len == base_len && own.len() == annots.len());
+        && own_update(&back, &out).is_ok_and(|(len, own, _, own_canvas)| {
+            len == base_len && own.len() == annots.len() && own_canvas == canvas.is_some()
+        })
+        && canvas.is_none_or(|items| read_canvas(&back).is_ok_and(|back| back == items));
     if !written || !doc.can_be_saved_incrementally() {
         return Err(DAMAGED.into());
     }
     Ok(out)
+}
+
+/// Puts `items` in the catalog of `doc` as ViDF's private data, recording
+/// the base as an annotation does, and keeping the private data of other
+/// programs.
+fn put_canvas(doc: &mut PdfDocument, items: &[Item], base: &PdfObject, hash: &PdfObject) -> Result<(), String> {
+    let mut info = doc.new_dict().map_err(err)?;
+    info.dict_put(BASE_KEY, base.try_clone().map_err(err)?).map_err(err)?;
+    info.dict_put(HASH_KEY, hash.try_clone().map_err(err)?).map_err(err)?;
+    let data = Buffer::from_bytes(canvas::encode(items).as_bytes()).map_err(err)?;
+    let stream = doc.add_stream(&data, Some(&info), false).map_err(err)?;
+    let mut ours = doc.new_dict().map_err(err)?;
+    ours.dict_put("LastModified", PdfObject::new_string(&pdf_date(std::time::SystemTime::now())).map_err(err)?).map_err(err)?;
+    ours.dict_put("Private", stream).map_err(err)?;
+    let mut catalog = doc.catalog().map_err(err)?;
+    let mut pieces = match catalog.get_dict("PieceInfo").map_err(err)? {
+        Some(p) if p.is_dict().map_err(err)? => p.copy_dict().map_err(err)?,
+        _ => doc.new_dict().map_err(err)?,
+    };
+    pieces.dict_put(PIECE_KEY, ours).map_err(err)?;
+    catalog.dict_put("PieceInfo", pieces).map_err(err)
+}
+
+/// `t` as a date in a PDF, in UTC.
+fn pdf_date(t: std::time::SystemTime) -> String {
+    let secs = t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    // From days since 1970 to the civil calendar, as Howard Hinnant's
+    // `civil_from_days`, in years from 1 March of year 0.
+    let (days, rest) = (secs / 86400 + 719_468, secs % 86400);
+    let (era, doe) = (days / 146_097, days % 146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let y = era * 400 + yoe + u64::from(m <= 2);
+    format!("D:{y:04}{m:02}{d:02}{:02}{:02}{:02}Z", rest / 3600, rest / 60 % 60, rest % 60)
 }
 
 /// Replaces everything in `file` after `at` by `tail`. The bytes before
@@ -658,18 +751,22 @@ fn write_tail(file: &mut File, at: usize, tail: &[u8]) -> io::Result<()> {
     file.sync_data()
 }
 
-/// Replaces the ViDF update of the file at `path` with one holding `annots`.
-/// With no annotations, the original file is restored exactly. Nothing is
+/// Replaces the ViDF update of the file at `path` with one holding `annots`,
+/// and `canvas` if given, rather than the canvas of the original part.
+/// With neither, the original file is restored exactly. Nothing is
 /// written if the file no longer matches `stamp`, which is then updated to
 /// what was written.
-pub fn save(path: &Path, base_len: usize, annots: &[Annot], stamp: &mut Stamp) -> Result<(), String> {
+pub fn save(path: &Path, base_len: usize, annots: &[Annot], canvas: Option<&[Item]>, stamp: &mut Stamp) -> Result<(), String> {
     let mut file = OpenOptions::new().read(true).write(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(err)?;
     if Stamp::of(&bytes) != *stamp || bytes.len() < base_len {
         return Err("another program changed the file since ViDF read it; reopen it to annotate".into());
     }
-    let tail = if annots.is_empty() { Vec::new() } else { with_annots(&bytes[..base_len], annots)?.split_off(base_len) };
+    let tail = match (annots, canvas) {
+        ([], None) => Vec::new(),
+        _ => with_annots(&bytes[..base_len], annots, canvas)?.split_off(base_len),
+    };
     if tail != bytes[base_len..] {
         if let Err(e) = write_tail(&mut file, base_len, &tail) {
             // Rather than leave half an update, go back to the original.
@@ -689,14 +786,22 @@ pub fn save(path: &Path, base_len: usize, annots: &[Annot], stamp: &mut Stamp) -
 }
 
 /// Removes the ViDF update of the file at `path`. Returns how many
-/// annotations were removed, and a warning if older ViDF annotations keep
-/// the file from being the original.
-pub fn clear(path: &Path) -> Result<(usize, Option<String>), String> {
+/// annotations were removed, whether a canvas was, and a warning if older
+/// ViDF annotations or an older canvas keep the file from being the
+/// original.
+pub fn clear(path: &Path) -> Result<(usize, bool, Option<String>), String> {
     let mut o = open(path)?;
-    if !o.annots.is_empty() {
-        save(path, o.base_len, &[], &mut o.stamp)?;
+    if !o.annots.is_empty() || o.own_canvas {
+        save(path, o.base_len, &[], None, &mut o.stamp)?;
     }
-    Ok((o.annots.len(), (o.stale > 0).then(|| stale_warning(o.stale))))
+    let mut warnings = Vec::new();
+    if o.stale > 0 {
+        warnings.push(stale_warning(o.stale));
+    }
+    if o.stale_canvas {
+        warnings.push("an older ViDF canvas stays: another program modified the file".into());
+    }
+    Ok((o.annots.len(), o.own_canvas, (!warnings.is_empty()).then(|| warnings.join("; "))))
 }
 
 #[cfg(test)]
@@ -754,7 +859,7 @@ mod tests {
             Annot { page: 0, color: [1.0, 0.89, 0.2], kind: AnnotKind::Highlight { quads: vec![quad] } },
             note("needs a citation"),
         ];
-        save(&path, opened.base_len, &annots, &mut opened.stamp).unwrap();
+        save(&path, opened.base_len, &annots, None, &mut opened.stamp).unwrap();
         drop(opened);
 
         let annotated = fs::read(&path).unwrap();
@@ -772,16 +877,16 @@ mod tests {
         }
 
         // Saving again replaces the update instead of stacking another one.
-        save(&path, reopened.base_len, &annots[..1], &mut reopened.stamp).unwrap();
+        save(&path, reopened.base_len, &annots[..1], None, &mut reopened.stamp).unwrap();
         let resaved = fs::read(&path).unwrap();
         assert!(resaved.len() < annotated.len());
         assert_eq!(open(&path).unwrap().annots.len(), 1);
 
         // Clearing restores the original bytes, and then has nothing to do.
-        assert_eq!(clear(&path).unwrap(), (1, None));
+        assert_eq!(clear(&path).unwrap(), (1, false, None));
         assert_eq!(fs::read(&path).unwrap(), original);
         let modified = fs::metadata(&path).unwrap().modified().unwrap();
-        assert_eq!(clear(&path).unwrap(), (0, None));
+        assert_eq!(clear(&path).unwrap(), (0, false, None));
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -806,7 +911,7 @@ mod tests {
         let Some((dir, path)) = scratch("non-ascii") else { return };
         let mut opened = open(&path).unwrap();
         let text = "café “quoted” – naïve";
-        save(&path, opened.base_len, &[note(text)], &mut opened.stamp).unwrap();
+        save(&path, opened.base_len, &[note(text)], None, &mut opened.stamp).unwrap();
         let shown = shown_lines(&path).concat();
         assert!(shown.contains(text), "{text:?} not drawn; got {:?}", &shown[shown.len().saturating_sub(80)..]);
         fs::remove_dir_all(&dir).unwrap();
@@ -835,7 +940,7 @@ mod tests {
         // Followed by another note, which must not make MuPDF draw the first again.
         // Kana makes the collection Japanese whatever the locale.
         let annots = [note("see 日本の and 한국어, ×😀"), note("next")];
-        let pdf = with_annots(&base, &annots).unwrap();
+        let pdf = with_annots(&base, &annots, None).unwrap();
         // ViDF reads the text back as it was written...
         let doc = PdfDocument::from_bytes(&pdf).unwrap();
         assert_eq!(own_update(&doc, &pdf).unwrap().1, annots);
@@ -853,7 +958,7 @@ mod tests {
     #[test]
     fn notes_refer_to_the_descriptors_of_their_fonts() {
         // As PDF requires of a CIDFont, its descriptor is an object of its own.
-        let pdf = with_annots(&classic_pdf(0), &[note("日本の")]).unwrap();
+        let pdf = with_annots(&classic_pdf(0), &[note("日本の")], None).unwrap();
         let doc = PdfDocument::from_bytes(&pdf).unwrap();
         let annot = doc.load_pdf_page(0).unwrap().annotations().next().unwrap();
         let (ap, _) = note_appearance(&annot.object()).unwrap();
@@ -865,7 +970,7 @@ mod tests {
     #[test]
     fn notes_draw_a_dot_for_hangul_korea1_lacks() {
         // A syllable, then one of old Hangul, in jamo that no collection has.
-        let pdf = with_annots(&classic_pdf(0), &[note("가 \u{1112}\u{119e}\u{11ab}")]).unwrap();
+        let pdf = with_annots(&classic_pdf(0), &[note("가 \u{1112}\u{119e}\u{11ab}")], None).unwrap();
         let notes = note_appearances(&pdf);
         assert!(notes[0].0.contains("/Korea1 9 Tf <ac00> Tj\n/Helv 9 Tf <20b7b7b7> Tj\n"), "{}", notes[0].0);
     }
@@ -874,7 +979,7 @@ mod tests {
     fn notes_write_letters_as_their_fonts_encode_them() {
         // A letter beyond the BMP in two UTF-16 units, and the delimiters
         // of strings as any other byte.
-        let pdf = with_annots(&classic_pdf(0), &[note("𠀋の (\\)")]).unwrap();
+        let pdf = with_annots(&classic_pdf(0), &[note("𠀋の (\\)")], None).unwrap();
         let notes = note_appearances(&pdf);
         assert!(notes[0].0.contains("/Japan1 9 Tf <d840dc0b306e> Tj\n/Helv 9 Tf <20285c29> Tj\n"), "{}", notes[0].0);
     }
@@ -906,7 +1011,7 @@ mod tests {
             }
             chars
         };
-        let (by_mupdf, by_own) = (with_annots(&base, &annots).unwrap(), annotate(&base, &annots, |_| true).unwrap());
+        let (by_mupdf, by_own) = (with_annots(&base, &annots, None).unwrap(), annotate(&base, &annots, None, |_| true).unwrap());
         // The same box and line under the text.
         let under = |pdf: &[u8]| -> Vec<String> {
             note_appearances(pdf).into_iter().map(|(s, _)| s[..s.find("BT\n").unwrap()].to_owned()).collect()
@@ -943,7 +1048,7 @@ mod tests {
         let width = natural_width("why?", 9.0).ceil();
         let kind = AnnotKind::Note { at: Vec2::new(200.0, 150.0), width, text: "why?".into(), size: 9.0, anchor: Some(anchor) };
         let annots = [Annot { page: 0, color: [0.8, 0.1, 0.1], kind }];
-        let out = with_annots(&base, &annots).unwrap();
+        let out = with_annots(&base, &annots, None).unwrap();
         let doc = PdfDocument::from_bytes(&out).unwrap();
         assert_eq!(own_update(&doc, &out).unwrap().1, annots);
         // Drawn by MuPDF as by other viewers, from the anchor to the note,
@@ -982,7 +1087,7 @@ mod tests {
         let (at, anchor, text) = (Vec2::new(110.5, 40.25), Vec2::new(30.5, 200.75), "why?");
         let width = natural_width(text, 9.0) + 0.3;
         let kind = AnnotKind::Note { at, width, text: text.into(), size: 9.0, anchor: Some(anchor) };
-        let out = with_annots(&turned_pdf(), &[Annot { page: 0, color: [0.8, 0.1, 0.1], kind }]).unwrap();
+        let out = with_annots(&turned_pdf(), &[Annot { page: 0, color: [0.8, 0.1, 0.1], kind }], None).unwrap();
         let doc = PdfDocument::from_bytes(&out).unwrap();
         let AnnotKind::Note { at: a, width: w, anchor: Some(p), .. } = own_update(&doc, &out).unwrap().1[0].kind else {
             panic!("no anchor read back");
@@ -1006,7 +1111,7 @@ mod tests {
         let text: Vec<char> = ('\u{20}'..=char::MAX).filter(|c| !c.is_control()).collect();
         for chunk in text.chunks(1 << 16) {
             let text: String = chunk.iter().collect();
-            if let Err(e) = with_annots(&base, &[note(&text)]) {
+            if let Err(e) = with_annots(&base, &[note(&text)], None) {
                 panic!("{e}: from {:?} to {:?}", chunk[0], chunk[chunk.len() - 1]);
             }
         }
@@ -1020,7 +1125,7 @@ mod tests {
         if let AnnotKind::Note { width, .. } = &mut narrow.kind {
             *width = natural_width("the second", 9.0).ceil();
         }
-        save(&path, opened.base_len, &[narrow.clone()], &mut opened.stamp).unwrap();
+        save(&path, opened.base_len, &[narrow.clone()], None, &mut opened.stamp).unwrap();
         let shown = shown_lines(&path);
         for line in ["first line", "and the", "second"] {
             assert!(shown.iter().any(|l| l == line), "{line:?} not drawn; got {:?}", &shown[shown.len() - 4..]);
@@ -1034,7 +1139,7 @@ mod tests {
     fn notes_fit_wide_letters() {
         let Some((dir, path)) = scratch("wide") else { return };
         let mut opened = open(&path).unwrap();
-        save(&path, opened.base_len, &[note("WWW MMM WWW MMM\nsecond line here")], &mut opened.stamp).unwrap();
+        save(&path, opened.base_len, &[note("WWW MMM WWW MMM\nsecond line here")], None, &mut opened.stamp).unwrap();
         // Neither wrapped nor clipped by the note's box.
         let shown = shown_lines(&path);
         for line in ["WWW MMM WWW MMM", "second line here"] {
@@ -1052,7 +1157,7 @@ mod tests {
         symlink(&path, &link).unwrap();
         fs::hard_link(&path, &hard).unwrap();
         let mut opened = open(&link).unwrap();
-        save(&link, opened.base_len, &[note("x")], &mut opened.stamp).unwrap();
+        save(&link, opened.base_len, &[note("x")], None, &mut opened.stamp).unwrap();
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         let meta = fs::metadata(&path).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
@@ -1060,7 +1165,7 @@ mod tests {
         assert_eq!(open(&hard).unwrap().annots.len(), 1);
         // A read-only file is left alone.
         fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
-        assert!(save(&path, opened.base_len, &[], &mut opened.stamp).is_err());
+        assert!(save(&path, opened.base_len, &[], None, &mut opened.stamp).is_err());
         assert_eq!(open(&path).unwrap().annots.len(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1083,7 +1188,7 @@ mod tests {
     fn keeps_updates_appended_by_other_programs() {
         let Some((dir, path)) = scratch("appended") else { return };
         let mut opened = open(&path).unwrap();
-        save(&path, opened.base_len, &[note("first")], &mut opened.stamp).unwrap();
+        save(&path, opened.base_len, &[note("first")], None, &mut opened.stamp).unwrap();
         drop(opened);
         annotate_elsewhere(&path);
         let theirs = fs::read(&path).unwrap();
@@ -1093,18 +1198,143 @@ mod tests {
         assert!(opened.annots.is_empty());
         assert_eq!(opened.base_len, theirs.len());
         assert!(opened.warning.is_some());
-        save(&path, opened.base_len, &[note("second")], &mut opened.stamp).unwrap();
+        save(&path, opened.base_len, &[note("second")], None, &mut opened.stamp).unwrap();
         drop(opened);
         assert_eq!(&fs::read(&path).unwrap()[..theirs.len()], &theirs[..]);
         let opened = open(&path).unwrap();
         assert_eq!(opened.annots, [note("second")]);
         drop(opened);
         // Clearing removes the new annotation but warns about the old one.
-        let (removed, warning) = clear(&path).unwrap();
+        let (removed, _, warning) = clear(&path).unwrap();
         assert_eq!(removed, 1);
         assert!(warning.is_some());
         assert_eq!(fs::read(&path).unwrap(), theirs);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn text_item(text: &str) -> Item {
+        Item::Text { at: Vec2::new(-20.0, 15.5), text: text.into(), size: 12.0, color: [0.1, 0.3, 0.8] }
+    }
+
+    /// The text of every page and the number of annotations on each, as
+    /// any viewer shows them.
+    fn shown_pages(path: &Path) -> Vec<(String, usize)> {
+        let doc = PdfDocument::open(path.to_str().unwrap()).unwrap();
+        (0..doc.page_count().unwrap())
+            .map(|i| {
+                let page = doc.load_pdf_page(i).unwrap();
+                let list = doc.load_page(i).unwrap().to_display_list(true).unwrap();
+                let text = list.to_text_page(TextPageFlags::empty()).unwrap();
+                let chars = text.blocks().flat_map(|b| b.lines().flat_map(|l| l.chars().filter_map(|c| c.char()).collect::<Vec<_>>()).collect::<Vec<_>>());
+                (chars.collect(), page.annotations().count())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_canvas_is_kept_where_other_viewers_ignore_it() {
+        let Some((dir, path)) = scratch("canvas") else { return };
+        let original = fs::read(&path).unwrap();
+        let shown = shown_pages(&path);
+        let mut opened = open(&path).unwrap();
+        assert_eq!(opened.canvas, Ok(vec![]));
+        let items = vec![text_item("first\nline"), text_item("日本語")];
+        save(&path, opened.base_len, &[], Some(&items), &mut opened.stamp).unwrap();
+        drop(opened);
+
+        // An update of ViDF's own, which nothing shows on any page.
+        let written = fs::read(&path).unwrap();
+        assert_eq!(&written[..original.len()], &original[..]);
+        assert_eq!(shown_pages(&path), shown);
+        let mut opened = open(&path).unwrap();
+        assert_eq!((opened.base_len, opened.own_canvas), (original.len(), true));
+        assert_eq!((opened.canvas.clone(), opened.base_canvas.clone()), (Ok(items.clone()), Ok(vec![])));
+
+        // With annotations, and kept as it was, the canvas goes too.
+        save(&path, opened.base_len, &[note("x")], Some(&items), &mut opened.stamp).unwrap();
+        let reopened = open(&path).unwrap();
+        assert_eq!((reopened.annots.len(), &reopened.canvas), (1, &Ok(items.clone())));
+        drop(reopened);
+        // Not written, the canvas is the original's again: none.
+        save(&path, opened.base_len, &[note("x")], None, &mut opened.stamp).unwrap();
+        assert_eq!(open(&path).unwrap().canvas, Ok(vec![]));
+        save(&path, opened.base_len, &[], Some(&items), &mut opened.stamp).unwrap();
+        drop(opened);
+        assert_eq!(clear(&path).unwrap(), (0, true, None));
+        assert_eq!(fs::read(&path).unwrap(), original);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_canvas_keeps_the_private_data_of_other_programs() {
+        let doc = PdfDocument::from_bytes(&classic_pdf(0)).unwrap();
+        let theirs = doc.new_object_from_str("<< /LastModified (D:20200101000000Z) /Private 42 >>").unwrap();
+        let mut pieces = doc.new_dict().unwrap();
+        pieces.dict_put("Other", theirs).unwrap();
+        doc.catalog().unwrap().dict_put("PieceInfo", pieces).unwrap();
+        let tmp = TempFile::new().unwrap();
+        doc.save_with_options(tmp.0.to_str().unwrap(), PdfWriteOptions::default()).unwrap();
+        let base = fs::read(&tmp.0).unwrap();
+
+        let out = with_annots(&base, &[], Some(&[text_item("ours")])).unwrap();
+        let doc = PdfDocument::from_bytes(&out).unwrap();
+        let pieces = doc.catalog().unwrap().get_dict("PieceInfo").unwrap().unwrap();
+        let other = pieces.get_dict("Other").unwrap().unwrap().get_dict("Private").unwrap().unwrap();
+        assert_eq!(other.as_int().unwrap(), 42);
+        let ours = pieces.get_dict(PIECE_KEY).unwrap().unwrap();
+        let date = ours.get_dict("LastModified").unwrap().unwrap().as_string().unwrap();
+        assert!(date.starts_with("D:20") && date.ends_with('Z') && date.len() == 17, "{date}");
+        assert_eq!(read_canvas(&doc), Ok(vec![text_item("ours")]));
+    }
+
+    #[test]
+    fn an_older_canvas_stays_on_the_canvas_and_is_written_over() {
+        let Some((dir, path)) = scratch("older-canvas") else { return };
+        let mut opened = open(&path).unwrap();
+        save(&path, opened.base_len, &[], Some(&[text_item("old")]), &mut opened.stamp).unwrap();
+        drop(opened);
+        annotate_elsewhere(&path);
+        let theirs = fs::read(&path).unwrap();
+
+        // Part of the other program's revision now, it is still shown, and
+        // is the canvas until written over.
+        let mut opened = open(&path).unwrap();
+        assert_eq!(opened.base_len, theirs.len());
+        assert_eq!((opened.canvas.clone(), opened.base_canvas.clone()), (Ok(vec![text_item("old")]), Ok(vec![text_item("old")])));
+        assert!(opened.stale_canvas && !opened.own_canvas);
+        save(&path, opened.base_len, &[], Some(&[]), &mut opened.stamp).unwrap();
+        drop(opened);
+        assert_eq!(open(&path).unwrap().canvas, Ok(vec![]));
+        // Clearing takes ViDF's update, and says the older one stays.
+        let (removed, canvas, warning) = clear(&path).unwrap();
+        assert_eq!((removed, canvas), (0, true));
+        assert!(warning.is_some_and(|w| w.contains("canvas")));
+        assert_eq!(fs::read(&path).unwrap(), theirs);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_canvas_that_cannot_be_read_is_reported() {
+        let doc = PdfDocument::from_bytes(&with_annots(&classic_pdf(0), &[], Some(&[text_item("x")])).unwrap()).unwrap();
+        let mut stream = canvas_stream(&doc).unwrap().unwrap();
+        stream.write_stream_string("ViDF canvas 9\n").unwrap();
+        let tmp = TempFile::new().unwrap();
+        let mut opts = PdfWriteOptions::default();
+        opts.set_incremental(true);
+        doc.save_with_options(tmp.0.to_str().unwrap(), opts).unwrap();
+        let opened = open(&tmp.0).unwrap();
+        assert!(opened.canvas.is_err());
+        assert!(opened.warning.is_some_and(|w| w.contains("canvas cannot be read")));
+    }
+
+    #[test]
+    fn dates_are_written_as_pdf_dates_in_utc() {
+        let at = |secs| pdf_date(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs));
+        assert_eq!(at(1_793_232_000 + 3600 * 13 + 61), "D:20261029130101Z");
+        assert_eq!(at(951_782_400), "D:20000229000000Z");
+        assert_eq!(at(0), "D:19700101000000Z");
+        assert_eq!(at(4_102_444_799), "D:20991231235959Z");
+        assert_eq!(at(4_107_542_399), "D:21000228235959Z");
     }
 
     #[test]
@@ -1118,7 +1348,7 @@ mod tests {
             at.y += 30.0 * i as f32;
             n
         }).collect();
-        save(&path, opened.base_len, &notes, &mut opened.stamp).unwrap();
+        save(&path, opened.base_len, &notes, None, &mut opened.stamp).unwrap();
         drop(opened);
         annotate_elsewhere(&path);
 
@@ -1147,8 +1377,8 @@ mod tests {
         let mut opened = open(&path).unwrap();
         annotate_elsewhere(&path);
         let theirs = fs::read(&path).unwrap();
-        assert!(save(&path, opened.base_len, &[note("x")], &mut opened.stamp).is_err());
-        assert!(save(&path, opened.base_len, &[], &mut opened.stamp).is_err());
+        assert!(save(&path, opened.base_len, &[note("x")], None, &mut opened.stamp).is_err());
+        assert!(save(&path, opened.base_len, &[], None, &mut opened.stamp).is_err());
         assert_eq!(fs::read(&path).unwrap(), theirs);
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1193,7 +1423,7 @@ mod tests {
             fs::write(&path, classic_pdf(skew)).unwrap();
             let mut opened = open(&path).unwrap();
             assert_eq!(opened.warning.is_none(), ok);
-            assert_eq!(save(&path, opened.base_len, &[note("x")], &mut opened.stamp).is_ok(), ok);
+            assert_eq!(save(&path, opened.base_len, &[note("x")], None, &mut opened.stamp).is_ok(), ok);
             if !ok {
                 assert_eq!(fs::read(&path).unwrap(), classic_pdf(skew));
             }
@@ -1215,10 +1445,10 @@ mod tests {
         fs::write(&path, &original).unwrap();
         let mut opened = open(&path).unwrap();
         assert!(opened.warning.is_none());
-        save(&path, opened.base_len, &[note("x")], &mut opened.stamp).unwrap();
+        save(&path, opened.base_len, &[note("x")], None, &mut opened.stamp).unwrap();
         let opened = open(&path).unwrap();
         assert_eq!((opened.base_len, opened.annots.len()), (original.len(), 1));
-        assert_eq!(clear(&path).unwrap(), (1, None));
+        assert_eq!(clear(&path).unwrap(), (1, false, None));
         assert_eq!(fs::read(&path).unwrap(), original);
         fs::remove_dir_all(&dir).unwrap();
     }

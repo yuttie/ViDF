@@ -161,6 +161,7 @@ pub struct Editor {
     /// What is put on the canvas, which windows share as they share the
     /// annotations.
     pub canvas: Vec<Item>,
+    saved_canvas: Vec<Item>,
     /// The annotations and the canvas before and after each change.
     undo: Vec<(Vec<Annot>, Vec<Item>)>,
     redo: Vec<(Vec<Annot>, Vec<Item>)>,
@@ -265,7 +266,7 @@ impl Default for Mode {
 }
 
 impl Editor {
-    pub fn open(&mut self, pages: Vec<PageInfo>, annots: Vec<Annot>, viewport: Vec2) {
+    pub fn open(&mut self, pages: Vec<PageInfo>, annots: Vec<Annot>, canvas: Vec<Item>, viewport: Vec2) {
         self.text.pages = vec![None; pages.len()];
         self.text.hidden.clear();
         self.view = View::new(pages, viewport);
@@ -275,6 +276,8 @@ impl Editor {
         (self.windows, self.split, self.current, self.previous) = (Vec::new(), Split::default(), 0, None);
         self.saved = annots.clone();
         self.annots = annots;
+        self.saved_canvas = canvas.clone();
+        self.canvas = canvas;
         self.changed();
     }
 
@@ -314,7 +317,7 @@ impl Editor {
     }
 
     pub fn dirty(&self) -> bool {
-        self.annots != self.saved
+        self.annots != self.saved || self.canvas != self.saved_canvas
     }
 
     /// Whether the window may close when asked by something other than a
@@ -326,11 +329,11 @@ impl Editor {
         !self.dirty()
     }
 
-    /// Takes the outcome of an `Effect::Save`: the annotations written,
-    /// which may differ from the current ones by now.
-    pub fn saved(&mut self, result: Result<Vec<Annot>, String>) -> Vec<Effect> {
+    /// Takes the outcome of an `Effect::Save`: the annotations and the
+    /// canvas written, which may differ from the current ones by now.
+    pub fn saved(&mut self, result: Result<(Vec<Annot>, Vec<Item>), String>) -> Vec<Effect> {
         let quit = std::mem::take(&mut self.quit_after_save);
-        let written = match result {
+        let (written, canvas) = match result {
             Ok(written) => written,
             Err(e) => {
                 self.fail(format!("write failed: {e}"));
@@ -338,12 +341,16 @@ impl Editor {
             }
         };
         let n = written.len();
-        self.message = if n == 0 {
-            "written: original PDF restored".into()
-        } else {
-            format!("written: {n} annotation{}", if n == 1 { "" } else { "s" })
+        self.message = match (n, canvas.is_empty()) {
+            (0, true) => "written: original PDF restored".into(),
+            (0, false) => "written: the canvas".into(),
+            _ => {
+                let canvas = if canvas.is_empty() { "" } else { " and the canvas" };
+                format!("written: {n} annotation{}{canvas}", if n == 1 { "" } else { "s" })
+            }
         };
         self.saved = written;
+        self.saved_canvas = canvas;
         if !quit {
             Vec::new()
         } else if self.dirty() {
@@ -2410,7 +2417,7 @@ mod tests {
     pub(super) fn editor_pages(text: &[bool]) -> Editor {
         let mut e = Editor::default();
         let page = PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-        e.open(vec![page; text.len()], vec![], Vec2::new(624.0, 400.0));
+        e.open(vec![page; text.len()], vec![], Vec::new(), Vec2::new(624.0, 400.0));
         for (p, &has_text) in text.iter().enumerate() {
             e.set_text(p, if has_text { sample_text() } else { PageText::default() });
         }
@@ -2425,7 +2432,7 @@ mod tests {
     fn editor_with(lines: &[(&str, f32, f32)]) -> Editor {
         let mut e = Editor::default();
         let page = PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-        e.open(vec![page], vec![], Vec2::new(624.0, 400.0));
+        e.open(vec![page], vec![], Vec::new(), Vec2::new(624.0, 400.0));
         e.set_text(0, text_with(lines));
         e
     }
@@ -2729,7 +2736,7 @@ mod tests {
     fn jumps_keep_the_first_letter_of_a_label_as_text_is_read() {
         let mut e = Editor::default();
         let page = PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-        e.open(vec![page; 2], vec![], Vec2::new(624.0, 400.0));
+        e.open(vec![page; 2], vec![], Vec::new(), Vec2::new(624.0, 400.0));
         e.set_text(0, text_with(&[(&"x ".repeat(40), 20.0, 100.0)]));
         keys(&mut e, ":zoom 40\nsx");
         let (label, at) = e.jump.targets.iter().map(|t| (t.0.clone(), t.1)).find(|t| t.0.len() == 2).unwrap();
@@ -2824,7 +2831,7 @@ mod tests {
         assert_eq!(e.refused, before + 2);
         e.saved(Err("disk full".into()));
         assert_eq!(e.refused, before + 3);
-        e.saved(Ok(e.annots.clone()));
+        e.saved(Ok((e.annots.clone(), e.canvas.clone())));
         assert_eq!(e.refused, before + 3);
     }
 
@@ -2966,7 +2973,7 @@ mod tests {
         // cursor is read.
         let mut e = Editor::default();
         let page = PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-        e.open(vec![page; 4], vec![], Vec2::new(624.0, 400.0));
+        e.open(vec![page; 4], vec![], Vec::new(), Vec2::new(624.0, 400.0));
         e.set_text(0, sample_text());
         e.set_text(1, sample_text());
         keys(&mut e, "J:layout 1 | 3-\n");
@@ -3690,7 +3697,7 @@ mod tests {
         for (text, at) in [(true, Pos { page: 2, idx: 0 }), (false, Pos { page: 1, idx: 28 })] {
             let mut e = Editor::default();
             let page = PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-            e.open(vec![page; 3], vec![], Vec2::new(624.0, 400.0));
+            e.open(vec![page; 3], vec![], Vec::new(), Vec2::new(624.0, 400.0));
             e.view.place(e.view.page_top(2), 0.0);
             e.set_text(0, PageText::default());
             e.set_text(1, sample_text());
@@ -3808,11 +3815,11 @@ mod tests {
         assert_eq!(keys(&mut e, "ZZ"), vec![Effect::Save]);
         let written = e.annots.clone();
         keys(&mut e, "w\"ri\nhi\x1b");
-        assert!(e.saved(Ok(written)).is_empty());
+        assert!(e.saved(Ok((written, Vec::new()))).is_empty());
         assert!(e.dirty());
         assert!(keys(&mut e, ":q\n").is_empty());
         assert_eq!(keys(&mut e, ":wq\n"), vec![Effect::Save]);
-        assert_eq!(e.saved(Ok(e.annots.clone())), vec![Effect::Quit]);
+        assert_eq!(e.saved(Ok((e.annots.clone(), e.canvas.clone()))), vec![Effect::Quit]);
         assert!(!e.dirty());
     }
 
@@ -4424,7 +4431,7 @@ mod tests {
         keys(&mut e, "ves:sp\n");
         assert_eq!(keys(&mut e, "ZZ"), [Effect::Save]);
         assert_eq!(e.window_count(), 1);
-        e.saved(Ok(e.annots.clone()));
+        e.saved(Ok((e.annots.clone(), e.canvas.clone())));
         keys(&mut e, ":vs\n");
         assert!(keys(&mut e, ":x\n").is_empty());
         assert_eq!(keys(&mut e, ":vs\n:xa\n"), [Effect::Quit]);
