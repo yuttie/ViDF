@@ -271,8 +271,9 @@ impl Editor {
         self.text.hidden.clear();
         self.view = View::new(pages, viewport);
         // At the zoom of the pages, so that what is clipped from them is
-        // the size it was.
-        (self.on_canvas, self.canvas_view, self.canvas_cursor) = (false, View::canvas(viewport, self.view.zoom), Vec2::ZERO);
+        // the size it was, and the cursor as far in as it is kept.
+        let canvas_view = View::canvas(viewport, self.view.zoom, SCROLL_OFF);
+        (self.on_canvas, self.canvas_view, self.canvas_cursor) = (false, canvas_view, Vec2::ZERO);
         (self.windows, self.split, self.current, self.previous) = (Vec::new(), Split::default(), 0, None);
         self.saved = annots.clone();
         self.annots = annots;

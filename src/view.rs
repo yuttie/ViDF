@@ -57,10 +57,11 @@ impl View {
     }
 
     /// A view of the canvas, which has no pages to keep it to, at `zoom`,
-    /// with the canvas's origin at the top left, in from the corner.
-    pub fn canvas(size: Vec2, zoom: f32) -> Self {
+    /// with the canvas's origin at the top left, `inset` canvas units in
+    /// from the corner.
+    pub fn canvas(size: Vec2, zoom: f32, inset: f32) -> Self {
         let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
-        let center = Vec2::new(size.x / 2.0, -size.y / 2.0) - Vec2::new(PAGE_GAP, -PAGE_GAP) * zoom;
+        let center = Vec2::new(size.x / 2.0, -size.y / 2.0) - Vec2::new(inset, -inset) * zoom;
         View { zoom, center, size, ..Default::default() }
     }
 

@@ -67,14 +67,18 @@ impl Editor {
         self.follow_canvas_cursor();
     }
 
-    /// Keeps the cursor on screen in a window of `size`, as it is in a
-    /// window of pages, if it was on screen.
+    /// Gives the canvas a window of `size`, keeping what is at the top
+    /// left of it there, and the cursor on screen if it was, as in a
+    /// window of pages.
     pub(super) fn resize_canvas(&mut self, size: Vec2) {
-        if self.canvas_view.size == size {
+        let v = &mut self.canvas_view;
+        if v.size == size {
             return;
         }
-        let shown = self.canvas_view.viewport().contains(self.canvas_cursor_world().center());
-        self.canvas_view.size = size;
+        let shown = v.viewport().contains(self.canvas_cursor_world().center());
+        let v = &mut self.canvas_view;
+        v.center += (size - v.size) / 2.0 * Vec2::new(1.0, -1.0);
+        v.size = size;
         if shown {
             self.follow_canvas_cursor();
         }
@@ -727,5 +731,23 @@ mod tests {
         keys(&mut e, "gcvs");
         e.saved(Ok((e.annots.clone(), e.canvas.clone())));
         assert_eq!(e.message, "written: 1 annotation and the canvas");
+    }
+
+    #[test]
+    fn windows_resized_keep_the_top_left_of_the_canvas() {
+        let mut e = on_canvas();
+        let corner = |e: &Editor| {
+            let vp = e.canvas_view.viewport();
+            e.canvas_view.canvas_at(Vec2::new(vp.min.x, vp.max.y))
+        };
+        let before = corner(&e);
+        e.resize_window(0, Vec2::new(1600.0, 976.0));
+        assert!((corner(&e) - before).length() < 1e-3);
+        e.resize_window(0, Vec2::new(400.0, 300.0));
+        assert!((corner(&e) - before).length() < 1e-3);
+        // And the cursor stays on screen as it moves away from the corner.
+        let center = e.canvas_view.center;
+        keys(&mut e, "lj");
+        assert_eq!(e.canvas_view.center, center);
     }
 }
