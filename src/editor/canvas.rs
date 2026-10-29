@@ -552,6 +552,9 @@ impl Editor {
     /// left first, and it does nothing in other modes, as on the command
     /// line.
     pub fn press(&mut self, i: usize, tool: Tool, at: Vec2) -> bool {
+        if !self.window_on_canvas(i) {
+            return false;
+        }
         match self.mode {
             Mode::Insert => self.finish_insert(),
             Mode::Move => self.finish_move(),
@@ -559,9 +562,6 @@ impl Editor {
             _ => return false,
         }
         self.go_to_window(i);
-        if !self.on_canvas {
-            return false;
-        }
         (self.pending, self.count) = (String::new(), None);
         self.message.clear();
         let pointer = Rect::from_center_size(at, Vec2::splat(ERASER_REACH / self.canvas_view.zoom));
@@ -1102,10 +1102,18 @@ mod tests {
         keys(&mut e, ":");
         assert!(!stroke(&mut e, other, Tool::Pen, &[(0.0, 0.0)]));
         assert_eq!(e.mode, Mode::Command);
-        // Nor on a window of pages.
+        // Nor on a window of pages, which it leaves alone.
         keys(&mut e, "\x1bgc");
         let current = e.current_window();
         assert!(!stroke(&mut e, current, Tool::Pen, &[(0.0, 0.0)]));
+        keys(&mut e, "gc");
+        e.key(Key::Ctrl('w'));
+        keys(&mut e, "wgc");
+        let pages = e.current_window();
+        e.key(Key::Ctrl('w'));
+        keys(&mut e, "w");
+        assert!(!stroke(&mut e, pages, Tool::Pen, &[(0.0, 0.0)]));
+        assert_ne!(e.current_window(), pages);
     }
 
     #[test]
