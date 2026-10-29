@@ -2371,11 +2371,16 @@ mod e2e {
             && !v.shake.moving();
         script.frames += 1;
         match script.stage {
-            0 if settled => {
-                let keys = std::mem::take(&mut script.keys);
-                script.stage = 1;
+            // Keys up to a drag, and from it in a frame after, as it finds
+            // the windows where they were drawn last.
+            0 if settled || script.frames > 1 && matches!(script.keys.first(), Some(Step::Drag(..))) => {
                 script.frames = 0;
-                for step in keys {
+                let drag = script.keys.iter().skip(1).position(|s| matches!(s, Step::Drag(..)));
+                let steps: Vec<Step> = script.keys.drain(..drag.map_or(script.keys.len(), |d| d + 1)).collect();
+                if script.keys.is_empty() {
+                    script.stage = 1;
+                }
+                for step in steps {
                     match step {
                         Step::Key(k) => v.press(ctx, k),
                         Step::Drag(tool, points) => {
