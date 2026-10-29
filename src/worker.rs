@@ -10,14 +10,38 @@ use eframe::egui::{Color32, ColorImage};
 
 use crate::annot::Annot;
 use crate::canvas::Item;
+use crate::geom::Rect;
 use crate::pdf::{self, PageInfo};
 use crate::text::PageText;
+
+/// What a clip on the canvas is rendered for: an area of a page, in its
+/// points, shown at a scale of the canvas. Clips alike share a render.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ClipKey {
+    pub page: usize,
+    rect: [u32; 4],
+    scale: u32,
+}
+
+impl ClipKey {
+    pub fn new(page: usize, rect: Rect, scale: f32) -> ClipKey {
+        let rect = [rect.min.x, rect.min.y, rect.max.x, rect.max.y].map(f32::to_bits);
+        ClipKey { page, rect, scale: scale.to_bits() }
+    }
+
+    pub fn rect(&self) -> Rect {
+        let [x0, y0, x1, y1] = self.rect.map(f32::from_bits);
+        Rect { min: crate::geom::Vec2::new(x0, y0), max: crate::geom::Vec2::new(x1, y1) }
+    }
+}
 
 /// Renders are asked for by window, each rendering pages at its own zoom.
 pub enum Request {
     Render { window: u64, page: usize, scale: f32 },
     /// Stops rendering `page` for `window` if a request for it is still queued.
     Cancel { window: u64, page: usize },
+    /// A clip on the canvas, for `window`, at `scale` pixels a point.
+    RenderClip { window: u64, clip: ClipKey, scale: f32 },
     Save { annots: Vec<Annot>, canvas: Vec<Item> },
 }
 
@@ -26,6 +50,7 @@ pub enum Response {
     Text { page: usize, text: PageText },
     /// Built here rather than on the UI thread, which only uploads it.
     Rendered { window: u64, page: usize, scale: f32, image: ColorImage },
+    RenderedClip { window: u64, clip: ClipKey, scale: f32, image: ColorImage },
     /// The annotations and the canvas written.
     Saved(Result<(Vec<Annot>, Vec<Item>), String>),
     Failed(String),
@@ -81,10 +106,11 @@ fn run(path: PathBuf, rx: Receiver<Request>, send: impl Fn(Response) -> bool) {
         return;
     }
     let mut renders: VecDeque<(u64, usize, f32)> = VecDeque::new();
+    let mut clips: VecDeque<(u64, ClipKey, f32)> = VecDeque::new();
     loop {
         // Block only when there is nothing left to do in the background.
         let mut incoming = Vec::new();
-        if renders.is_empty() && texts.is_empty() {
+        if renders.is_empty() && clips.is_empty() && texts.is_empty() {
             match rx.recv() {
                 Ok(r) => incoming.push(r),
                 Err(_) => return,
@@ -99,6 +125,11 @@ fn run(path: PathBuf, rx: Receiver<Request>, send: impl Fn(Response) -> bool) {
                     renders.push_back((window, page, scale));
                 }
                 Request::Cancel { window, page } => renders.retain(|r| (r.0, r.1) != (window, page)),
+                // As for pages, only the latest scale matters.
+                Request::RenderClip { window, clip, scale } => {
+                    clips.retain(|c| (c.0, c.1) != (window, clip));
+                    clips.push_back((window, clip, scale));
+                }
                 Request::Save { annots, canvas } => {
                     let result = match &unreadable {
                         Some(e) => Err(format!("the canvas cannot be read ({e}), so ViDF writes nothing over it")),
@@ -120,6 +151,14 @@ fn run(path: PathBuf, rx: Receiver<Request>, send: impl Fn(Response) -> bool) {
                     Response::Rendered { window, page, scale, image }
                 }
                 Err(e) => Response::Failed(format!("page {}: {e}", page + 1)),
+            }
+        } else if let Some((window, clip, scale)) = clips.pop_front() {
+            match pdf::render_area(&doc, clip.page, clip.rect(), scale, |[r, g, b]| Color32::from_rgb(r, g, b)) {
+                Ok((w, h, pixels)) => {
+                    let image = ColorImage::new([w as usize, h as usize], pixels);
+                    Response::RenderedClip { window, clip, scale, image }
+                }
+                Err(e) => Response::Failed(format!("clip of page {}: {e}", clip.page + 1)),
             }
         } else if let Some(page) = texts.pop_front() {
             // A page whose text cannot be read is still viewable.

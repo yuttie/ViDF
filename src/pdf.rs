@@ -309,6 +309,32 @@ pub fn render<P>(
     Ok((w as u32, h as u32, out))
 }
 
+/// Renders the area `rect` of `page`, in its points, at `scale` pixels a
+/// point, as `render` renders all of it: from its top-left corner, as many
+/// whole pixels as cover it.
+pub fn render_area<P>(
+    doc: &PdfDocument,
+    page: usize,
+    rect: crate::geom::Rect,
+    scale: f32,
+    pixel: impl Fn([u8; 3]) -> P,
+) -> Result<(u32, u32, Vec<P>), String> {
+    let p = doc.load_page(page as i32).map_err(err)?;
+    let size = (rect.size() * scale).ceil().max(Vec2::ONE);
+    let mut pix = mupdf::Pixmap::new(&Colorspace::device_rgb(), 0, 0, size.x as i32, size.y as i32, false).map_err(err)?;
+    pix.clear_with(255).map_err(err)?;
+    let mut ctm = Matrix::new_scale(scale, scale);
+    ctm.pre_translate(-rect.min.x, -rect.min.y);
+    p.run(&mupdf::Device::from_pixmap(&pix).map_err(err)?, &ctm).map_err(err)?;
+    let (w, h, n) = (pix.width() as usize, pix.height() as usize, pix.n() as usize);
+    let stride = pix.stride() as usize;
+    let mut out = Vec::with_capacity(w * h);
+    for row in pix.samples().chunks(stride).take(h) {
+        out.extend(row[..w * n].chunks_exact(n).map(|px| pixel([px[0], px[1], px[2]])));
+    }
+    Ok((w as u32, h as u32, out))
+}
+
 pub fn extract_text(doc: &PdfDocument, page: usize) -> Result<PageText, String> {
     let p = doc.load_page(page as i32).map_err(err)?;
     let tp = p.to_text_page(TextPageFlags::empty()).map_err(err)?;
@@ -1325,6 +1351,25 @@ mod tests {
         let opened = open(&tmp.0).unwrap();
         assert!(opened.canvas.is_err());
         assert!(opened.warning.is_some_and(|w| w.contains("canvas cannot be read")));
+    }
+
+    #[test]
+    fn areas_render_as_the_page_does_there() {
+        let doc = PdfDocument::from_bytes(&classic_pdf(0)).unwrap();
+        let (w, _, page) = render(&doc, 0, 2.0, |p| p).unwrap();
+        let rect = crate::geom::Rect { min: Vec2::new(10.25, 20.0), max: Vec2::new(60.0, 45.5) };
+        let (aw, ah, area) = render_area(&doc, 0, rect, 2.0, |p| p).unwrap();
+        // Whole pixels from the corner, as many as cover the area.
+        assert_eq!((aw, ah), (100, 51));
+        // Where the corner is on whole pixels, the same pixels.
+        let rect = crate::geom::Rect { min: Vec2::new(10.0, 20.0), max: Vec2::new(60.0, 45.0) };
+        let (aw, ah, area2) = render_area(&doc, 0, rect, 2.0, |p| p).unwrap();
+        for y in 0..ah as usize {
+            for x in 0..aw as usize {
+                assert_eq!(area2[y * aw as usize + x], page[(40 + y) * w as usize + 20 + x], "{x} {y}");
+            }
+        }
+        assert!(area.iter().any(|p| *p != [255; 3]) || area2.iter().all(|p| *p == [255; 3]));
     }
 
     #[test]

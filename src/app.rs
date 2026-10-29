@@ -21,7 +21,8 @@ use crate::geom::{Rect, Vec2};
 use crate::view::View;
 use crate::multiply::{self, Highlights};
 use crate::view::{Blink, CursorTrail, Drawn, Glide, PageGlide, Shake};
-use crate::worker::{self, Request, Response, Waker, Worker};
+use crate::canvas::Item;
+use crate::worker::{self, ClipKey, Request, Response, Waker, Worker};
 
 // Compiles only if the egui-winit that ViDF depends on for the clipboard
 // is eframe's. Another version would get the feature instead, and ViDF
@@ -102,6 +103,8 @@ struct Pane {
     /// on it, kept apart from the pages' as the canvas is elsewhere.
     canvas_glide: Glide,
     canvas_cursor: CursorTrail,
+    /// The clips the canvas shows, rendered at its zoom.
+    clips: std::collections::HashMap<ClipKey, PageTexture>,
 }
 
 impl Pane {
@@ -382,7 +385,9 @@ fn blur_times(drawn: Drawn, trail: Drawn, n: usize) -> Vec<(Drawn, f32)> {
 /// Draws `shapes`, their text laid out for `zoom`, each blurred along
 /// `overlay_times`, or highlights along `highlight_times`; `place` puts
 /// a point of a page on the screen as the viewport is drawn at a time
-/// along the blur.
+/// along the blur, and `image` gives the texture of a clip of a page and
+/// the pixels a point it is rendered at, if it is.
+#[allow(clippy::too_many_arguments)]
 fn draw_shapes(
     painter: &egui::Painter,
     mut shapes: Vec<Shape>,
@@ -390,6 +395,7 @@ fn draw_shapes(
     overlay_times: &[(Drawn, f32)],
     highlight_times: &[(Drawn, f32)],
     place: impl Fn(Drawn, f32, usize, Vec2) -> Pos2,
+    image: impl Fn(ClipKey) -> Option<(egui::TextureId, [usize; 2], f32)>,
 ) {
     shapes.sort_by(|a, b| a.z().total_cmp(&b.z()));
     // Highlights next to each other in drawing order are drawn at once.
@@ -448,6 +454,20 @@ fn draw_shapes(
                 }
                 Shape::Line { page, from, to, color: c, .. } => {
                     painter.line_segment([to_page(*page, *from), to_page(*page, *to)], Stroke::new(LINE_WIDTH, fade(*c)));
+                }
+                Shape::Image { page, of, source, scale, rect, .. } => {
+                    let r = egui::Rect::from_two_pos(to_page(*page, rect.min), to_page(*page, rect.max));
+                    let tint = Color32::WHITE.gamma_multiply(blur_alpha(1.0, k, times.len()));
+                    let Some((tex, size, rendered)) = image(ClipKey::new(*of, *source, *scale)) else {
+                        painter.rect_filled(r, 0.0, tint);
+                        continue;
+                    };
+                    // The pixels that cover the area, of those rendered.
+                    let px = source.size() * rendered;
+                    let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(px.x / size[0] as f32, px.y / size[1] as f32));
+                    let ppp = painter.pixels_per_point();
+                    let at = page_image_rect(r, [px.x.round() as usize, px.y.round() as usize], rendered, r.width() * ppp / source.width(), ppp);
+                    painter.image(tex, at, uv, tint);
                 }
                 Shape::Path { page, points, width, color: c, .. } => {
                     let width = width * zoom * d.scale;
@@ -646,6 +666,37 @@ fn request_pane_renders(
     took
 }
 
+/// Asks for the clips that window `i`'s canvas shows or soon may to be
+/// rendered for `pane` at its zoom, as `request_pane_renders` asks for
+/// pages, and frees those far off or gone.
+fn request_clip_renders(worker: &Worker, ed: &Editor, i: usize, pane: &mut Pane, dpr: f32) {
+    let view = ed.window_canvas_view(i);
+    let vp = view.viewport();
+    let near = Rect::from_center_size(vp.center(), vp.size() * 3.0);
+    let far = Rect::from_center_size(vp.center(), vp.size() * Vec2::new(4.0, 5.0));
+    let mut kept = std::collections::HashSet::new();
+    for it in &ed.canvas {
+        let Item::Clip { page, rect, scale, .. } = it else { continue };
+        let b = it.bounds();
+        let r = Rect::from_corners(view.canvas_to_world(b.min), view.canvas_to_world(b.max));
+        let overlaps = |a: Rect| r.max.cmpge(a.min).all() && r.min.cmple(a.max).all();
+        let key = ClipKey::new(*page, *rect, *scale);
+        if overlaps(near) {
+            let wanted = (view.zoom * scale * dpr).min(MAX_TEXTURE / rect.size().max_element().max(1.0));
+            let close = |s: Option<f32>| s.is_some_and(|s| (s / wanted - 1.0).abs() < 0.01);
+            let t = pane.clips.entry(key).or_default();
+            if !close(t.shown.as_ref().map(|s| s.1)) && !close(t.requested) {
+                let _ = worker.tx.send(Request::RenderClip { window: pane.id, clip: key, scale: wanted });
+                t.requested = Some(wanted);
+            }
+        }
+        if overlaps(far) {
+            kept.insert(key);
+        }
+    }
+    pane.clips.retain(|key, _| kept.contains(key));
+}
+
 fn color(c: [f32; 4]) -> Color32 {
     let [r, g, b, a] = c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
     Color32::from_rgba_unmultiplied(r, g, b, a)
@@ -691,6 +742,15 @@ impl Viewer {
                             }
                         }
                         pt.shown = Some((tex.clone(), scale));
+                    }
+                }
+                Response::RenderedClip { window, clip, scale, image } => {
+                    let Some(t) = self.panes.iter_mut().find(|p| p.id == window).and_then(|p| p.clips.get_mut(&clip)) else {
+                        continue;
+                    };
+                    if t.requested == Some(scale) {
+                        t.requested = None;
+                        t.shown = Some((ctx.load_texture(format!("clip-{}", clip.page), image, TextureOptions::LINEAR), scale));
                     }
                 }
                 Response::Saved(result) => {
@@ -909,7 +969,11 @@ impl Viewer {
         let current = self.ed.current_window();
         let order = std::iter::once(current).chain((0..self.panes.len()).filter(|&i| i != current));
         let mut took = false;
-        for i in order.filter(|&i| !self.ed.window_on_canvas(i)) {
+        for i in order {
+            if self.ed.window_on_canvas(i) {
+                request_clip_renders(&self.worker, &self.ed, i, &mut self.panes[i], dpr);
+                continue;
+            }
             // Out of the others while it looks in them.
             let mut pane = std::mem::take(&mut self.panes[i]);
             let others = &self.panes;
@@ -995,7 +1059,7 @@ impl Viewer {
         let wider = |d: Drawn| Drawn { scale: d.scale / (1.0 + 2.0 * reach * d.scale / view.size.min_element()), ..d };
         let shapes = self.ed.window_shapes(i, wider(drawn), wider(trail));
         let place = |d: Drawn, t: f32, page: usize, p: Vec2| screen(d)(view.to_world(page, p) + moved.offset(page, t));
-        draw_shapes(painter, shapes, view.zoom, &overlay_times, &highlight_times, place);
+        draw_shapes(painter, shapes, view.zoom, &overlay_times, &highlight_times, place, |_| None);
         if let Some(cursor) = cursor {
             let page = self.ed.cursor.page;
             draw_cursor(painter, cursor, drawn, &overlay_times, |d, t, w| screen(d)(w + moved.offset(page, t)));
@@ -1032,7 +1096,9 @@ impl Viewer {
         let highlight_times = blur_times(drawn, trail, samples.min(MAX_HIGHLIGHT_SAMPLES));
         let shapes = self.ed.window_shapes(i, drawn, trail);
         let place = |d: Drawn, _: f32, _: usize, p: Vec2| screen(area, d)(view.canvas_to_world(p));
-        draw_shapes(painter, shapes, view.zoom, &overlay_times, &highlight_times, place);
+        let clips = &self.panes[i].clips;
+        let image = |key| clips.get(&key)?.shown.as_ref().map(|(tex, scale)| (tex.id(), tex.size(), *scale));
+        draw_shapes(painter, shapes, view.zoom, &overlay_times, &highlight_times, place, image);
         if let Some(cursor) = cursor {
             draw_cursor(painter, cursor, drawn, &overlay_times, |d, _, w| screen(area, d)(w));
         }
@@ -2292,7 +2358,7 @@ mod e2e {
         v.blink.reset(ctx.input(|i| i.time));
         let settled = v.opened
             && v.ed.text.pages.iter().all(Option::is_some)
-            && v.panes.iter().all(|p| p.pages.iter().all(|p| p.requested.is_none()))
+            && v.panes.iter().all(|p| p.pages.iter().chain(p.clips.values()).all(|p| p.requested.is_none()))
             && v.panes.iter().enumerate().all(|(i, p)| {
                 let cursor = cursor.filter(|_| i == v.ed.current_window());
                 if v.ed.window_on_canvas(i) {

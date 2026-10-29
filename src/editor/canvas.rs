@@ -7,6 +7,8 @@ use crate::canvas::{simplify, text_rect, CELL, INK_WIDTH, TEXT_SIZE};
 
 /// The item at the cursor, outlined so that what keys act on is seen.
 const AT_CURSOR: [f32; 4] = [0.25, 0.45, 1.0, 0.6];
+/// The edge of a clip, as of paper cut out and laid on the canvas.
+const CLIP_EDGE: [f32; 4] = [0.0, 0.0, 0.0, 0.2];
 /// How far the pointer moves before a line drawn takes another point,
 /// and how far a line drawn may be left from where it went, and how far
 /// from the pointer an eraser takes lines, in logical pixels.
@@ -142,6 +144,8 @@ impl Editor {
             Key::Char('i') => self.start_canvas_insert(),
             Key::Char('x') => self.delete_at_canvas_cursor(),
             Key::Char('m') => self.start_move(),
+            Key::Char('p') => self.put_clip(),
+            Key::Ctrl('q') => self.fail("clip from the pages (gc), and put it here (p)"),
             Key::Char('u') => self.undo(),
             Key::Ctrl('r') => self.redo(),
             Key::Ctrl('l') => self.hide_matches(),
@@ -391,8 +395,96 @@ impl Editor {
     /// Takes the item at the cursor to move it.
     fn start_move(&mut self) {
         let Some(i) = self.canvas_item_at_cursor() else { return self.fail("nothing here") };
-        self.moving = Some((i, self.canvas[i].clone()));
+        self.moving = Some((i, self.canvas[i].clone(), false));
         self.mode = Mode::Move;
+    }
+
+    /// Puts the area clipped last at the cursor, at the size it is on its
+    /// page, and takes it to move into place.
+    fn put_clip(&mut self) {
+        let Some((page, rect)) = self.clip else { return self.fail("nothing clipped (^Q on the pages)") };
+        self.snapshot();
+        let clip = Item::Clip { page, rect, at: self.canvas_cursor, scale: 1.0 };
+        self.canvas.push(clip.clone());
+        self.moving = Some((self.canvas.len() - 1, clip, true));
+        self.mode = Mode::Move;
+        self.follow_moving();
+        self.changed();
+    }
+
+    /// The bounds of `page`.
+    fn page_bounds(&self, page: usize) -> Rect {
+        let info = &self.view.pages[page];
+        Rect { min: info.origin, max: info.origin + info.size }
+    }
+
+    /// Starts marking an area of the page to clip: `r`, or the cell of
+    /// the glyph at the cursor, or with no text there, the cell at the top
+    /// left of what is on screen of the page.
+    pub(super) fn start_clip(&mut self, r: Option<Rect>) {
+        let page = self.page();
+        let bounds = self.page_bounds(page);
+        let glyph = self.text.glyph(self.cursor).filter(|_| self.cursor.page == page).map(|g| g.quad.bbox().min);
+        let corner = glyph.unwrap_or_else(|| {
+            let vp = self.view.viewport();
+            Rect::from_corners(self.view.to_page(page, vp.min), self.view.to_page(page, vp.max)).min
+        });
+        let r = r.unwrap_or(Rect { min: corner, max: corner + super::CELL });
+        let inside = |p: Vec2| p.min(bounds.max - super::CELL).max(bounds.min);
+        let (mark, at) = (inside(r.min), inside((r.max - super::CELL).max(r.min)));
+        self.placing = Some(Placing { page, anchor: None, at, size: super::CELL, mark: Some(mark) });
+        self.mode = Mode::Clip;
+        self.follow_placing();
+    }
+
+    pub(super) fn clip_key(&mut self, k: Key) {
+        let Some(mut p) = self.placing else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        let hint = "size the area (h j k l), or clip it (y)";
+        let gg = !self.pending.is_empty();
+        if gg {
+            self.pending.clear();
+            if k != Key::Char('g') {
+                self.count = None;
+                // Esc drops the command begun, and leaves the area.
+                if !matches!(k, Key::Esc | Key::Ctrl('c')) {
+                    self.fail(hint);
+                }
+                return;
+            }
+        } else if self.count_digit(k) {
+            return;
+        }
+        let n = self.count.take().unwrap_or(1) as f32;
+        let bounds = self.page_bounds(p.page);
+        let to = match k {
+            _ if let Some(to) = grid_motion(k, p.at, super::CELL, bounds, n, gg) => to,
+            Key::Char('g') => {
+                self.pending.push('g');
+                return;
+            }
+            Key::Char('o') => p.mark.replace(p.at).unwrap_or(p.at),
+            Key::Char('y') | Key::Enter => {
+                let r = p.rect();
+                self.clip = Some((p.page, Rect { min: r.min.max(bounds.min), max: r.max.min(bounds.max) }));
+                self.placing = None;
+                self.mode = Mode::Normal;
+                self.message = "clipped: p puts it on the canvas (gc)".into();
+                return;
+            }
+            Key::Esc | Key::Ctrl('c') => {
+                self.placing = None;
+                self.mode = Mode::Normal;
+                return;
+            }
+            _ => return self.fail(hint),
+        };
+        p.at = to.min(bounds.max - super::CELL).max(bounds.min);
+        self.placing = Some(p);
+        self.follow_placing();
+        self.changed();
     }
 
     pub(super) fn move_key(&mut self, k: Key) {
@@ -444,8 +536,8 @@ impl Editor {
     /// Leaves what is moved where it is, one step to undo.
     fn finish_move(&mut self) {
         self.mode = Mode::Normal;
-        let Some((i, was)) = self.moving.take() else { return };
-        if self.canvas[i] != was {
+        let Some((i, was, stepped)) = self.moving.take() else { return };
+        if !stepped && self.canvas[i] != was {
             let mut before = self.canvas.clone();
             before[i] = was;
             self.undo.push((self.annots.clone(), before));
@@ -588,6 +680,11 @@ impl Editor {
                 Item::Ink { points, width, color: [r, g, b] } => {
                     out.push(Shape::Path { page: 0, points: points.clone(), width: *width, color: [*r, *g, *b, 1.0], z: 2.0 });
                 }
+                Item::Clip { page, rect, scale, .. } => {
+                    let b = it.bounds();
+                    out.push(Shape::Image { page: 0, of: *page, source: *rect, scale: *scale, rect: b, z: 2.0 });
+                    out.push(Shape::Outline { page: 0, quad: quad_of(b), color: CLIP_EDGE, z: 2.0 });
+                }
             }
         }
         // The line being drawn, in every window that shows the canvas.
@@ -611,8 +708,7 @@ impl Editor {
             _ => None,
         };
         if let Some(b) = target.map(|i| self.canvas[i].bounds()) {
-            let quad = Quad { ul: b.min, ur: Vec2::new(b.max.x, b.min.y), ll: Vec2::new(b.min.x, b.max.y), lr: b.max };
-            out.push(Shape::Outline { page: 0, quad, color: AT_CURSOR, z: 4.0 });
+            out.push(Shape::Outline { page: 0, quad: quad_of(b), color: AT_CURSOR, z: 4.0 });
         }
         out
     }
@@ -623,7 +719,13 @@ fn name(it: &Item) -> &'static str {
     match it {
         Item::Text { .. } => "text",
         Item::Ink { .. } => "line",
+        Item::Clip { .. } => "clip",
     }
+}
+
+/// The corners of `r`.
+fn quad_of(r: Rect) -> Quad {
+    Quad { ul: r.min, ur: Vec2::new(r.max.x, r.min.y), ll: Vec2::new(r.min.x, r.max.y), lr: r.max }
 }
 
 /// The least rect that holds `a` and `b`.
@@ -1020,5 +1122,68 @@ mod tests {
         let before = screen(&e);
         e.zoom_canvas_at(other, 1.5, at);
         assert!((screen(&e) - before).length() < 1e-3);
+    }
+
+    #[test]
+    fn areas_clipped_from_a_page_are_put_on_the_canvas_at_their_size() {
+        let mut e = editor();
+        // From the cursor's glyph, an area of cells.
+        e.key(Key::Ctrl('q'));
+        assert_eq!(e.mode, Mode::Clip);
+        assert_eq!(e.cursor_quad(), None);
+        keys(&mut e, "3l2j");
+        let area = e.placing.unwrap().rect();
+        assert_eq!(area.min, Vec2::new(50.0, 100.0));
+        assert!((area.size() - super::super::CELL * Vec2::new(4.0, 3.0)).length() < 1e-3);
+        keys(&mut e, "y");
+        assert_eq!((e.mode, e.clip), (Mode::Normal, Some((0, area))));
+        assert!(e.message.starts_with("clipped"));
+        // Put at the cursor on the canvas, and taken to move into place,
+        // in one step to undo.
+        keys(&mut e, "gc3jp");
+        assert_eq!(e.mode, Mode::Move);
+        keys(&mut e, "l+\n");
+        let Item::Clip { page, rect, at, scale } = &e.canvas[0] else { panic!() };
+        assert_eq!((*page, *rect, *at), (0, area, Vec2::new(1.0, 3.0) * CELL));
+        assert!((*scale - 1.1).abs() < 1e-5);
+        keys(&mut e, "u");
+        assert!(e.canvas.is_empty());
+        // A clip has no color of its own.
+        e.key(Key::Ctrl('r'));
+        let before = e.refused;
+        keys(&mut e, "cg");
+        assert_eq!((e.refused, e.message.as_str()), (before + 1, "clip has no color"));
+    }
+
+    #[test]
+    fn a_selection_is_clipped_with_what_it_covers() {
+        let mut e = editor();
+        keys(&mut e, "vj");
+        e.key(Key::Ctrl('q'));
+        let area = e.placing.unwrap().rect();
+        // The lines of "alpha beta gamma" down to "delta e".
+        assert_eq!(area.min, Vec2::new(50.0, 100.0));
+        assert!((area.max - Vec2::new(50.0 + 16.0 * 6.0, 122.0)).length() < 1e-3, "{area:?}");
+        // o goes to the other corner, Esc leaves nothing clipped.
+        keys(&mut e, "o");
+        assert_eq!(e.placing.unwrap().rect(), area);
+        keys(&mut e, "\x1b");
+        assert_eq!((e.mode, e.clip), (Mode::Normal, None));
+        keys(&mut e, "gcp");
+        assert!(e.message.starts_with("nothing clipped"));
+    }
+
+    #[test]
+    fn areas_clipped_stay_on_their_page() {
+        let mut e = editor();
+        e.key(Key::Ctrl('q'));
+        keys(&mut e, "100H100K");
+        assert_eq!(e.placing.unwrap().rect().min, Vec2::ZERO);
+        keys(&mut e, "$G");
+        let area = e.placing.unwrap().rect();
+        assert_eq!(area.max, Vec2::new(600.0, 800.0));
+        assert_eq!(area.min, Vec2::new(50.0, 100.0));
+        keys(&mut e, "\n");
+        assert_eq!(e.clip, Some((0, area)));
     }
 }

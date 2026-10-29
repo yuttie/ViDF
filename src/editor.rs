@@ -47,6 +47,8 @@ pub enum Mode {
     Jump,
     /// Moving what is put on the canvas.
     Move,
+    /// Marking an area of a page to clip for the canvas.
+    Clip,
 }
 
 #[derive(Debug, PartialEq)]
@@ -72,6 +74,9 @@ pub enum Shape {
     /// A line through `points`, `width` wide at the zoom, as a pen draws
     /// it; a dot if there is one point.
     Path { page: usize, points: std::sync::Arc<[Vec2]>, width: f32, color: [f32; 4], z: f32 },
+    /// The area `source` of page `of` as rendered, `scale` units a point,
+    /// over `rect`.
+    Image { page: usize, of: usize, source: Rect, scale: f32, rect: Rect, z: f32 },
 }
 
 impl Shape {
@@ -84,7 +89,8 @@ impl Shape {
             | Shape::Rect { z, .. }
             | Shape::Line { z, .. }
             | Shape::Text { z, .. }
-            | Shape::Path { z, .. } => *z,
+            | Shape::Path { z, .. }
+            | Shape::Image { z, .. } => *z,
         }
     }
 }
@@ -218,8 +224,11 @@ pub struct Editor {
     /// Text being typed on the canvas: its top-left corner, and the item
     /// that it replaces, if any.
     canvas_insert: Option<(Vec2, Option<usize>)>,
-    /// What is moved on the canvas, and how it was.
-    moving: Option<(usize, Item)>,
+    /// What is moved on the canvas, how it was, and whether a step to
+    /// undo is taken for it already, as for a clip just put there.
+    moving: Option<(usize, Item, bool)>,
+    /// The area of a page clipped last, which `p` puts on the canvas.
+    clip: Option<(usize, Rect)>,
     /// What the pointer is doing on the canvas.
     gesture: Option<canvas::Gesture>,
     /// What the input method composes for the command line or the note
@@ -433,6 +442,10 @@ impl Editor {
             Mode::Move => {
                 self.message.clear();
                 self.move_key(k);
+            }
+            Mode::Clip => {
+                self.message.clear();
+                self.clip_key(k);
             }
         }
         // What is composed is for the mode it was composed in.
@@ -762,6 +775,7 @@ impl Editor {
             Key::Char('v') => self.enter_visual(false),
             Key::Char('V') => self.enter_visual(true),
             Key::Char('i') => self.start_insert(),
+            Key::Ctrl('q') => self.start_clip(None),
             Key::Char('s') => {
                 self.jump = Jump::default();
                 self.mode = Mode::Jump;
@@ -924,7 +938,7 @@ impl Editor {
     pub fn resize_window(&mut self, i: usize, size: Vec2) {
         let searching = i == self.current && matches!(self.mode, Mode::Search { .. });
         let jumping = i == self.current && self.mode == Mode::Jump;
-        let writing = i == self.current && matches!(self.mode, Mode::Place | Mode::Insert);
+        let writing = i == self.current && matches!(self.mode, Mode::Place | Mode::Insert | Mode::Clip);
         self.with_window(i, |e| {
             e.resize_canvas(size);
             if e.view.size == size {
@@ -1237,6 +1251,13 @@ impl Editor {
             }
             Key::Char('o') => std::mem::swap(&mut self.anchor, &mut self.cursor),
             Key::Ctrl('v') => self.fail(PASTE_HINT),
+            Key::Ctrl('q') => {
+                let (a, b) = self.selection();
+                let page = self.cursor.page;
+                let quads: Vec<Quad> = self.text.line_quads(a, b).into_iter().filter(|q| q.0 == page).map(|q| q.1).collect();
+                let r = Quad::enclosing(&quads).map(|q| q.bbox());
+                self.start_clip(r);
+            }
             Key::Char('/') => self.start_line(Mode::Search { forward: true }),
             Key::Char('?') => self.start_line(Mode::Search { forward: false }),
             Key::Char(c @ ('g' | 'z' | ']' | '[' | '"' | 'c' | 'a' | 'f' | 'F' | 't' | 'T')) => {
@@ -1686,7 +1707,7 @@ impl Editor {
                 self.fail(if self.mode == Mode::Place { PLACE_PASTE_HINT } else { PASTE_HINT });
             }
             Mode::Help => {}
-            Mode::Move => self.fail(PASTE_HINT),
+            Mode::Move | Mode::Clip => self.fail(PASTE_HINT),
             Mode::Jump => self.type_jump(&one_line()),
         }
         self.changed();
@@ -2261,7 +2282,7 @@ impl Editor {
 
     /// The page and quad of the glyph at the cursor, if it is shown.
     pub fn cursor_quad(&self) -> Option<(usize, Quad)> {
-        let g = self.text.glyph(self.cursor).filter(|_| !self.on_canvas && !matches!(self.mode, Mode::Insert | Mode::Place))?;
+        let g = self.text.glyph(self.cursor).filter(|_| !self.on_canvas && !matches!(self.mode, Mode::Insert | Mode::Place | Mode::Clip))?;
         Some((self.cursor.page, g.quad))
     }
 
@@ -2292,6 +2313,7 @@ impl Editor {
             Mode::Place => "-- PLACE -- (h j k l move, v marks an area, Enter writes)".into(),
             Mode::Insert => "-- INSERT -- (Esc to finish)".into(),
             Mode::Move => "-- MOVE -- (h j k l move it, + - size it, Enter or Esc drops it)".into(),
+            Mode::Clip => "-- CLIP -- (h j k l size it, o other corner, y clips it)".into(),
             Mode::Normal => String::new(),
         };
         // The first letter of a label of two typed, with a command begun

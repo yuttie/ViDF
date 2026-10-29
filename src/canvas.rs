@@ -29,6 +29,10 @@ pub enum Item {
     /// A line drawn by hand through `points`, `width` wide, its points
     /// shared by the copies kept to undo.
     Ink { points: Arc<[Vec2]>, width: f32, color: [f32; 3] },
+    /// The part `rect` of `page`, in the page's points, drawn `scale`
+    /// canvas units a point with its top-left corner at `at`. It is of
+    /// the PDF as other programs leave it, not copied out of it.
+    Clip { page: usize, rect: Rect, at: Vec2, scale: f32 },
 }
 
 impl Item {
@@ -40,6 +44,7 @@ impl Item {
                 let (min, max) = points.iter().fold((Vec2::MAX, Vec2::MIN), |(lo, hi), &p| (lo.min(p), hi.max(p)));
                 Rect { min: min - width / 2.0, max: max + width / 2.0 }
             }
+            Item::Clip { rect, at, scale, .. } => Rect { min: *at, max: *at + rect.size() * *scale },
         }
     }
 
@@ -48,7 +53,7 @@ impl Item {
         let b = self.bounds();
         let overlaps = b.max.cmpge(r.min).all() && b.min.cmple(r.max).all();
         match self {
-            Item::Text { .. } => overlaps,
+            Item::Text { .. } | Item::Clip { .. } => overlaps,
             Item::Ink { points, width, .. } => {
                 let r = Rect { min: r.min - width / 2.0, max: r.max + width / 2.0 };
                 overlaps && (r.contains(points[0]) || points.windows(2).any(|s| segment_meets(s[0], s[1], r)))
@@ -70,6 +75,7 @@ impl Item {
         match self.clone() {
             Item::Text { at, text, size, color } => Item::Text { at: at + by, text, size, color },
             Item::Ink { points, width, color } => Item::Ink { points: points.iter().map(|&p| p + by).collect(), width, color },
+            Item::Clip { page, rect, at, scale } => Item::Clip { page, rect, at: at + by, scale },
         }
     }
 
@@ -82,6 +88,7 @@ impl Item {
             Item::Ink { points, width, color } => {
                 Item::Ink { points: points.iter().map(|&p| corner + (p - corner) * f).collect(), width: width * f, color }
             }
+            Item::Clip { page, rect, at, scale } => Item::Clip { page, rect, at, scale: scale * f },
         }
     }
 
@@ -89,6 +96,7 @@ impl Item {
     pub fn color_mut(&mut self) -> Option<&mut [f32; 3]> {
         match self {
             Item::Text { color, .. } | Item::Ink { color, .. } => Some(color),
+            Item::Clip { .. } => None,
         }
     }
 }
@@ -175,6 +183,9 @@ pub fn encode(items: &[Item]) -> String {
                 }
                 line
             }
+            Item::Clip { page, rect, at, scale } => {
+                format!("clip {page} {} {} {} {} {} {} {scale}", rect.min.x, rect.min.y, rect.max.x, rect.max.y, at.x, at.y)
+            }
         };
         out += &line;
         out.push('\n');
@@ -211,6 +222,15 @@ fn item(line: &str) -> Option<Item> {
             }
             let points = coords.chunks(2).map(|c| Vec2::new(c[0], c[1])).collect();
             Some(Item::Ink { points, width: *width, color: [*r, *g, *b] })
+        }
+        "clip" => {
+            let mut f = rest.split(' ');
+            let page = f.next()?.parse().ok()?;
+            let mut n = || num(f.next());
+            let (x0, y0, x1, y1, x, y, scale) = (n()?, n()?, n()?, n()?, n()?, n()?, n()?);
+            let rect = Rect { min: Vec2::new(x0, y0), max: Vec2::new(x1, y1) };
+            let fits = f.next().is_none() && rect.min.cmplt(rect.max).all() && scale > 0.0;
+            fits.then_some(Item::Clip { page, rect, at: Vec2::new(x, y), scale })
         }
         _ => None,
     }
@@ -280,6 +300,19 @@ mod tests {
         assert_eq!(s.lines().nth(1), Some("ink 2 0.1 0.2 0.3 1.25 -3.5 10000 0.01"));
         assert_eq!(decode(&s), Ok(items));
         for line in ["ink 2 0.1 0.2 0.3", "ink 2 0.1 0.2 0.3 1", "ink 2 0.1 0.2 0.3 1 2 x 4", "ink 2 0.1 0.2"] {
+            assert!(decode(&format!("{HEADER}\n{line}\n")).is_err(), "{line}");
+        }
+    }
+
+    #[test]
+    fn clips_read_back_as_they_were_written() {
+        let clip = Item::Clip { page: 3, rect: Rect { min: Vec2::new(72.5, 100.0), max: Vec2::new(300.0, 250.25) }, at: Vec2::new(-5.0, 7.0), scale: 1.5 };
+        let s = encode(std::slice::from_ref(&clip));
+        assert_eq!(s.lines().nth(1), Some("clip 3 72.5 100 300 250.25 -5 7 1.5"));
+        assert_eq!(decode(&s), Ok(vec![clip.clone()]));
+        assert_eq!(clip.bounds(), Rect { min: Vec2::new(-5.0, 7.0), max: Vec2::new(-5.0 + 227.5 * 1.5, 7.0 + 150.25 * 1.5) });
+        assert_eq!(clip.scaled(2.0).bounds().min, clip.bounds().min);
+        for line in ["clip 3 72.5 100 300 250.25 -5 7", "clip 3 300 100 72.5 250.25 -5 7 1", "clip x 1 2 3 4 5 6 1", "clip 3 1 2 3 4 5 6 0", "clip 3 1 2 3 4 5 6 1 9"] {
             assert!(decode(&format!("{HEADER}\n{line}\n")).is_err(), "{line}");
         }
     }
