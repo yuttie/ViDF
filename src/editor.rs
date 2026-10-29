@@ -1585,20 +1585,8 @@ impl Editor {
         let bounds = self.note_area(p.page);
         // What moves: the box, or while an area is marked, the cell.
         let size = if p.mark.is_some() { CELL } else { p.size };
-        let (x, y) = (Vec2::X * CELL * n, Vec2::Y * CELL * n);
         let to = match k {
-            Key::Char('h') | Key::Left => p.at - x,
-            Key::Char('l') | Key::Right => p.at + x,
-            Key::Char('k') | Key::Up => p.at - y,
-            Key::Char('j') | Key::Down => p.at + y,
-            Key::Char('H') => p.at - x * CELL_JUMP,
-            Key::Char('L') => p.at + x * CELL_JUMP,
-            Key::Char('K') => p.at - y * CELL_JUMP,
-            Key::Char('J') => p.at + y * CELL_JUMP,
-            Key::Char('0') => Vec2::new(bounds.min.x, p.at.y),
-            Key::Char('$') => Vec2::new(bounds.max.x - size.x, p.at.y),
-            Key::Char('g') if gg => Vec2::new(p.at.x, bounds.min.y),
-            Key::Char('G') => Vec2::new(p.at.x, bounds.max.y - size.y),
+            _ if let Some(to) = grid_motion(k, p.at, size, bounds, n, gg) => to,
             Key::Char('g') => {
                 self.pending.push('g');
                 return;
@@ -2331,6 +2319,28 @@ impl Editor {
         }
         format!("{}/{}  {:.0}%", self.page_in(view, cursor) + 1, view.pages.len(), view.zoom * 100.0)
     }
+}
+
+/// Where `k` moves a box of `size` at `at` on the grid of cells inside
+/// `bounds`, by `n` cells or to an edge, `gg` once its first `g` is typed;
+/// none if `k` moves none.
+fn grid_motion(k: Key, at: Vec2, size: Vec2, bounds: Rect, n: f32, gg: bool) -> Option<Vec2> {
+    let (x, y) = (Vec2::X * CELL * n, Vec2::Y * CELL * n);
+    Some(match k {
+        Key::Char('h') | Key::Left => at - x,
+        Key::Char('l') | Key::Right => at + x,
+        Key::Char('k') | Key::Up => at - y,
+        Key::Char('j') | Key::Down => at + y,
+        Key::Char('H') => at - x * CELL_JUMP,
+        Key::Char('L') => at + x * CELL_JUMP,
+        Key::Char('K') => at - y * CELL_JUMP,
+        Key::Char('J') => at + y * CELL_JUMP,
+        Key::Char('0') => Vec2::new(bounds.min.x, at.y),
+        Key::Char('$') => Vec2::new(bounds.max.x - size.x, at.y),
+        Key::Char('g') if gg => Vec2::new(at.x, bounds.min.y),
+        Key::Char('G') => Vec2::new(at.x, bounds.max.y - size.y),
+        _ => return None,
+    })
 }
 
 /// Labels for `n` places, of `keys` alone or two of them, as few of two
