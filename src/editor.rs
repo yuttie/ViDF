@@ -14,6 +14,8 @@ use crate::view::{Drawn, View};
 
 mod canvas;
 
+pub use canvas::Tool;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Char(char),
@@ -67,6 +69,24 @@ pub enum Shape {
     Line { page: usize, from: Vec2, to: Vec2, color: [f32; 4], z: f32 },
     /// Text with the bytes `underline` underlined.
     Text { page: usize, at: Vec2, text: String, underline: Range<usize>, size: f32, color: [f32; 3], z: f32 },
+    /// A line through `points`, `width` wide at the zoom, as a pen draws
+    /// it; a dot if there is one point.
+    Path { page: usize, points: std::sync::Arc<[Vec2]>, width: f32, color: [f32; 4], z: f32 },
+}
+
+impl Shape {
+    /// Where it is drawn among the others: over those of less z.
+    pub fn z(&self) -> f32 {
+        match self {
+            Shape::Highlight { z, .. }
+            | Shape::Quad { z, .. }
+            | Shape::Outline { z, .. }
+            | Shape::Rect { z, .. }
+            | Shape::Line { z, .. }
+            | Shape::Text { z, .. }
+            | Shape::Path { z, .. } => *z,
+        }
+    }
 }
 
 const SELECTION: [f32; 4] = [0.25, 0.45, 1.0, 0.3];
@@ -200,6 +220,8 @@ pub struct Editor {
     canvas_insert: Option<(Vec2, Option<usize>)>,
     /// What is moved on the canvas, and how it was.
     moving: Option<(usize, Item)>,
+    /// What the pointer is doing on the canvas.
+    gesture: Option<canvas::Gesture>,
     /// What the input method composes for the command line or the note
     /// being written, shown after its text until it comes as keys or is
     /// dropped.
@@ -2630,16 +2652,8 @@ mod tests {
     /// them: by z, and as given where it is the same.
     fn labels_drawn(e: &Editor) -> Vec<Shape> {
         let still = Drawn::still(e.view.center);
-        let z = |s: &Shape| match s {
-            Shape::Highlight { z, .. }
-            | Shape::Quad { z, .. }
-            | Shape::Outline { z, .. }
-            | Shape::Rect { z, .. }
-            | Shape::Line { z, .. }
-            | Shape::Text { z, .. } => *z,
-        };
         let mut shapes = e.shapes(still, still);
-        shapes.sort_by(|a, b| z(a).total_cmp(&z(b)));
+        shapes.sort_by(|a, b| a.z().total_cmp(&b.z()));
         shapes.retain(|s| matches!(s, Shape::Rect { color: LABEL_FILL, .. } | Shape::Text { color: LABEL_INK, .. }));
         shapes
     }
@@ -3480,15 +3494,7 @@ mod tests {
         // Their backgrounds and text, in the order the app draws them.
         let still = Drawn::still(e.view.center);
         let mut shapes = e.shapes(still, still);
-        let z = |s: &Shape| match s {
-            Shape::Highlight { z, .. }
-            | Shape::Quad { z, .. }
-            | Shape::Outline { z, .. }
-            | Shape::Rect { z, .. }
-            | Shape::Line { z, .. }
-            | Shape::Text { z, .. } => *z,
-        };
-        shapes.sort_by(|a, b| z(a).total_cmp(&z(b)));
+        shapes.sort_by(|a, b| a.z().total_cmp(&b.z()));
         let drawn: Vec<&str> = (shapes.iter())
             .filter_map(|s| match s {
                 Shape::Rect { color: NOTE_BACKGROUND, .. } => Some("background"),

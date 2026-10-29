@@ -1,12 +1,41 @@
 //! The canvas as a window shows it in place of the pages. Its cursor is on
 //! a cell of a grid as wide as the canvas, and keys move it and the view
-//! as they move the cursor on the pages.
+//! as they move the cursor on the pages. The pointer draws on it.
 
 use super::*;
-use crate::canvas::{text_rect, CELL, TEXT_SIZE};
+use crate::canvas::{simplify, text_rect, CELL, INK_WIDTH, TEXT_SIZE};
 
 /// The item at the cursor, outlined so that what keys act on is seen.
 const AT_CURSOR: [f32; 4] = [0.25, 0.45, 1.0, 0.6];
+/// How far the pointer moves before a line drawn takes another point,
+/// and how far a line drawn may be left from where it went, and how far
+/// from the pointer an eraser takes lines, in logical pixels.
+const INK_STEP: f32 = 1.0;
+const INK_TOLERANCE: f32 = 0.25;
+const ERASER_REACH: f32 = 4.0;
+
+/// What the pointer does on the canvas while pressed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    /// Draws a line by hand.
+    Pen,
+    /// Takes the lines drawn by hand that it sweeps.
+    Eraser,
+    /// Moves what it is pressed on.
+    Hand,
+}
+
+/// What the pointer is doing on the canvas.
+#[derive(Clone, Debug)]
+pub(super) enum Gesture {
+    /// Drawing a line through these points.
+    Draw(Vec<Vec2>),
+    /// Erasing on from where the pointer was, and whether a step to undo
+    /// is taken yet.
+    Erase { last: Vec2, step: bool },
+    /// Moving item `i` from where the pointer was, and how it was.
+    Move { i: usize, last: Vec2, was: Item },
+}
 
 impl Editor {
     /// Shows the canvas in the current window, or the pages again,
@@ -273,12 +302,13 @@ impl Editor {
     fn recolor_at_canvas_cursor(&mut self, i: usize) {
         let Some(j) = self.canvas_item_at_cursor() else { return self.fail("nothing here") };
         let ink = PALETTE[i].ink;
-        let Item::Text { color, .. } = &self.canvas[j];
+        let mut it = self.canvas[j].clone();
+        let Some(color) = it.color_mut() else { return self.fail(format!("{} has no color", name(&it))) };
+        *color = ink;
         // No step to undo when nothing changes.
-        if *color != ink {
+        if it != self.canvas[j] {
             self.snapshot();
-            let Item::Text { color, .. } = &mut self.canvas[j];
-            *color = ink;
+            self.canvas[j] = it;
             self.changed();
         }
         self.message = format!("{} {}", name(&self.canvas[j]), PALETTE[i].name);
@@ -288,13 +318,12 @@ impl Editor {
     fn start_canvas_insert(&mut self) {
         let text = self.canvas_item_at_cursor().filter(|&i| matches!(self.canvas[i], Item::Text { .. }));
         self.line.clear();
-        self.canvas_insert = Some(match text {
-            Some(i) => {
-                let Item::Text { at, text, .. } = &self.canvas[i];
+        self.canvas_insert = Some(match text.map(|i| (i, &self.canvas[i])) {
+            Some((i, Item::Text { at, text, .. })) => {
                 self.line = text.clone();
                 (*at, Some(i))
             }
-            None => (self.canvas_cursor, None),
+            _ => (self.canvas_cursor, None),
         });
         self.mode = Mode::Insert;
         self.follow_canvas_insert();
@@ -304,7 +333,7 @@ impl Editor {
     fn canvas_insert_style(&self) -> (f32, [f32; 3]) {
         match self.canvas_insert.and_then(|(_, i)| i).map(|i| &self.canvas[i]) {
             Some(Item::Text { size, color, .. }) => (*size, *color),
-            None => (TEXT_SIZE, PALETTE[self.color].ink),
+            _ => (TEXT_SIZE, PALETTE[self.color].ink),
         }
     }
 
@@ -346,8 +375,9 @@ impl Editor {
             Some(i) if matches!(&self.canvas[i], Item::Text { text: t, .. } if *t == text) => {}
             Some(i) => {
                 self.snapshot();
-                let Item::Text { text: t, .. } = &mut self.canvas[i];
-                *t = text;
+                if let Item::Text { text: t, .. } = &mut self.canvas[i] {
+                    *t = text;
+                }
             }
             None if text.is_empty() => {}
             None => {
@@ -424,6 +454,121 @@ impl Editor {
         self.changed();
     }
 
+    /// Starts what `tool` does with the pointer pressed at `at` on window
+    /// `i`'s canvas, which becomes the current window, and says whether
+    /// it does anything: text being written or something moved by keys is
+    /// left first, and it does nothing in other modes, as on the command
+    /// line.
+    pub fn press(&mut self, i: usize, tool: Tool, at: Vec2) -> bool {
+        match self.mode {
+            Mode::Insert => self.finish_insert(),
+            Mode::Move => self.finish_move(),
+            Mode::Normal => {}
+            _ => return false,
+        }
+        self.go_to_window(i);
+        if !self.on_canvas {
+            return false;
+        }
+        (self.pending, self.count) = (String::new(), None);
+        self.message.clear();
+        let pointer = Rect::from_center_size(at, Vec2::splat(ERASER_REACH / self.canvas_view.zoom));
+        self.gesture = match tool {
+            Tool::Pen => Some(Gesture::Draw(vec![at])),
+            Tool::Eraser => {
+                let mut erase = Gesture::Erase { last: at, step: false };
+                self.erase(&mut erase, at);
+                Some(erase)
+            }
+            Tool::Hand => match self.canvas.iter().rposition(|it| it.touches(pointer)) {
+                Some(i) => Some(Gesture::Move { i, last: at, was: self.canvas[i].clone() }),
+                None => {
+                    self.fail("nothing here to move");
+                    None
+                }
+            },
+        };
+        self.changed();
+        self.gesture.is_some()
+    }
+
+    /// Goes on with what the pointer does, now at `at`.
+    pub fn drag(&mut self, at: Vec2) {
+        let step = INK_STEP / self.canvas_view.zoom;
+        match self.gesture.take() {
+            Some(Gesture::Draw(mut points)) => {
+                if points.last().is_none_or(|&p| (p - at).length() >= step) {
+                    points.push(at);
+                }
+                self.gesture = Some(Gesture::Draw(points));
+            }
+            Some(mut erase @ Gesture::Erase { .. }) => {
+                self.erase(&mut erase, at);
+                self.gesture = Some(erase);
+            }
+            Some(Gesture::Move { i, last, was }) => {
+                self.canvas[i] = self.canvas[i].moved(at - last);
+                self.gesture = Some(Gesture::Move { i, last: at, was });
+            }
+            None => {}
+        }
+        self.changed();
+    }
+
+    /// Takes the lines the eraser sweeps on its way to `at`.
+    fn erase(&mut self, gesture: &mut Gesture, at: Vec2) {
+        let Gesture::Erase { last, step } = gesture else { return };
+        let reach = ERASER_REACH / self.canvas_view.zoom;
+        if self.canvas.iter().any(|it| it.erased_by(*last, at, reach)) {
+            if !std::mem::replace(step, true) {
+                self.snapshot();
+            }
+            self.canvas.retain(|it| !it.erased_by(*last, at, reach));
+        }
+        *last = at;
+    }
+
+    /// Ends what the pointer does as it is let go: a line drawn is kept,
+    /// and each line drawn, erasing and move is a step to undo.
+    pub fn release(&mut self) {
+        match self.gesture.take() {
+            Some(Gesture::Draw(points)) => {
+                let points = simplify(&points, INK_TOLERANCE / self.canvas_view.zoom);
+                self.snapshot();
+                let color = PALETTE[self.color].ink;
+                self.canvas.push(Item::Ink { points: points.into(), width: INK_WIDTH, color });
+            }
+            Some(Gesture::Move { i, was, .. }) if self.canvas[i] != was => {
+                let mut before = self.canvas.clone();
+                before[i] = was;
+                self.undo.push((self.annots.clone(), before));
+                self.redo.clear();
+            }
+            _ => {}
+        }
+        self.changed();
+    }
+
+    /// Scrolls window `i`'s canvas by `by` logical pixels, as the content
+    /// is dragged, the cursor kept on screen.
+    pub fn pan_canvas(&mut self, i: usize, by: Vec2) {
+        self.with_window(i, |e| {
+            e.canvas_view.scroll(Vec2::new(-by.x, by.y));
+            e.keep_canvas_cursor_on_screen();
+            e.changed();
+        });
+    }
+
+    /// Zooms window `i`'s canvas by `factor`, keeping `at` where it is on
+    /// screen, the cursor kept on screen.
+    pub fn zoom_canvas_at(&mut self, i: usize, factor: f32, at: Vec2) {
+        self.with_window(i, |e| {
+            e.canvas_view.zoom_canvas_about(factor, at);
+            e.keep_canvas_cursor_on_screen();
+            e.changed();
+        });
+    }
+
     /// What to draw over the canvas in a window looking as `view` does,
     /// with its cursor on the cell at `cursor`, as seen as `drawn`,
     /// blurred back to `trail`; points are in canvas units.
@@ -440,7 +585,15 @@ impl Editor {
                 Item::Text { at, text, size, color } => {
                     out.push(Shape::Text { page: 0, at: *at, text: text.clone(), underline: 0..0, size: *size, color: *color, z: 2.0 });
                 }
+                Item::Ink { points, width, color: [r, g, b] } => {
+                    out.push(Shape::Path { page: 0, points: points.clone(), width: *width, color: [*r, *g, *b, 1.0], z: 2.0 });
+                }
             }
+        }
+        // The line being drawn, in every window that shows the canvas.
+        if let Some(Gesture::Draw(points)) = &self.gesture {
+            let [r, g, b] = PALETTE[self.color].ink;
+            out.push(Shape::Path { page: 0, points: points.as_slice().into(), width: INK_WIDTH, color: [r, g, b, 1.0], z: 3.0 });
         }
         if let Some((at, _)) = self.canvas_insert.filter(|_| current) {
             let (size, color) = self.canvas_insert_style();
@@ -469,6 +622,7 @@ impl Editor {
 fn name(it: &Item) -> &'static str {
     match it {
         Item::Text { .. } => "text",
+        Item::Ink { .. } => "line",
     }
 }
 
@@ -586,7 +740,7 @@ mod tests {
     }
 
     fn text_of(it: &Item) -> &str {
-        let Item::Text { text, .. } = it;
+        let Item::Text { text, .. } = it else { panic!("{it:?}") };
         text
     }
 
@@ -596,7 +750,7 @@ mod tests {
         keys(&mut e, "3j2lihello\nworld\x1b");
         assert_eq!(e.mode, Mode::Normal);
         assert_eq!(e.canvas.len(), 1);
-        let Item::Text { at, text, size, color } = &e.canvas[0];
+        let Item::Text { at, text, size, color } = &e.canvas[0] else { panic!() };
         assert_eq!((*at, text.as_str(), *size), (Vec2::new(2.0, 3.0) * CELL, "hello\nworld", TEXT_SIZE));
         assert_eq!(*color, PALETTE[e.color].ink);
         // On its second line, i edits it.
@@ -643,7 +797,7 @@ mod tests {
         let mut e = on_canvas();
         keys(&mut e, "iab\x1b");
         keys(&mut e, "cg");
-        let Item::Text { color, .. } = &e.canvas[0];
+        let Item::Text { color, .. } = &e.canvas[0] else { panic!() };
         assert_eq!(*color, PALETTE[1].ink);
         assert_eq!(e.message, "text green");
         // Moved by cells, and grown, in one step to undo.
@@ -651,13 +805,13 @@ mod tests {
         keys(&mut e, "m2jl+\n");
         assert_eq!(e.mode, Mode::Normal);
         assert_eq!(e.undo.len(), steps + 1);
-        let Item::Text { at, size, .. } = &e.canvas[0];
+        let Item::Text { at, size, .. } = &e.canvas[0] else { panic!() };
         assert_eq!(*at, Vec2::new(1.0, 2.0) * CELL);
         assert!(*size > TEXT_SIZE);
         // The cursor went with it, so it is still at it.
         assert_eq!(e.canvas_cursor, *at);
         keys(&mut e, "u");
-        let Item::Text { at, size, .. } = &e.canvas[0];
+        let Item::Text { at, size, .. } = &e.canvas[0] else { panic!() };
         assert_eq!((*at, *size), (Vec2::ZERO, TEXT_SIZE));
         // Taken and dropped where it was, nothing to undo.
         keys(&mut e, "gg");
@@ -749,5 +903,122 @@ mod tests {
         let center = e.canvas_view.center;
         keys(&mut e, "lj");
         assert_eq!(e.canvas_view.center, center);
+    }
+
+    /// Draws through `points` with `tool` on window `i`.
+    fn stroke(e: &mut Editor, i: usize, tool: Tool, points: &[(f32, f32)]) -> bool {
+        let p = |&(x, y): &(f32, f32)| Vec2::new(x, y);
+        if !e.press(i, tool, p(&points[0])) {
+            return false;
+        }
+        for q in &points[1..] {
+            e.drag(p(q));
+        }
+        e.release();
+        true
+    }
+
+    #[test]
+    fn the_pen_draws_lines_in_the_color_as_few_points_as_their_shape_needs() {
+        let mut e = on_canvas();
+        let line: Vec<(f32, f32)> = (0..=50).map(|i| (i as f32, 10.0)).chain([(50.0, 40.0)]).collect();
+        assert!(stroke(&mut e, 0, Tool::Pen, &line));
+        let Item::Ink { points, width, color } = &e.canvas[0] else { panic!() };
+        assert_eq!(&points[..], [Vec2::new(0.0, 10.0), Vec2::new(50.0, 10.0), Vec2::new(50.0, 40.0)]);
+        assert_eq!((*width, *color), (INK_WIDTH, PALETTE[e.color].ink));
+        // A click draws a dot.
+        keys(&mut e, "\"r");
+        stroke(&mut e, 0, Tool::Pen, &[(100.0, 100.0)]);
+        let Item::Ink { points, color, .. } = &e.canvas[1] else { panic!() };
+        assert_eq!((points.len(), *color), (1, PALETTE[3].ink));
+        // Each a step to undo.
+        keys(&mut e, "u");
+        assert_eq!(e.canvas.len(), 1);
+    }
+
+    #[test]
+    fn lines_being_drawn_show_in_every_window_on_the_canvas() {
+        let mut e = on_canvas();
+        keys(&mut e, ":vs\n");
+        e.press(0, Tool::Pen, Vec2::new(10.0, 10.0));
+        e.drag(Vec2::new(30.0, 10.0));
+        for i in 0..2 {
+            let view = e.window_canvas_view(i).clone();
+            let shapes = e.window_shapes(i, Drawn::still(view.center), Drawn::still(view.center));
+            assert!(shapes.iter().any(|s| matches!(s, Shape::Path { points, .. } if points.len() == 2)), "{i}");
+        }
+        e.release();
+        assert_eq!(e.canvas.len(), 1);
+    }
+
+    #[test]
+    fn the_eraser_takes_the_lines_it_sweeps_in_one_step() {
+        let mut e = on_canvas();
+        keys(&mut e, "iab\x1b");
+        for y in [10.0, 20.0, 60.0] {
+            stroke(&mut e, 0, Tool::Pen, &[(0.0, y), (100.0, y)]);
+        }
+        let steps = e.undo.len();
+        // Across the first two and over the text, but not the third.
+        stroke(&mut e, 0, Tool::Eraser, &[(50.0, 0.0), (50.0, 30.0), (5.0, 5.0)]);
+        assert_eq!(e.canvas.len(), 2);
+        assert!(matches!(e.canvas[0], Item::Text { .. }));
+        assert_eq!(e.undo.len(), steps + 1);
+        // Nothing erased, nothing to undo.
+        stroke(&mut e, 0, Tool::Eraser, &[(500.0, 500.0)]);
+        assert_eq!(e.undo.len(), steps + 1);
+        keys(&mut e, "u");
+        assert_eq!(e.canvas.len(), 4);
+    }
+
+    #[test]
+    fn the_hand_moves_what_it_is_pressed_on() {
+        let mut e = on_canvas();
+        stroke(&mut e, 0, Tool::Pen, &[(0.0, 10.0), (100.0, 10.0)]);
+        let was = e.canvas[0].bounds();
+        let steps = e.undo.len();
+        assert!(stroke(&mut e, 0, Tool::Hand, &[(50.0, 10.0), (60.0, 20.0), (70.0, 40.0)]));
+        assert_eq!(e.canvas[0].bounds().min, was.min + Vec2::new(20.0, 30.0));
+        assert_eq!(e.undo.len(), steps + 1);
+        // Pressed on nothing, it is refused.
+        let before = e.refused;
+        assert!(!stroke(&mut e, 0, Tool::Hand, &[(500.0, 500.0)]));
+        assert_eq!(e.refused, before + 1);
+    }
+
+    #[test]
+    fn the_pointer_takes_the_window_it_is_pressed_in_but_not_the_command_line() {
+        let mut e = on_canvas();
+        keys(&mut e, ":vs\n");
+        let other = 1 - e.current_window();
+        stroke(&mut e, other, Tool::Pen, &[(0.0, 0.0), (10.0, 0.0)]);
+        assert_eq!(e.current_window(), other);
+        // Text being written is written first.
+        keys(&mut e, "iab");
+        stroke(&mut e, other, Tool::Pen, &[(0.0, 50.0), (10.0, 50.0)]);
+        assert_eq!((e.mode, e.canvas.len()), (Mode::Normal, 3));
+        keys(&mut e, ":");
+        assert!(!stroke(&mut e, other, Tool::Pen, &[(0.0, 0.0)]));
+        assert_eq!(e.mode, Mode::Command);
+        // Nor on a window of pages.
+        keys(&mut e, "\x1bgc");
+        let current = e.current_window();
+        assert!(!stroke(&mut e, current, Tool::Pen, &[(0.0, 0.0)]));
+    }
+
+    #[test]
+    fn the_wheel_and_a_pinch_scroll_and_zoom_any_window_on_the_canvas() {
+        let mut e = on_canvas();
+        keys(&mut e, ":vs\n");
+        let other = 1 - e.current_window();
+        let center = e.window_canvas_view(other).center;
+        e.pan_canvas(other, Vec2::new(0.0, -100.0));
+        assert_eq!(e.window_canvas_view(other).center, center - Vec2::new(0.0, 100.0));
+        assert_ne!(e.current_window(), other);
+        let at = Vec2::new(40.0, 40.0);
+        let screen = |e: &Editor| e.window_canvas_view(other).canvas_to_world(at) - e.window_canvas_view(other).center;
+        let before = screen(&e);
+        e.zoom_canvas_at(other, 1.5, at);
+        assert!((screen(&e) - before).length() < 1e-3);
     }
 }

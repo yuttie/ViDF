@@ -15,7 +15,7 @@ use eframe::egui::{
     TextureOptions, emath::TSTransform, epaint::TextShape, text::CCursor,
 };
 
-use crate::editor::{CURSOR, Editor, Effect, Key, Shape};
+use crate::editor::{CURSOR, Editor, Effect, Key, Shape, Tool};
 use crate::help::{self, Row};
 use crate::geom::{Rect, Vec2};
 use crate::view::View;
@@ -29,6 +29,10 @@ use crate::worker::{self, Request, Response, Waker, Worker};
 const _: fn(egui_winit::egui::Context) -> egui::Context = |ctx| ctx;
 
 const STATUS_HEIGHT: f32 = 24.0;
+/// Logical pixels a line of the wheel scrolls the canvas, as egui scrolls,
+/// and that zoom it in by e with Ctrl.
+const WHEEL_LINE: f32 = 40.0;
+const WHEEL_ZOOM: f32 = 400.0;
 const STATUS_FONT: f32 = 14.0;
 /// Largest rendered page side in pixels; bounds memory at high zoom.
 const MAX_TEXTURE: f32 = 6144.0;
@@ -117,6 +121,12 @@ struct Viewer {
     /// The id of the window current when the panes were last drawn,
     /// which a window split off is a copy of.
     drawn_current: u64,
+    /// Where each window's pages or canvas were drawn last frame, in the
+    /// editor's numbering, for the pointer to find them by.
+    areas: Vec<egui::Rect>,
+    /// The window a button of the pointer was pressed on, until let go,
+    /// and where it last was if it pans the canvas rather than drawing.
+    held: Option<(usize, Option<Pos2>)>,
     blink: Blink,
     shake: Shake,
     /// The editor's `refused` as last shaken for.
@@ -198,6 +208,8 @@ fn open(
                 quitting: false,
                 panes: Vec::new(),
                 drawn_current: 0,
+                areas: Vec::new(),
+                held: None,
                 blink: Blink::default(),
                 shake: Shake::default(),
                 refused: 0,
@@ -379,15 +391,7 @@ fn draw_shapes(
     highlight_times: &[(Drawn, f32)],
     place: impl Fn(Drawn, f32, usize, Vec2) -> Pos2,
 ) {
-    let z = |s: &Shape| match s {
-        Shape::Highlight { z, .. }
-        | Shape::Quad { z, .. }
-        | Shape::Outline { z, .. }
-        | Shape::Rect { z, .. }
-        | Shape::Line { z, .. }
-        | Shape::Text { z, .. } => *z,
-    };
-    shapes.sort_by(|a, b| z(a).total_cmp(&z(b)));
+    shapes.sort_by(|a, b| a.z().total_cmp(&b.z()));
     // Highlights next to each other in drawing order are drawn at once.
     let mut highlights = Highlights::times(highlight_times.len() as u32);
     for shape in &shapes {
@@ -444,6 +448,14 @@ fn draw_shapes(
                 }
                 Shape::Line { page, from, to, color: c, .. } => {
                     painter.line_segment([to_page(*page, *from), to_page(*page, *to)], Stroke::new(LINE_WIDTH, fade(*c)));
+                }
+                Shape::Path { page, points, width, color: c, .. } => {
+                    let width = width * zoom * d.scale;
+                    let points: Vec<Pos2> = points.iter().map(|&p| to_page(*page, p)).collect();
+                    match &points[..] {
+                        [p] => painter.circle_filled(*p, width / 2.0, fade(*c)),
+                        _ => painter.add(egui::epaint::PathShape::line(points, Stroke::new(width, fade(*c)))),
+                    };
                 }
                 Shape::Text { page, at, .. } => {
                     let Some((galley, ink, rows)) = &galley else { continue };
@@ -769,6 +781,88 @@ impl Viewer {
         }
     }
 
+    /// The window whose pages or canvas were drawn under `pos` last frame.
+    fn window_at(&self, pos: Pos2) -> Option<usize> {
+        self.areas.iter().position(|a| a.contains(pos)).filter(|&i| i < self.ed.window_count())
+    }
+
+    /// The point of window `i`'s canvas under `pos` on the screen.
+    fn canvas_point(&self, i: usize, pos: Pos2) -> Vec2 {
+        let (area, view) = (self.areas[i], self.ed.window_canvas_view(i));
+        view.canvas_at(view.center + Vec2::new(pos.x - area.center().x, area.center().y - pos.y))
+    }
+
+    /// Feeds the pointer to windows showing the canvas: the primary button
+    /// draws, or moves what it is pressed on with Ctrl, the secondary one
+    /// erases, and the middle one pans; the wheel scrolls, or zooms with
+    /// Ctrl, as a pinch does.
+    fn pointer(&mut self, ctx: &egui::Context) {
+        if !self.opened {
+            return;
+        }
+        let (events, hover) = ctx.input(|i| (i.events.clone(), i.pointer.latest_pos()));
+        let mut at = hover;
+        for ev in events {
+            match ev {
+                Event::PointerButton { pos, button, pressed: true, modifiers } if self.held.is_none() => {
+                    let Some(i) = self.window_at(pos).filter(|&i| self.ed.window_on_canvas(i)) else { continue };
+                    let tool = match button {
+                        egui::PointerButton::Middle => {
+                            self.held = Some((i, Some(pos)));
+                            continue;
+                        }
+                        egui::PointerButton::Primary if modifiers.ctrl => Tool::Hand,
+                        egui::PointerButton::Primary => Tool::Pen,
+                        egui::PointerButton::Secondary => Tool::Eraser,
+                        _ => continue,
+                    };
+                    if self.ed.press(i, tool, self.canvas_point(i, pos)) {
+                        self.held = Some((i, None));
+                    }
+                }
+                Event::PointerMoved(pos) => {
+                    at = Some(pos);
+                    match self.held {
+                        Some((i, Some(last))) => {
+                            self.ed.pan_canvas(i, Vec2::new(pos.x - last.x, pos.y - last.y));
+                            self.held = Some((i, Some(pos)));
+                        }
+                        Some((i, None)) => self.ed.drag(self.canvas_point(i, pos)),
+                        None => {}
+                    }
+                }
+                Event::PointerButton { pressed: false, .. } | Event::PointerGone => {
+                    if let Some((_, None)) = self.held.take() {
+                        self.ed.release();
+                    }
+                }
+                Event::MouseWheel { unit, delta, modifiers, .. } => {
+                    let Some((i, pos)) = at.and_then(|p| Some((self.window_at(p)?, p))) else { continue };
+                    if !self.ed.window_on_canvas(i) {
+                        continue;
+                    }
+                    let by = match unit {
+                        egui::MouseWheelUnit::Point => delta,
+                        egui::MouseWheelUnit::Line => delta * WHEEL_LINE,
+                        egui::MouseWheelUnit::Page => delta * self.areas[i].height(),
+                    };
+                    if modifiers.ctrl {
+                        self.ed.zoom_canvas_at(i, (by.y / WHEEL_ZOOM).exp(), self.canvas_point(i, pos));
+                    } else {
+                        self.ed.pan_canvas(i, Vec2::new(by.x, by.y));
+                    }
+                }
+                Event::Zoom(factor) => {
+                    let Some((i, pos)) = at.and_then(|p| Some((self.window_at(p)?, p))) else { continue };
+                    if self.ed.window_on_canvas(i) {
+                        self.ed.zoom_canvas_at(i, factor, self.canvas_point(i, pos));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Keeps a pane for each of the editor's windows: those of windows
     /// closed go, and a window split off starts with the pages of the one
     /// it was split from, at the same zoom, rather than render them again.
@@ -996,6 +1090,7 @@ impl Viewer {
         let whole = Rect { min: Vec2::new(area.min.x, area.min.y), max: Vec2::new(area.max.x, area.max.y) };
         let snap = |x: f32| (x * ppp).round() / ppp;
         let (mut moving, mut wake) = (self.shake.moving(), None);
+        self.areas = vec![egui::Rect::NOTHING; self.ed.window_count()];
         for (i, r) in self.ed.window_rects(whole) {
             let snapped = |p: Vec2| Pos2::new(snap(p.x), snap(p.y));
             let frame = egui::Rect::from_min_max(snapped(r.min), snapped(r.max));
@@ -1013,6 +1108,7 @@ impl Viewer {
                 self.window_status(ui.painter(), bar, i);
             }
             self.ed.resize_window(i, Vec2::new(pages.width(), pages.height()).max(Vec2::ONE));
+            self.areas[i] = pages;
             let current = i == self.ed.current_window();
             // Only the current window shows the cursor, as in Vim.
             let corners = if current { self.cursor_corners() } else { None };
@@ -1089,6 +1185,7 @@ impl eframe::App for Viewer {
         let ctx = ui.ctx().clone();
         self.poll_worker(&ctx);
         self.keyboard(&ctx);
+        self.pointer(&ctx);
         #[cfg(feature = "e2e")]
         e2e::step(self, &ctx);
         // Whether refused by a key or not, as when a write fails.
@@ -1268,6 +1365,8 @@ mod tests {
             quitting: false,
             panes: vec![Pane::new(0, 1)],
             drawn_current: 0,
+            areas: Vec::new(),
+            held: None,
             blink: Blink::default(),
             shake: Shake::default(),
             refused: 0,
@@ -2105,20 +2204,42 @@ mod e2e {
 
     use super::*;
 
+    /// A key, or the pointer pressed with a tool and dragged through
+    /// points on the screen, in logical pixels.
+    enum Step {
+        Key(Key),
+        Drag(Tool, Vec<Pos2>),
+    }
+
     pub struct Script {
-        keys: Vec<Key>,
+        keys: Vec<Step>,
         shot: PathBuf,
         frames: u32,
         stage: u8,
         done: Arc<AtomicBool>,
     }
 
-    fn parse(s: &str) -> Vec<Key> {
+    /// Keys in Vim's notation, and drags as `<Draw 10,20 30,40>`, or
+    /// `Erase` or `Move` for the eraser or the hand.
+    fn parse(s: &str) -> Vec<Step> {
         let mut out = Vec::new();
         let mut rest = s;
         while let Some(c) = rest.chars().next() {
             if c == '<' {
                 if let Some(end) = rest.find('>') {
+                    let mut words = rest[1..end].split(' ');
+                    let tool = match words.next() {
+                        Some("Draw") => Some(Tool::Pen),
+                        Some("Erase") => Some(Tool::Eraser),
+                        Some("Move") => Some(Tool::Hand),
+                        _ => None,
+                    };
+                    let point = |w: &str| w.split_once(',').and_then(|(x, y)| Some(Pos2::new(x.parse().ok()?, y.parse().ok()?)));
+                    if let Some(points) = tool.and_then(|_| words.map(point).collect::<Option<Vec<_>>>()) {
+                        out.push(Step::Drag(tool.unwrap(), points));
+                        rest = &rest[end + 1..];
+                        continue;
+                    }
                     let k = match &rest[1..end] {
                         "Esc" => Some(Key::Esc),
                         "CR" => Some(Key::Enter),
@@ -2128,13 +2249,13 @@ mod e2e {
                         _ => None,
                     };
                     if let Some(k) = k {
-                        out.push(k);
+                        out.push(Step::Key(k));
                         rest = &rest[end + 1..];
                         continue;
                     }
                 }
             }
-            out.push(Key::Char(c));
+            out.push(Step::Key(Key::Char(c)));
             rest = &rest[c.len_utf8()..];
         }
         out
@@ -2188,8 +2309,19 @@ mod e2e {
                 let keys = std::mem::take(&mut script.keys);
                 script.stage = 1;
                 script.frames = 0;
-                for k in keys {
-                    v.press(ctx, k);
+                for step in keys {
+                    match step {
+                        Step::Key(k) => v.press(ctx, k),
+                        Step::Drag(tool, points) => {
+                            let Some(i) = v.window_at(points[0]) else { continue };
+                            if v.ed.press(i, tool, v.canvas_point(i, points[0])) {
+                                for &p in &points[1..] {
+                                    v.ed.drag(v.canvas_point(i, p));
+                                }
+                                v.ed.release();
+                            }
+                        }
+                    }
                 }
             }
             1 if settled && script.frames > 5 => {
