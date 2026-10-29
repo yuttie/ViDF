@@ -349,6 +349,140 @@ fn screen(area: egui::Rect, d: Drawn) -> impl Fn(Vec2) -> Pos2 {
     move |w: Vec2| area.center() + egui::vec2(w.x - d.center.x, d.center.y - w.y) * d.scale
 }
 
+/// How the viewport is drawn each of `n` times along the blur from
+/// `drawn` back to `trail`, and how far along.
+fn blur_times(drawn: Drawn, trail: Drawn, n: usize) -> Vec<(Drawn, f32)> {
+    (0..n).map(|k| k as f32 / n as f32).map(|t| (drawn.lerp(trail, t), t)).collect()
+}
+
+/// Draws `shapes`, their text laid out for `zoom`, each blurred along
+/// `overlay_times`, or highlights along `highlight_times`; `place` puts
+/// a point of a page on the screen as the viewport is drawn at a time
+/// along the blur.
+fn draw_shapes(
+    painter: &egui::Painter,
+    mut shapes: Vec<Shape>,
+    zoom: f32,
+    overlay_times: &[(Drawn, f32)],
+    highlight_times: &[(Drawn, f32)],
+    place: impl Fn(Drawn, f32, usize, Vec2) -> Pos2,
+) {
+    let z = |s: &Shape| match s {
+        Shape::Highlight { z, .. }
+        | Shape::Quad { z, .. }
+        | Shape::Outline { z, .. }
+        | Shape::Rect { z, .. }
+        | Shape::Line { z, .. }
+        | Shape::Text { z, .. } => *z,
+    };
+    shapes.sort_by(|a, b| z(a).total_cmp(&z(b)));
+    // Highlights next to each other in drawing order are drawn at once.
+    let mut highlights = Highlights::times(highlight_times.len() as u32);
+    for shape in &shapes {
+        let highlight = matches!(shape, Shape::Highlight { .. });
+        if !highlight && !highlights.is_empty() {
+            let done = std::mem::replace(&mut highlights, Highlights::times(highlight_times.len() as u32));
+            painter.add(done.shape(painter.clip_rect()));
+        }
+        // Text is laid out once, at the view's zoom, and scaled each time:
+        // at a size of its own each time, egui would render its glyphs
+        // again at every size.
+        let galley = match shape {
+            Shape::Text { text, underline, size, color: [r, g, b], .. } => {
+                let (font, ink) = (FontId::monospace(size * zoom), color([*r, *g, *b, 1.0]));
+                let galley = painter.layout_no_wrap(text.clone(), font, ink);
+                // Along the bottom of each row, not egui's underline,
+                // which goes as high as a letter from another font
+                // would be without fonts::Aligned moving it down.
+                let at = |i: usize| galley.pos_from_cursor(CCursor::new(text[..i].chars().count()));
+                let mut rows = Vec::new();
+                let mut from = underline.start;
+                let breaks = text[underline.clone()].match_indices('\n').map(|(i, _)| underline.start + i);
+                for to in breaks.chain([underline.end]) {
+                    if from < to {
+                        let (a, b) = (at(from), at(to));
+                        rows.push([a.left_bottom(), egui::pos2(b.left(), a.bottom())]);
+                    }
+                    from = to + 1;
+                }
+                Some((galley, ink, rows))
+            }
+            _ => None,
+        };
+        // Each shape is blurred with the pages.
+        let times = if highlight { highlight_times } else { overlay_times };
+        for (k, &(d, t)) in times.iter().enumerate() {
+            let to_page = |page: usize, p: Vec2| place(d, t, page, p);
+            let fade = |[r, g, b, a]: [f32; 4]| color([r, g, b, blur_alpha(a, k, times.len())]);
+            match shape {
+                Shape::Highlight { page, quad, color, .. } => {
+                    highlights.push([quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(*page, p)), *color);
+                }
+                Shape::Quad { page, quad, color: c, .. } => {
+                    let points = [quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(*page, p)).to_vec();
+                    painter.add(EShape::convex_polygon(points, fade(*c), Stroke::NONE));
+                }
+                Shape::Outline { page, quad, color: c, .. } => {
+                    let points = [quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(*page, p)).to_vec();
+                    painter.add(EShape::closed_line(points, Stroke::new(OUTLINE_WIDTH, fade(*c))));
+                }
+                Shape::Rect { page, rect, color: c, .. } => {
+                    let r = egui::Rect::from_two_pos(to_page(*page, rect.min), to_page(*page, rect.max));
+                    painter.rect_filled(r, 0.0, fade(*c));
+                }
+                Shape::Line { page, from, to, color: c, .. } => {
+                    painter.line_segment([to_page(*page, *from), to_page(*page, *to)], Stroke::new(LINE_WIDTH, fade(*c)));
+                }
+                Shape::Text { page, at, .. } => {
+                    let Some((galley, ink, rows)) = &galley else { continue };
+                    let pos = to_page(*page, *at);
+                    let opacity = blur_alpha(1.0, k, times.len());
+                    let mut text = TextShape::new(pos, galley.clone(), *ink).with_opacity_factor(opacity);
+                    if d.scale != 1.0 {
+                        // Scaled about where it starts.
+                        text.transform(TSTransform::new(pos.to_vec2() * (1.0 - d.scale), d.scale));
+                    }
+                    painter.add(text);
+                    for row in rows {
+                        let ends = row.map(|p| pos + p.to_vec2() * d.scale);
+                        painter.line_segment(ends, Stroke::new(1.0, ink.gamma_multiply(opacity)));
+                    }
+                }
+            }
+        }
+    }
+    if !highlights.is_empty() {
+        painter.add(highlights.shape(painter.clip_rect()));
+    }
+}
+
+/// Draws the cursor at its `corners`, in world positions, as opaque as
+/// it is `shown`, blurred along `times`, over the trail it leaves back to
+/// the corners of its `end`, drawn as `drawn`; `place` puts a world
+/// position on the screen as the viewport is drawn at a time along the
+/// blur.
+fn draw_cursor(
+    painter: &egui::Painter,
+    (corners, end, shown): ([Vec2; 4], Option<[Vec2; 4]>, f32),
+    drawn: Drawn,
+    times: &[(Drawn, f32)],
+    place: impl Fn(Drawn, f32, Vec2) -> Pos2,
+) {
+    if let Some(end) = end {
+        let to_screen = |w: Vec2| place(drawn, 0.0, w);
+        let [r, g, b, a] = CURSOR;
+        let color = color([r, g, b, a * STREAK_OPACITY]);
+        painter.add(trail_mesh(corners.map(to_screen), end.map(to_screen), color));
+    }
+    // Each time so faint that where all cover it shows as it would once.
+    let [r, g, b, a] = CURSOR;
+    let faint = color([r, g, b, 1.0 - (1.0 - a * shown).powf(1.0 / times.len() as f32)]);
+    for &(d, t) in times {
+        let points = corners.map(|c| place(d, t, c)).to_vec();
+        painter.add(EShape::convex_polygon(points, faint, Stroke::NONE));
+    }
+}
+
 /// Draws the overview of keys over `area`, in no more columns than fit,
 /// scrolled to `ed.help_scroll`, which it keeps in range.
 fn draw_help(ed: &mut Editor, painter: &egui::Painter, area: egui::Rect) {
@@ -686,14 +820,9 @@ impl Viewer {
             + (trail.scale / drawn.scale - 1.0).abs() * area.size().length() / 2.0;
         let count = |span: f32| ((span * ppp / BLUR_STEP).ceil() as usize).clamp(1, MAX_BLUR_SAMPLES);
         let samples = count(span);
-        // How the viewport is drawn each of `n` times along the blur, and
-        // how far along.
-        let times = |n: usize| -> Vec<(Drawn, f32)> {
-            (0..n).map(|k| k as f32 / n as f32).map(|t| (drawn.lerp(trail, t), t)).collect()
-        };
-        let page_times = times(samples);
-        let overlay_times = times(samples.min(MAX_OVERLAY_SAMPLES));
-        let highlight_times = times(samples.min(MAX_HIGHLIGHT_SAMPLES));
+        let page_times = blur_times(drawn, trail, samples);
+        let overlay_times = blur_times(drawn, trail, samples.min(MAX_OVERLAY_SAMPLES));
+        let highlight_times = blur_times(drawn, trail, samples.min(MAX_HIGHLIGHT_SAMPLES));
         for (k, &(d, t)) in page_times.iter().enumerate() {
             // Each time over the ones before by 1/(k+1), so all weigh the same.
             let tint = Color32::WHITE.gamma_multiply(1.0 / (k + 1) as f32);
@@ -735,109 +864,12 @@ impl Viewer {
         // page is drawn, as far as that is from where it goes.
         let reach = moved.reach();
         let wider = |d: Drawn| Drawn { scale: d.scale / (1.0 + 2.0 * reach * d.scale / view.size.min_element()), ..d };
-        let mut shapes = self.ed.window_shapes(i, wider(drawn), wider(trail));
-        let z = |s: &Shape| match s {
-            Shape::Highlight { z, .. }
-            | Shape::Quad { z, .. }
-            | Shape::Outline { z, .. }
-            | Shape::Rect { z, .. }
-            | Shape::Line { z, .. }
-            | Shape::Text { z, .. } => *z,
-        };
-        shapes.sort_by(|a, b| z(a).total_cmp(&z(b)));
-        // Highlights next to each other in drawing order are drawn at once.
-        let mut highlights = Highlights::times(highlight_times.len() as u32);
-        for shape in &shapes {
-            let highlight = matches!(shape, Shape::Highlight { .. });
-            if !highlight && !highlights.is_empty() {
-                let done = std::mem::replace(&mut highlights, Highlights::times(highlight_times.len() as u32));
-                painter.add(done.shape(painter.clip_rect()));
-            }
-            // Text is laid out once, at the view's zoom, and scaled each time:
-            // at a size of its own each time, egui would render its glyphs
-            // again at every size.
-            let galley = match shape {
-                Shape::Text { text, underline, size, color: [r, g, b], .. } => {
-                    let (font, ink) = (FontId::monospace(size * view.zoom), color([*r, *g, *b, 1.0]));
-                    let galley = painter.layout_no_wrap(text.clone(), font, ink);
-                    // Along the bottom of each row, not egui's underline,
-                    // which goes as high as a letter from another font
-                    // would be without fonts::Aligned moving it down.
-                    let at = |i: usize| galley.pos_from_cursor(CCursor::new(text[..i].chars().count()));
-                    let mut rows = Vec::new();
-                    let mut from = underline.start;
-                    let breaks = text[underline.clone()].match_indices('\n').map(|(i, _)| underline.start + i);
-                    for to in breaks.chain([underline.end]) {
-                        if from < to {
-                            let (a, b) = (at(from), at(to));
-                            rows.push([a.left_bottom(), egui::pos2(b.left(), a.bottom())]);
-                        }
-                        from = to + 1;
-                    }
-                    Some((galley, ink, rows))
-                }
-                _ => None,
-            };
-            // Each shape is blurred with the pages.
-            let times = if highlight { &highlight_times } else { &overlay_times };
-            for (k, &(d, t)) in times.iter().enumerate() {
-                let to_page = |page: usize, p: Vec2| screen(d)(view.to_world(page, p) + moved.offset(page, t));
-                let fade = |[r, g, b, a]: [f32; 4]| color([r, g, b, blur_alpha(a, k, times.len())]);
-                match shape {
-                    Shape::Highlight { page, quad, color, .. } => {
-                        highlights.push([quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(*page, p)), *color);
-                    }
-                    Shape::Quad { page, quad, color: c, .. } => {
-                        let points = [quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(*page, p)).to_vec();
-                        painter.add(EShape::convex_polygon(points, fade(*c), Stroke::NONE));
-                    }
-                    Shape::Outline { page, quad, color: c, .. } => {
-                        let points = [quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(*page, p)).to_vec();
-                        painter.add(EShape::closed_line(points, Stroke::new(OUTLINE_WIDTH, fade(*c))));
-                    }
-                    Shape::Rect { page, rect, color: c, .. } => {
-                        let r = egui::Rect::from_two_pos(to_page(*page, rect.min), to_page(*page, rect.max));
-                        painter.rect_filled(r, 0.0, fade(*c));
-                    }
-                    Shape::Line { page, from, to, color: c, .. } => {
-                        painter.line_segment([to_page(*page, *from), to_page(*page, *to)], Stroke::new(LINE_WIDTH, fade(*c)));
-                    }
-                    Shape::Text { page, at, .. } => {
-                        let Some((galley, ink, rows)) = &galley else { continue };
-                        let pos = to_page(*page, *at);
-                        let opacity = blur_alpha(1.0, k, times.len());
-                        let mut text = TextShape::new(pos, galley.clone(), *ink).with_opacity_factor(opacity);
-                        if d.scale != 1.0 {
-                            // Scaled about where it starts.
-                            text.transform(TSTransform::new(pos.to_vec2() * (1.0 - d.scale), d.scale));
-                        }
-                        painter.add(text);
-                        for row in rows {
-                            let ends = row.map(|p| pos + p.to_vec2() * d.scale);
-                            painter.line_segment(ends, Stroke::new(1.0, ink.gamma_multiply(opacity)));
-                        }
-                    }
-                }
-            }
-        }
-        if !highlights.is_empty() {
-            painter.add(highlights.shape(painter.clip_rect()));
-        }
-        if let Some((corners, end, shown)) = cursor {
+        let shapes = self.ed.window_shapes(i, wider(drawn), wider(trail));
+        let place = |d: Drawn, t: f32, page: usize, p: Vec2| screen(d)(view.to_world(page, p) + moved.offset(page, t));
+        draw_shapes(painter, shapes, view.zoom, &overlay_times, &highlight_times, place);
+        if let Some(cursor) = cursor {
             let page = self.ed.cursor.page;
-            if let Some(end) = end {
-                let to_screen = |w: Vec2| screen(drawn)(w + moved.offset(page, 0.0));
-                let [r, g, b, a] = CURSOR;
-                let color = color([r, g, b, a * STREAK_OPACITY]);
-                painter.add(trail_mesh(corners.map(to_screen), end.map(to_screen), color));
-            }
-            // Each time so faint that where all cover it shows as it would once.
-            let [r, g, b, a] = CURSOR;
-            let faint = color([r, g, b, 1.0 - (1.0 - a * shown).powf(1.0 / overlay_times.len() as f32)]);
-            for &(d, t) in &overlay_times {
-                let points = corners.map(|c| screen(d)(c + moved.offset(page, t))).to_vec();
-                painter.add(EShape::convex_polygon(points, faint, Stroke::NONE));
-            }
+            draw_cursor(painter, cursor, drawn, &overlay_times, |d, t, w| screen(d)(w + moved.offset(page, t)));
         }
     }
 
