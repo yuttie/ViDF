@@ -3,7 +3,10 @@
 //! as they move the cursor on the pages.
 
 use super::*;
-use crate::canvas::CELL;
+use crate::canvas::{text_rect, CELL, TEXT_SIZE};
+
+/// The item at the cursor, outlined so that what keys act on is seen.
+const AT_CURSOR: [f32; 4] = [0.25, 0.45, 1.0, 0.6];
 
 impl Editor {
     /// Shows the canvas in the current window, or the pages again,
@@ -89,7 +92,7 @@ impl Editor {
         }
         let n = self.count.unwrap_or(1) as i32;
         match k {
-            Key::Char(c @ ('g' | 'z' | '"' | 'Z')) => {
+            Key::Char(c @ ('g' | 'z' | ']' | '[' | '"' | 'c' | 'd' | 'Z')) => {
                 self.pending.push(c);
                 return;
             }
@@ -99,7 +102,15 @@ impl Editor {
             }
             Key::Char('+') | Key::Char('=') => self.zoom_canvas(1.1f32.powi(n)),
             Key::Char('-') => self.zoom_canvas(1.1f32.powi(-n)),
-            Key::Ctrl('g') => self.message = "canvas".into(),
+            Key::Ctrl('g') => {
+                let n = self.canvas.len();
+                self.message = format!("canvas: {n} item{}", if n == 1 { "" } else { "s" });
+            }
+            Key::Char('i') => self.start_canvas_insert(),
+            Key::Char('x') => self.delete_at_canvas_cursor(),
+            Key::Char('m') => self.start_move(),
+            Key::Char('u') => self.undo(),
+            Key::Ctrl('r') => self.redo(),
             Key::Ctrl('l') => self.hide_matches(),
             Key::Char(':') => self.start_line(Mode::Command),
             Key::Char('/' | '?') => self.fail("no search on the canvas"),
@@ -165,6 +176,14 @@ impl Editor {
             ("z", Key::Char('z')) => place(self, 0.5),
             ("z", Key::Char('t')) | ("z", Key::Enter) => place(self, 0.15),
             ("z", Key::Char('b')) => place(self, 0.85),
+            ("z", Key::Char('p')) => match self.canvas_item_at_cursor() {
+                Some(i) => self.fit_canvas(self.canvas[i].bounds()),
+                None => self.fail("nothing here"),
+            },
+            ("z", Key::Char('P')) => match self.canvas.iter().map(Item::bounds).reduce(union) {
+                Some(r) => self.fit_canvas(r),
+                None => self.fail("nothing on the canvas"),
+            },
             ("z", Key::Char(c @ ('h' | 'l' | 'H' | 'L'))) => {
                 let by = match c {
                     'h' | 'l' => 3.0 * 12.0 * self.canvas_view.zoom * n,
@@ -174,6 +193,13 @@ impl Editor {
                 self.keep_canvas_cursor_on_screen();
             }
             ("^W", k) if self.window_key(k, fx) => {}
+            ("]", Key::Char('a')) => (0..n as usize).for_each(|_| self.jump_item(true)),
+            ("[", Key::Char('a')) => (0..n as usize).for_each(|_| self.jump_item(false)),
+            ("d", Key::Char('d')) => self.delete_at_canvas_cursor(),
+            ("c", Key::Char(c)) => match swatch_by_key(c) {
+                Some(i) => self.recolor_at_canvas_cursor(i),
+                None => self.fail(format!("no color '{c}'")),
+            },
             ("\"", Key::Char(c)) => match swatch_by_key(c) {
                 Some(i) => {
                     self.color = i;
@@ -187,12 +213,264 @@ impl Editor {
         }
     }
 
+    /// The cell the cursor is on, in canvas units.
+    fn cursor_cell(&self) -> Rect {
+        Rect { min: self.canvas_cursor, max: self.canvas_cursor + CELL }
+    }
+
+    /// The item on top of those at the cursor's cell.
+    fn canvas_item_at_cursor(&self) -> Option<usize> {
+        let cell = self.cursor_cell();
+        self.canvas.iter().rposition(|it| it.touches(cell))
+    }
+
+    /// Fits `r`, in canvas units, on screen, and the cursor onto it.
+    fn fit_canvas(&mut self, r: Rect) {
+        let v = &mut self.canvas_view;
+        let room = (v.size - 2.0 * SCROLL_OFF).max(Vec2::ONE);
+        v.zoom = (room / r.size().max(Vec2::ONE)).min_element().clamp(crate::view::MIN_ZOOM, crate::view::MAX_ZOOM);
+        v.center = v.canvas_to_world(r.center());
+        self.keep_canvas_cursor_on_screen();
+    }
+
+    /// Goes to the next or previous item from the cursor, from the top
+    /// down and from the left on, onto the cell of its top-left corner.
+    fn jump_item(&mut self, forward: bool) {
+        let key = |p: Vec2| (p.y, p.x);
+        let mut cells: Vec<Vec2> = self.canvas.iter().map(|it| (it.bounds().min / CELL).floor() * CELL).collect();
+        cells.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
+        let c = key(self.canvas_cursor);
+        let target = if forward {
+            cells.iter().find(|&&p| key(p) > c).or(cells.first())
+        } else {
+            cells.iter().rev().find(|&&p| key(p) < c).or(cells.last())
+        };
+        match target {
+            Some(&p) => {
+                self.canvas_cursor = p;
+                self.follow_canvas_cursor();
+            }
+            None => {
+                self.message = "nothing on the canvas".into();
+                self.refused += 1;
+            }
+        }
+    }
+
+    fn delete_at_canvas_cursor(&mut self) {
+        let Some(i) = self.canvas_item_at_cursor() else { return self.fail("nothing here") };
+        self.snapshot();
+        let gone = self.canvas.remove(i);
+        self.message = format!("deleted {}", name(&gone));
+        self.changed();
+    }
+
+    /// Gives the item at the cursor the ink of swatch `i`.
+    fn recolor_at_canvas_cursor(&mut self, i: usize) {
+        let Some(j) = self.canvas_item_at_cursor() else { return self.fail("nothing here") };
+        let ink = PALETTE[i].ink;
+        let Item::Text { color, .. } = &self.canvas[j];
+        // No step to undo when nothing changes.
+        if *color != ink {
+            self.snapshot();
+            let Item::Text { color, .. } = &mut self.canvas[j];
+            *color = ink;
+            self.changed();
+        }
+        self.message = format!("{} {}", name(&self.canvas[j]), PALETTE[i].name);
+    }
+
+    /// Edits the text at the cursor, or starts writing new text there.
+    fn start_canvas_insert(&mut self) {
+        let text = self.canvas_item_at_cursor().filter(|&i| matches!(self.canvas[i], Item::Text { .. }));
+        self.line.clear();
+        self.canvas_insert = Some(match text {
+            Some(i) => {
+                let Item::Text { at, text, .. } = &self.canvas[i];
+                self.line = text.clone();
+                (*at, Some(i))
+            }
+            None => (self.canvas_cursor, None),
+        });
+        self.mode = Mode::Insert;
+        self.follow_canvas_insert();
+    }
+
+    /// The size and color of the text being written on the canvas.
+    fn canvas_insert_style(&self) -> (f32, [f32; 3]) {
+        match self.canvas_insert.and_then(|(_, i)| i).map(|i| &self.canvas[i]) {
+            Some(Item::Text { size, color, .. }) => (*size, *color),
+            None => (TEXT_SIZE, PALETTE[self.color].ink),
+        }
+    }
+
+    /// Shows the text being written on the canvas, and if not all of it
+    /// fits, its last line, which is typed on.
+    pub(super) fn follow_canvas_insert(&mut self) {
+        let Some((at, _)) = self.canvas_insert else { return };
+        let size = self.canvas_insert_style().0;
+        let r = text_rect(at, &self.written(), size);
+        let v = &mut self.canvas_view;
+        let world = |v: &View, r: Rect| Rect::from_corners(v.canvas_to_world(r.min), v.canvas_to_world(r.max));
+        let margin = SCROLL_OFF * v.zoom;
+        v.ensure_visible(world(v, r), margin);
+        let last = Rect { min: Vec2::new(r.min.x, r.max.y - LINE_HEIGHT * size), max: r.max };
+        v.ensure_visible(world(v, last), margin);
+    }
+
+    /// The text being written on the canvas, beside which the input
+    /// method offers what it may compose: what it covers, and where
+    /// across it the text composed starts, on the row it starts on, in
+    /// canvas units.
+    pub fn canvas_composing(&self) -> Option<(Rect, f32)> {
+        let (at, _) = self.canvas_insert?;
+        let size = self.canvas_insert_style().0;
+        let row = self.line.rsplit('\n').next().unwrap_or_default();
+        Some((text_rect(at, &self.written(), size), at.x + ui_width(row) * size))
+    }
+
+    pub(super) fn finish_canvas_insert(&mut self) {
+        self.mode = Mode::Normal;
+        let text = std::mem::take(&mut self.line).trim_end().to_owned();
+        let Some((at, editing)) = self.canvas_insert.take() else { return };
+        match editing {
+            Some(i) if text.is_empty() => {
+                self.snapshot();
+                self.canvas.remove(i);
+            }
+            // No step to undo when nothing changes.
+            Some(i) if matches!(&self.canvas[i], Item::Text { text: t, .. } if *t == text) => {}
+            Some(i) => {
+                self.snapshot();
+                let Item::Text { text: t, .. } = &mut self.canvas[i];
+                *t = text;
+            }
+            None if text.is_empty() => {}
+            None => {
+                self.snapshot();
+                self.canvas.push(Item::Text { at, text, size: TEXT_SIZE, color: PALETTE[self.color].ink });
+            }
+        }
+        self.changed();
+    }
+
+    /// Takes the item at the cursor to move it.
+    fn start_move(&mut self) {
+        let Some(i) = self.canvas_item_at_cursor() else { return self.fail("nothing here") };
+        self.moving = Some((i, self.canvas[i].clone()));
+        self.mode = Mode::Move;
+    }
+
+    pub(super) fn move_key(&mut self, k: Key) {
+        let Some(i) = self.moving.as_ref().map(|m| m.0) else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        if self.count_digit(k) {
+            return;
+        }
+        let n = self.count.take().unwrap_or(1) as f32;
+        let (x, y) = (Vec2::X * CELL * n, Vec2::Y * CELL * n);
+        let by = match k {
+            Key::Char('h') | Key::Left => -x,
+            Key::Char('l') | Key::Right => x,
+            Key::Char('k') | Key::Up => -y,
+            Key::Char('j') | Key::Down => y,
+            Key::Char('H') => -x * CELL_JUMP,
+            Key::Char('L') => x * CELL_JUMP,
+            Key::Char('K') => -y * CELL_JUMP,
+            Key::Char('J') => y * CELL_JUMP,
+            Key::Char(c @ ('+' | '=' | '-')) => {
+                let f = 1.1f32.powf(if c == '-' { -n } else { n });
+                self.canvas[i] = self.canvas[i].scaled(f);
+                self.follow_moving();
+                self.changed();
+                return;
+            }
+            Key::Enter | Key::Esc | Key::Ctrl('c') => return self.finish_move(),
+            _ => return self.fail("move it (h j k l), or drop it (Enter)"),
+        };
+        self.canvas[i] = self.canvas[i].moved(by);
+        self.canvas_cursor += by;
+        self.follow_moving();
+        self.changed();
+    }
+
+    /// Shows what is moved, and the cursor with it.
+    fn follow_moving(&mut self) {
+        let Some(i) = self.moving.as_ref().map(|m| m.0) else { return };
+        let v = &self.canvas_view;
+        let b = self.canvas[i].bounds();
+        let r = Rect::from_corners(v.canvas_to_world(b.min), v.canvas_to_world(b.max));
+        let margin = SCROLL_OFF * v.zoom;
+        self.canvas_view.ensure_visible(r, margin);
+        self.follow_canvas_cursor();
+    }
+
+    /// Leaves what is moved where it is, one step to undo.
+    fn finish_move(&mut self) {
+        self.mode = Mode::Normal;
+        let Some((i, was)) = self.moving.take() else { return };
+        if self.canvas[i] != was {
+            let mut before = self.canvas.clone();
+            before[i] = was;
+            self.undo.push((self.annots.clone(), before));
+            self.redo.clear();
+        }
+        self.changed();
+    }
+
     /// What to draw over the canvas in a window looking as `view` does,
     /// with its cursor on the cell at `cursor`, as seen as `drawn`,
     /// blurred back to `trail`; points are in canvas units.
-    pub(super) fn canvas_shapes(&self, _view: &View, _cursor: Vec2, _current: bool, _drawn: Drawn, _trail: Drawn) -> Vec<Shape> {
-        Vec::new()
+    pub(super) fn canvas_shapes(&self, view: &View, cursor: Vec2, current: bool, drawn: Drawn, trail: Drawn) -> Vec<Shape> {
+        let mut out = Vec::new();
+        let world = |r: Rect| Rect::from_corners(view.canvas_to_world(r.min), view.canvas_to_world(r.max));
+        let shows = |r: Rect| view.shows_rect_from(world(r), drawn, trail);
+        let editing = self.canvas_insert.and_then(|(_, i)| i);
+        for (i, it) in self.canvas.iter().enumerate() {
+            if Some(i) == editing || !shows(it.bounds()) {
+                continue;
+            }
+            match it {
+                Item::Text { at, text, size, color } => {
+                    out.push(Shape::Text { page: 0, at: *at, text: text.clone(), underline: 0..0, size: *size, color: *color, z: 2.0 });
+                }
+            }
+        }
+        if let Some((at, _)) = self.canvas_insert.filter(|_| current) {
+            let (size, color) = self.canvas_insert_style();
+            // What is composed underlined, and the text cursor after it.
+            let mut text = self.written();
+            let underline = self.line.len()..text.len();
+            text.push('|');
+            out.push(Shape::Text { page: 0, at, text, underline, size, color, z: 3.0 });
+        }
+        // What keys act on: the item at the cursor, or the one moved.
+        let cell = Rect { min: cursor, max: cursor + CELL };
+        let target = match self.mode {
+            Mode::Normal if current => self.canvas.iter().rposition(|it| it.touches(cell)),
+            Mode::Move if current => self.moving.as_ref().map(|m| m.0),
+            _ => None,
+        };
+        if let Some(b) = target.map(|i| self.canvas[i].bounds()) {
+            let quad = Quad { ul: b.min, ur: Vec2::new(b.max.x, b.min.y), ll: Vec2::new(b.min.x, b.max.y), lr: b.max };
+            out.push(Shape::Outline { page: 0, quad, color: AT_CURSOR, z: 4.0 });
+        }
+        out
     }
+}
+
+/// What an item is called in messages.
+fn name(it: &Item) -> &'static str {
+    match it {
+        Item::Text { .. } => "text",
+    }
+}
+
+/// The least rect that holds `a` and `b`.
+fn union(a: Rect, b: Rect) -> Rect {
+    Rect { min: a.min.min(b.min), max: a.max.max(b.max) }
 }
 
 #[cfg(test)]
@@ -301,5 +579,138 @@ mod tests {
         keys(&mut e, "/");
         assert_eq!(e.mode, Mode::Normal);
         assert_eq!(e.refused, 1);
+    }
+
+    fn text_of(it: &Item) -> &str {
+        let Item::Text { text, .. } = it;
+        text
+    }
+
+    #[test]
+    fn text_is_written_at_the_cursor_and_edited_there() {
+        let mut e = on_canvas();
+        keys(&mut e, "3j2lihello\nworld\x1b");
+        assert_eq!(e.mode, Mode::Normal);
+        assert_eq!(e.canvas.len(), 1);
+        let Item::Text { at, text, size, color } = &e.canvas[0];
+        assert_eq!((*at, text.as_str(), *size), (Vec2::new(2.0, 3.0) * CELL, "hello\nworld", TEXT_SIZE));
+        assert_eq!(*color, PALETTE[e.color].ink);
+        // On its second line, i edits it.
+        keys(&mut e, "jlli!\x1b");
+        assert_eq!(text_of(&e.canvas[0]), "hello\nworld!");
+        // Left as it was, it leaves nothing to undo; emptied, it goes.
+        let steps = e.undo.len();
+        keys(&mut e, "i\x1b");
+        assert_eq!(e.undo.len(), steps);
+        keys(&mut e, "i");
+        e.line.clear();
+        keys(&mut e, "\x1b");
+        assert!(e.canvas.is_empty());
+        keys(&mut e, "u");
+        assert_eq!(text_of(&e.canvas[0]), "hello\nworld!");
+        // Nothing typed, nothing written.
+        keys(&mut e, "10ji\x1b");
+        assert_eq!(e.canvas.len(), 1);
+    }
+
+    #[test]
+    fn text_being_written_shows_what_is_composed_and_stays_on_screen() {
+        let mut e = on_canvas();
+        keys(&mut e, "ia");
+        e.compose("bc");
+        let shapes = e.window_shapes(0, Drawn::still(e.canvas_view.center), Drawn::still(e.canvas_view.center));
+        let Some(Shape::Text { text, underline, .. }) = shapes.iter().find(|s| matches!(s, Shape::Text { .. })) else { panic!() };
+        assert_eq!((text.as_str(), underline.clone()), ("abc|", 1..3));
+        let (rect, x) = e.canvas_composing().unwrap();
+        assert!((x - (rect.min.x + ui_width("a") * TEXT_SIZE)).abs() < 1e-4);
+        // Line after line, down past the bottom of the window.
+        for _ in 0..40 {
+            keys(&mut e, "\n");
+        }
+        let (rect, _) = e.canvas_composing().unwrap();
+        let bottom = e.canvas_view.canvas_to_world(Vec2::new(0.0, rect.max.y)).y;
+        assert!(e.canvas_view.viewport().min.y <= bottom);
+        // The cursor is the text's own while it is written.
+        assert_eq!(e.cursor_corners(), None);
+    }
+
+    #[test]
+    fn items_are_deleted_recolored_and_moved_at_the_cursor() {
+        let mut e = on_canvas();
+        keys(&mut e, "iab\x1b");
+        keys(&mut e, "cg");
+        let Item::Text { color, .. } = &e.canvas[0];
+        assert_eq!(*color, PALETTE[1].ink);
+        assert_eq!(e.message, "text green");
+        // Moved by cells, and grown, in one step to undo.
+        let steps = e.undo.len();
+        keys(&mut e, "m2jl+\n");
+        assert_eq!(e.mode, Mode::Normal);
+        assert_eq!(e.undo.len(), steps + 1);
+        let Item::Text { at, size, .. } = &e.canvas[0];
+        assert_eq!(*at, Vec2::new(1.0, 2.0) * CELL);
+        assert!(*size > TEXT_SIZE);
+        // The cursor went with it, so it is still at it.
+        assert_eq!(e.canvas_cursor, *at);
+        keys(&mut e, "u");
+        let Item::Text { at, size, .. } = &e.canvas[0];
+        assert_eq!((*at, *size), (Vec2::ZERO, TEXT_SIZE));
+        // Taken and dropped where it was, nothing to undo.
+        keys(&mut e, "gg");
+        e.canvas_cursor = Vec2::ZERO;
+        let steps = e.undo.len();
+        keys(&mut e, "m\x1b");
+        assert_eq!(e.undo.len(), steps);
+        keys(&mut e, "x");
+        assert!(e.canvas.is_empty());
+        assert_eq!(e.message, "deleted text");
+        // Nothing there.
+        let before = e.refused;
+        keys(&mut e, "x");
+        keys(&mut e, "m");
+        keys(&mut e, "cr");
+        assert_eq!(e.refused, before + 3);
+        assert_eq!(e.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn annotation_jumps_go_from_item_to_item_top_down() {
+        let mut e = on_canvas();
+        for at in [Vec2::new(10.0, 10.0), Vec2::new(-30.0, 2.0), Vec2::new(0.0, 0.0)] {
+            e.canvas.push(Item::Text { at: at * CELL, text: "x".into(), size: TEXT_SIZE, color: [0.0; 3] });
+        }
+        keys(&mut e, "]a");
+        assert_eq!(e.canvas_cursor, Vec2::new(-30.0, 2.0) * CELL);
+        keys(&mut e, "]a");
+        assert_eq!(e.canvas_cursor, Vec2::new(10.0, 10.0) * CELL);
+        keys(&mut e, "]a");
+        assert_eq!(e.canvas_cursor, Vec2::ZERO);
+        keys(&mut e, "2[a");
+        assert_eq!(e.canvas_cursor, Vec2::new(-30.0, 2.0) * CELL);
+        assert!(e.canvas_view.viewport().contains(e.canvas_cursor_world().center()));
+        // zP fits them all.
+        keys(&mut e, "zP");
+        for it in &e.canvas {
+            let b = it.bounds();
+            let v = e.canvas_view.viewport();
+            assert!(v.contains(e.canvas_view.canvas_to_world(b.min)) && v.contains(e.canvas_view.canvas_to_world(b.max)));
+        }
+    }
+
+    #[test]
+    fn undo_and_clear_take_the_canvas_with_the_annotations() {
+        let mut e = on_canvas();
+        keys(&mut e, "iab\x1b");
+        keys(&mut e, "gc");
+        keys(&mut e, "vs");
+        assert_eq!((e.annots.len(), e.canvas.len()), (1, 1));
+        keys(&mut e, ":clear\n");
+        assert_eq!((e.annots.len(), e.canvas.len()), (0, 0));
+        keys(&mut e, "u");
+        assert_eq!((e.annots.len(), e.canvas.len()), (1, 1));
+        keys(&mut e, "uu");
+        assert_eq!((e.annots.len(), e.canvas.len()), (0, 0));
+        e.key(Key::Ctrl('r'));
+        assert_eq!((e.annots.len(), e.canvas.len()), (0, 1));
     }
 }

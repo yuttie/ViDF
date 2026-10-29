@@ -1044,8 +1044,14 @@ impl Viewer {
             let shaken = |d: Drawn| Drawn { center: d.center - Vec2::new(by / d.scale, 0.0), ..d };
             // Only while a note is written, in its window: in the other
             // modes keys are commands, which an input method would take.
-            if let Some((page, rect, x)) = self.ed.composing().filter(|_| current) {
-                let to_screen = |p: Vec2| screen(pages, shaken(drawn))(view.to_world(page, p));
+            let composing = match on_canvas {
+                true => self.ed.canvas_composing().map(|(rect, x)| (None, rect, x)),
+                false => self.ed.composing().map(|(page, rect, x)| (Some(page), rect, x)),
+            };
+            if let Some((page, rect, x)) = composing.filter(|_| current) {
+                let to_screen = |p: Vec2| {
+                    screen(pages, shaken(drawn))(page.map_or_else(|| view.canvas_to_world(p), |page| view.to_world(page, p)))
+                };
                 let rect = egui::Rect::from_two_pos(to_screen(rect.min), to_screen(rect.max));
                 // What it offers goes below the note, by where it composes.
                 let x = to_screen(Vec2::new(x, 0.0)).x;

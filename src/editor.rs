@@ -4,6 +4,7 @@ use std::ops::Range;
 
 use crate::geom::{Rect, Vec2};
 
+use crate::canvas::Item;
 use crate::annot::{leader_end, note_rect, wrap, CHAR_WIDTH, LINE_HEIGHT, swatch_by_key, swatch_by_name, ui_width, Annot, AnnotKind, NOTE_PADDING, NOTE_SIZE, PALETTE};
 use crate::layout::Layout;
 use crate::pdf::PageInfo;
@@ -42,6 +43,8 @@ pub enum Mode {
     /// Typing letters to label their matches on screen, and then a
     /// label to go to its match, as with flash.nvim.
     Jump,
+    /// Moving what is put on the canvas.
+    Move,
 }
 
 #[derive(Debug, PartialEq)]
@@ -155,8 +158,12 @@ pub struct Editor {
     pub view: View,
     pub annots: Vec<Annot>,
     saved: Vec<Annot>,
-    undo: Vec<Vec<Annot>>,
-    redo: Vec<Vec<Annot>>,
+    /// What is put on the canvas, which windows share as they share the
+    /// annotations.
+    pub canvas: Vec<Item>,
+    /// The annotations and the canvas before and after each change.
+    undo: Vec<(Vec<Annot>, Vec<Item>)>,
+    redo: Vec<(Vec<Annot>, Vec<Item>)>,
     pub cursor: Pos,
     /// Column kept by `j` and `k`, valid while the cursor stays where they
     /// left it.
@@ -187,6 +194,11 @@ pub struct Editor {
     insert: Option<(usize, Vec2, f32, Option<Vec2>)>,
     /// The annotation that the note being typed replaces.
     editing: Option<usize>,
+    /// Text being typed on the canvas: its top-left corner, and the item
+    /// that it replaces, if any.
+    canvas_insert: Option<(Vec2, Option<usize>)>,
+    /// What is moved on the canvas, and how it was.
+    moving: Option<(usize, Item)>,
     /// What the input method composes for the command line or the note
     /// being written, shown after its text until it comes as keys or is
     /// dropped.
@@ -353,7 +365,7 @@ impl Editor {
     }
 
     fn snapshot(&mut self) {
-        self.undo.push(self.annots.clone());
+        self.undo.push((self.annots.clone(), self.canvas.clone()));
         self.redo.clear();
     }
 
@@ -388,6 +400,10 @@ impl Editor {
                 self.help_key(k);
             }
             Mode::Jump => self.jump_key(k, &mut fx),
+            Mode::Move => {
+                self.message.clear();
+                self.move_key(k);
+            }
         }
         // What is composed is for the mode it was composed in.
         if self.mode != before.1 {
@@ -1352,8 +1368,9 @@ impl Editor {
 
     fn undo(&mut self) {
         match self.undo.pop() {
-            Some(prev) => {
-                self.redo.push(std::mem::replace(&mut self.annots, prev));
+            Some((annots, canvas)) => {
+                let now = (std::mem::replace(&mut self.annots, annots), std::mem::replace(&mut self.canvas, canvas));
+                self.redo.push(now);
                 self.changed();
             }
             None => self.fail("already at oldest change"),
@@ -1362,8 +1379,9 @@ impl Editor {
 
     fn redo(&mut self) {
         match self.redo.pop() {
-            Some(next) => {
-                self.undo.push(std::mem::replace(&mut self.annots, next));
+            Some((annots, canvas)) => {
+                let now = (std::mem::replace(&mut self.annots, annots), std::mem::replace(&mut self.canvas, canvas));
+                self.undo.push(now);
                 self.changed();
             }
             None => self.fail("already at newest change"),
@@ -1506,6 +1524,7 @@ impl Editor {
     /// Shows the note being written, and if not all of it fits, its last
     /// line, which is typed on.
     fn follow_insert(&mut self) {
+        self.follow_canvas_insert();
         if let Some((page, at, width, _)) = self.insert {
             let margin = SCROLL_OFF * self.view.zoom;
             let r = note_rect(at, width, &self.written(), NOTE_SIZE);
@@ -1649,6 +1668,7 @@ impl Editor {
                 self.fail(if self.mode == Mode::Place { PLACE_PASTE_HINT } else { PASTE_HINT });
             }
             Mode::Help => {}
+            Mode::Move => self.fail(PASTE_HINT),
             Mode::Jump => self.type_jump(&one_line()),
         }
         self.changed();
@@ -1673,6 +1693,9 @@ impl Editor {
     }
 
     fn finish_insert(&mut self) {
+        if self.canvas_insert.is_some() {
+            return self.finish_canvas_insert();
+        }
         self.mode = Mode::Normal;
         let text = std::mem::take(&mut self.line).trim_end().to_owned();
         let (Some((page, at, width, anchor)), editing) = (self.insert.take(), self.editing.take()) else { return };
@@ -1957,11 +1980,12 @@ impl Editor {
             n if n.len() >= 2 && "only".starts_with(n) => self.only_window(),
             n if n.len() >= 3 && "canvas".starts_with(n) => self.toggle_canvas(),
             "clear" => {
-                if self.annots.is_empty() {
+                if self.annots.is_empty() && self.canvas.is_empty() {
                     self.fail("no annotations");
                 } else {
                     self.snapshot();
                     self.annots.clear();
+                    self.canvas.clear();
                     self.changed();
                     self.message = "cleared all annotations; :w restores the original PDF".into();
                 }
@@ -2249,6 +2273,7 @@ impl Editor {
             Mode::Place if self.placing.is_some_and(|p| p.mark.is_some()) => "-- PLACE AREA -- (v keeps it, Enter writes)".into(),
             Mode::Place => "-- PLACE -- (h j k l move, v marks an area, Enter writes)".into(),
             Mode::Insert => "-- INSERT -- (Esc to finish)".into(),
+            Mode::Move => "-- MOVE -- (h j k l move it, + - size it, Enter or Esc drops it)".into(),
             Mode::Normal => String::new(),
         };
         // The first letter of a label of two typed, with a command begun
