@@ -409,6 +409,11 @@ impl Editor {
     }
 
     pub fn key(&mut self, k: Key) -> Vec<Effect> {
+        // What the pointer is doing ends first, as a key may change what
+        // it is doing it to.
+        if self.gesture.is_some() {
+            self.release();
+        }
         let mut fx = Vec::new();
         let before = (self.cursor, self.mode, self.view.zoom, self.on_canvas, self.canvas_cursor, self.canvas_view.zoom);
         let refused = self.refused;

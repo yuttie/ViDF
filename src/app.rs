@@ -127,9 +127,10 @@ struct Viewer {
     /// Where each window's pages or canvas were drawn last frame, in the
     /// editor's numbering, for the pointer to find them by.
     areas: Vec<egui::Rect>,
-    /// The window a button of the pointer was pressed on, until let go,
-    /// and where it last was if it pans the canvas rather than drawing.
-    held: Option<(usize, Option<Pos2>)>,
+    /// The id of the window a button of the pointer was pressed on, until
+    /// let go, and where it last was if it pans the canvas rather than
+    /// drawing; ids stay as keys close windows and number the rest anew.
+    held: Option<(u64, Option<Pos2>)>,
     blink: Blink,
     shake: Shake,
     /// The editor's `refused` as last shaken for.
@@ -868,7 +869,7 @@ impl Viewer {
                     let Some(i) = self.window_at(pos).filter(|&i| self.ed.window_on_canvas(i)) else { continue };
                     let tool = match button {
                         egui::PointerButton::Middle => {
-                            self.held = Some((i, Some(pos)));
+                            self.held = Some((self.ed.window_id(i), Some(pos)));
                             continue;
                         }
                         egui::PointerButton::Primary if modifiers.ctrl => Tool::Hand,
@@ -877,18 +878,24 @@ impl Viewer {
                         _ => continue,
                     };
                     if self.ed.press(i, tool, self.canvas_point(i, pos)) {
-                        self.held = Some((i, None));
+                        self.held = Some((self.ed.window_id(i), None));
                     }
                 }
                 Event::PointerMoved(pos) => {
                     at = Some(pos);
-                    match self.held {
-                        Some((i, Some(last))) => {
+                    let Some((id, last)) = self.held else { continue };
+                    // Gone, or showing the pages again, as keys may leave it.
+                    let window = (0..self.ed.window_count()).find(|&i| self.ed.window_id(i) == id);
+                    let Some(i) = window.filter(|&i| self.ed.window_on_canvas(i) && i < self.areas.len()) else {
+                        self.held = None;
+                        continue;
+                    };
+                    match last {
+                        Some(last) => {
                             self.ed.pan_canvas(i, Vec2::new(pos.x - last.x, pos.y - last.y));
-                            self.held = Some((i, Some(pos)));
+                            self.held = Some((id, Some(pos)));
                         }
-                        Some((i, None)) => self.ed.drag(self.canvas_point(i, pos)),
-                        None => {}
+                        None => self.ed.drag(self.canvas_point(i, pos)),
                     }
                 }
                 Event::PointerButton { pressed: false, .. } | Event::PointerGone => {

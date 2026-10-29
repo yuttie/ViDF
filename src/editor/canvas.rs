@@ -1194,4 +1194,25 @@ mod tests {
         keys(&mut e, "\n");
         assert_eq!(e.clip, Some((0, area)));
     }
+
+    #[test]
+    fn keys_end_what_the_pointer_is_doing_first() {
+        let mut e = on_canvas();
+        e.canvas.push(Item::Text { at: Vec2::ZERO, text: "ab".into(), size: TEXT_SIZE, color: [0.0; 3] });
+        assert!(e.press(0, Tool::Hand, Vec2::new(2.0, 2.0)));
+        e.drag(Vec2::new(5.0, 2.0));
+        // The text moved is where the key leaves it, still at the cursor,
+        // and the drag goes on with nothing.
+        keys(&mut e, "x");
+        assert!(e.canvas.is_empty());
+        e.drag(Vec2::new(50.0, 2.0));
+        e.release();
+        keys(&mut e, "u");
+        assert_eq!(e.canvas[0].bounds().min, Vec2::new(3.0, 0.0));
+        // A line being drawn is kept as the key comes.
+        e.press(0, Tool::Pen, Vec2::ZERO);
+        e.drag(Vec2::new(30.0, 0.0));
+        keys(&mut e, "gc");
+        assert_eq!(e.canvas.len(), 2);
+    }
 }
