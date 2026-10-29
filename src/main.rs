@@ -1,5 +1,6 @@
 mod annot;
 mod app;
+mod canvas;
 mod cjk_coverage;
 mod editor;
 mod fonts;

@@ -56,6 +56,33 @@ impl View {
         v
     }
 
+    /// A view of the canvas, which has no pages to keep it to, at `zoom`,
+    /// with the canvas's origin at the top left, in from the corner.
+    pub fn canvas(size: Vec2, zoom: f32) -> Self {
+        let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        let center = Vec2::new(size.x / 2.0, -size.y / 2.0) - Vec2::new(PAGE_GAP, -PAGE_GAP) * zoom;
+        View { zoom, center, size, ..Default::default() }
+    }
+
+    /// Where a point of the canvas is in world units, as a point of a page
+    /// is: a canvas unit is `zoom` of them, and y grows up.
+    pub fn canvas_to_world(&self, p: Vec2) -> Vec2 {
+        Vec2::new(p.x, -p.y) * self.zoom
+    }
+
+    /// The point of the canvas at world position `w`.
+    pub fn canvas_at(&self, w: Vec2) -> Vec2 {
+        Vec2::new(w.x, -w.y) / self.zoom
+    }
+
+    /// Zooms by `factor`, keeping the point of the canvas `p` where it is
+    /// on screen.
+    pub fn zoom_canvas_about(&mut self, factor: f32, p: Vec2) {
+        let off = self.canvas_to_world(p) - self.center;
+        self.zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.center = self.canvas_to_world(p) - off;
+    }
+
     pub fn layout(&self) -> &Layout {
         &self.layout
     }

@@ -33,6 +33,14 @@ const STATUS_FONT: f32 = 14.0;
 /// Largest rendered page side in pixels; bounds memory at high zoom.
 const MAX_TEXTURE: f32 = 6144.0;
 const BACKGROUND: Color32 = Color32::from_rgb(46, 46, 51);
+/// The canvas, as the paper of a notebook, dotted at every other cell
+/// across and every cell down, about 5 mm apart.
+const PAPER: Color32 = Color32::from_rgb(250, 250, 245);
+const PAPER_DOT: Color32 = Color32::from_rgb(200, 200, 195);
+/// Width of a dot on the paper, and the least room between dots, as
+/// those between are left out when zoomed out, in logical pixels.
+const PAPER_DOT_SIZE: f32 = 1.5;
+const PAPER_DOT_ROOM: f32 = 10.0;
 const STATUS_BACKGROUND: Color32 = Color32::from_rgb(26, 26, 31);
 const STATUS_TEXT: Color32 = Color32::from_rgb(230, 230, 230);
 /// Each window's status line, once the screen is split, as Vim's
@@ -86,6 +94,10 @@ struct Pane {
     glide: Glide,
     page_glide: PageGlide,
     cursor: CursorTrail,
+    /// How the canvas is drawn as it glides, and the trail of the cursor
+    /// on it, kept apart from the pages' as the canvas is elsewhere.
+    canvas_glide: Glide,
+    canvas_cursor: CursorTrail,
 }
 
 impl Pane {
@@ -483,6 +495,29 @@ fn draw_cursor(
     }
 }
 
+/// Dots the paper of the canvas over `area`, drawn as `d` by `view`, on
+/// the corners of cells, at every other one across and every one down,
+/// or as many of those as leave room between them.
+fn draw_paper_dots(painter: &egui::Painter, area: egui::Rect, view: &View, d: Drawn) {
+    let mut step = crate::canvas::CELL * Vec2::new(2.0, 1.0);
+    while step.min_element() * view.zoom * d.scale < PAPER_DOT_ROOM {
+        step *= 2.0;
+    }
+    let to_screen = screen(area, d);
+    let world = |p: Pos2| d.center + Vec2::new(p.x - area.center().x, area.center().y - p.y) / d.scale;
+    let (a, b) = (view.canvas_at(world(area.left_top())), view.canvas_at(world(area.right_bottom())));
+    let (first, last) = ((a / step).ceil(), (b / step).floor());
+    let mut mesh = egui::Mesh::default();
+    let half = egui::vec2(PAPER_DOT_SIZE, PAPER_DOT_SIZE) / 2.0;
+    for y in first.y as i64..=last.y as i64 {
+        for x in first.x as i64..=last.x as i64 {
+            let at = to_screen(view.canvas_to_world(Vec2::new(x as f32, y as f32) * step));
+            mesh.add_colored_rect(egui::Rect::from_min_max(at - half, at + half), PAPER_DOT);
+        }
+    }
+    painter.add(mesh);
+}
+
 /// Draws the overview of keys over `area`, in no more columns than fit,
 /// scrolled to `ed.help_scroll`, which it keeps in range.
 fn draw_help(ed: &mut Editor, painter: &egui::Painter, area: egui::Rect) {
@@ -780,7 +815,7 @@ impl Viewer {
         let current = self.ed.current_window();
         let order = std::iter::once(current).chain((0..self.panes.len()).filter(|&i| i != current));
         let mut took = false;
-        for i in order {
+        for i in order.filter(|&i| !self.ed.window_on_canvas(i)) {
             // Out of the others while it looks in them.
             let mut pane = std::mem::take(&mut self.panes[i]);
             let others = &self.panes;
@@ -873,10 +908,40 @@ impl Viewer {
         }
     }
 
-    /// The corners of the cursor shown, in world positions.
+    /// The corners of the cursor shown, in world positions of what the
+    /// current window shows.
     fn cursor_corners(&self) -> Option<[Vec2; 4]> {
-        let (page, q) = self.ed.cursor_quad()?;
-        Some([q.ul, q.ur, q.lr, q.ll].map(|p| self.ed.view.to_world(page, p)))
+        self.ed.cursor_corners()
+    }
+
+    /// Draws window `i`'s canvas and what is over it as seen as `drawn`,
+    /// blurred from there back to `trail`, and over everything the
+    /// cursor, as `draw_pages` draws the pages.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_canvas(
+        &self,
+        i: usize,
+        painter: &egui::Painter,
+        area: egui::Rect,
+        ppp: f32,
+        drawn: Drawn,
+        trail: Drawn,
+        cursor: Option<([Vec2; 4], Option<[Vec2; 4]>, f32)>,
+    ) {
+        let view = self.ed.window_canvas_view(i);
+        painter.rect_filled(area, 0.0, PAPER);
+        draw_paper_dots(painter, area, view, drawn);
+        let span = (trail.center - drawn.center).length() * drawn.scale
+            + (trail.scale / drawn.scale - 1.0).abs() * area.size().length() / 2.0;
+        let samples = ((span * ppp / BLUR_STEP).ceil() as usize).clamp(1, MAX_OVERLAY_SAMPLES);
+        let overlay_times = blur_times(drawn, trail, samples);
+        let highlight_times = blur_times(drawn, trail, samples.min(MAX_HIGHLIGHT_SAMPLES));
+        let shapes = self.ed.window_shapes(i, drawn, trail);
+        let place = |d: Drawn, _: f32, _: usize, p: Vec2| screen(area, d)(view.canvas_to_world(p));
+        draw_shapes(painter, shapes, view.zoom, &overlay_times, &highlight_times, place);
+        if let Some(cursor) = cursor {
+            draw_cursor(painter, cursor, drawn, &overlay_times, |d, _, w| screen(area, d)(w));
+        }
     }
 
     fn status_bar(&self, ui: &mut egui::Ui) {
@@ -951,12 +1016,20 @@ impl Viewer {
             let current = i == self.ed.current_window();
             // Only the current window shows the cursor, as in Vim.
             let corners = if current { self.cursor_corners() } else { None };
-            let (view, pane) = (self.ed.window_view(i), &mut self.panes[i]);
-            let drawn = pane.glide.step(view, dt);
-            pane.page_glide.step(view, drawn, dt);
-            let end = pane.cursor.step(view, corners, dt);
-            moving |= pane.glide.moving(view) || pane.page_glide.moving(view) || pane.cursor.moving(corners);
-            let trail = pane.glide.trail(drawn);
+            let on_canvas = self.ed.window_on_canvas(i);
+            let pane = &mut self.panes[i];
+            let (view, glide, cursor_trail) = match on_canvas {
+                true => (self.ed.window_canvas_view(i), &mut pane.canvas_glide, &mut pane.canvas_cursor),
+                false => (self.ed.window_view(i), &mut pane.glide, &mut pane.cursor),
+            };
+            let drawn = glide.step(view, dt);
+            if !on_canvas {
+                pane.page_glide.step(view, drawn, dt);
+                moving |= pane.page_glide.moving(view);
+            }
+            let end = cursor_trail.step(view, corners, dt);
+            moving |= glide.moving(view) || cursor_trail.moving(corners);
+            let trail = glide.trail(drawn);
             let mut cursor = None;
             if current {
                 // The overview of keys all but hides the cursor, which stays
@@ -981,7 +1054,11 @@ impl Viewer {
                 let ime = egui::output::IMEOutput { purpose, rect, cursor_rect, should_interrupt_composition: false };
                 ui.ctx().output_mut(|o| o.ime = Some(ime));
             }
-            self.draw_pages(i, &ui.painter_at(pages), pages, ppp, shaken(drawn), shaken(trail), cursor);
+            if on_canvas {
+                self.draw_canvas(i, &ui.painter_at(pages), pages, ppp, shaken(drawn), shaken(trail), cursor);
+            } else {
+                self.draw_pages(i, &ui.painter_at(pages), pages, ppp, shaken(drawn), shaken(trail), cursor);
+            }
         }
         if moving {
             ui.ctx().request_repaint();
@@ -2090,8 +2167,12 @@ mod e2e {
             && v.ed.text.pages.iter().all(Option::is_some)
             && v.panes.iter().all(|p| p.pages.iter().all(|p| p.requested.is_none()))
             && v.panes.iter().enumerate().all(|(i, p)| {
-                let view = v.ed.window_view(i);
                 let cursor = cursor.filter(|_| i == v.ed.current_window());
+                if v.ed.window_on_canvas(i) {
+                    let view = v.ed.window_canvas_view(i);
+                    return !p.canvas_glide.moving(view) && !p.canvas_cursor.moving(cursor);
+                }
+                let view = v.ed.window_view(i);
                 !p.glide.moving(view) && !p.page_glide.moving(view) && !p.cursor.moving(cursor)
             })
             && !v.shake.moving();

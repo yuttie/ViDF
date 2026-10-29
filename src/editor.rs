@@ -11,6 +11,8 @@ use crate::split::Split;
 use crate::text::{DocText, PageText, Pos, Quad};
 use crate::view::{Drawn, View};
 
+mod canvas;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Key {
     Char(char),
@@ -142,6 +144,9 @@ struct Window {
     view: View,
     cursor: Pos,
     sticky_x: Option<(Pos, f32)>,
+    on_canvas: bool,
+    canvas_view: View,
+    canvas_cursor: Vec2,
 }
 
 #[derive(Default)]
@@ -156,6 +161,12 @@ pub struct Editor {
     /// Column kept by `j` and `k`, valid while the cursor stays where they
     /// left it.
     sticky_x: Option<(Pos, f32)>,
+    /// Whether the window shows the canvas rather than the pages, where it
+    /// looks on the canvas, and the top-left corner of the cell of the
+    /// canvas its cursor is on. The pages are kept as they were.
+    on_canvas: bool,
+    canvas_view: View,
+    canvas_cursor: Vec2,
     anchor: Pos,
     pub mode: Mode,
     pending: String,
@@ -246,6 +257,9 @@ impl Editor {
         self.text.pages = vec![None; pages.len()];
         self.text.hidden.clear();
         self.view = View::new(pages, viewport);
+        // At the zoom of the pages, so that what is clipped from them is
+        // the size it was.
+        (self.on_canvas, self.canvas_view, self.canvas_cursor) = (false, View::canvas(viewport, self.view.zoom), Vec2::ZERO);
         (self.windows, self.split, self.current, self.previous) = (Vec::new(), Split::default(), 0, None);
         self.saved = annots.clone();
         self.annots = annots;
@@ -345,12 +359,16 @@ impl Editor {
 
     pub fn key(&mut self, k: Key) -> Vec<Effect> {
         let mut fx = Vec::new();
-        let before = (self.cursor, self.mode, self.view.zoom);
+        let before = (self.cursor, self.mode, self.view.zoom, self.on_canvas, self.canvas_cursor, self.canvas_view.zoom);
         let refused = self.refused;
         // Where the view was, or for a search being typed, where it was as
         // the search began.
         let center = if matches!(self.mode, Mode::Search { .. }) { self.line_view } else { self.view.center };
         match self.mode {
+            Mode::Normal if self.on_canvas => {
+                self.message.clear();
+                self.canvas_normal(k, &mut fx);
+            }
             Mode::Normal => {
                 self.message.clear();
                 self.normal(k, &mut fx);
@@ -388,7 +406,7 @@ impl Editor {
         }
         // Once for the key, as when each of `3]a` finds no annotation.
         self.refused = self.refused.min(refused + 1);
-        if (self.cursor, self.mode, self.view.zoom) != before {
+        if (self.cursor, self.mode, self.view.zoom, self.on_canvas, self.canvas_cursor, self.canvas_view.zoom) != before {
             self.changed();
         }
         fx
@@ -741,6 +759,7 @@ impl Editor {
                 self.view.show_page(self.view.nearest_laid_out(page.min(self.view.pages.len().saturating_sub(1))));
                 self.follow_cursor();
             }
+            ("g", Key::Char('c')) => self.toggle_canvas(),
             ("z", Key::Char('z')) => self.place_cursor(0.5),
             ("z", Key::Char('t')) | ("z", Key::Enter) => self.place_cursor(0.15),
             ("z", Key::Char('b')) => self.place_cursor(0.85),
@@ -831,9 +850,19 @@ impl Editor {
         self.windows.get(i).map_or(0, |w| w.id)
     }
 
-    /// Where window `i` looks.
+    /// Where window `i` looks on the pages.
     pub fn window_view(&self, i: usize) -> &View {
         if i == self.current { &self.view } else { &self.windows[i].view }
+    }
+
+    /// Whether window `i` shows the canvas rather than the pages.
+    pub fn window_on_canvas(&self, i: usize) -> bool {
+        if i == self.current { self.on_canvas } else { self.windows[i].on_canvas }
+    }
+
+    /// Where window `i` looks on the canvas.
+    pub fn window_canvas_view(&self, i: usize) -> &View {
+        if i == self.current { &self.canvas_view } else { &self.windows[i].canvas_view }
     }
 
     /// Where each window is in `area`, in order on screen, y down.
@@ -851,6 +880,7 @@ impl Editor {
         let jumping = i == self.current && self.mode == Mode::Jump;
         let writing = i == self.current && matches!(self.mode, Mode::Place | Mode::Insert);
         self.with_window(i, |e| {
+            e.resize_canvas(size);
             if e.view.size == size {
                 return;
             }
@@ -891,6 +921,9 @@ impl Editor {
         std::mem::swap(&mut self.view, &mut w.view);
         std::mem::swap(&mut self.cursor, &mut w.cursor);
         std::mem::swap(&mut self.sticky_x, &mut w.sticky_x);
+        std::mem::swap(&mut self.on_canvas, &mut w.on_canvas);
+        std::mem::swap(&mut self.canvas_view, &mut w.canvas_view);
+        std::mem::swap(&mut self.canvas_cursor, &mut w.canvas_cursor);
         // The text of pages left out of the view is not gone to.
         self.text.hidden = (0..self.view.pages.len()).map(|p| !self.view.laid_out(p)).collect();
     }
@@ -924,7 +957,15 @@ impl Editor {
             self.windows.push(Window::default());
         }
         self.next_id += 1;
-        let w = Window { id: self.next_id, view: self.view.clone(), cursor: self.cursor, sticky_x: self.sticky_x };
+        let w = Window {
+            id: self.next_id,
+            view: self.view.clone(),
+            cursor: self.cursor,
+            sticky_x: self.sticky_x,
+            on_canvas: self.on_canvas,
+            canvas_view: self.canvas_view.clone(),
+            canvas_cursor: self.canvas_cursor,
+        };
         self.windows.push(w);
         let i = self.windows.len() - 1;
         self.split.insert(self.current, i, across);
@@ -1007,11 +1048,12 @@ impl Editor {
     /// down, as far as there are, along the cursor's line or column, as
     /// ^W h, j, k and l do.
     fn window_beside(&mut self, dir: Vec2) {
-        let v = self.view.viewport();
+        let (v, cursor) = match self.on_canvas {
+            true => (self.canvas_view.viewport(), Some(self.canvas_cursor_world())),
+            false => (self.view.viewport(), self.cursor_world()),
+        };
         // From the top left, y down as on screen.
-        let at = self.cursor_world().map_or(Vec2::splat(0.5), |r| {
-            Vec2::new(r.center().x - v.min.x, v.max.y - r.center().y) / v.size()
-        });
+        let at = cursor.map_or(Vec2::splat(0.5), |r| Vec2::new(r.center().x - v.min.x, v.max.y - r.center().y) / v.size());
         match self.split.beside(self.current, at, dir, self.count.unwrap_or(1)) {
             Some(i) => self.go_to_window(i),
             None => self.refused += 1,
@@ -1086,8 +1128,16 @@ impl Editor {
     }
 
     fn zoom(&mut self, factor: f32) {
+        if self.on_canvas {
+            return self.zoom_canvas(factor);
+        }
         self.view.set_zoom(self.view.zoom * factor);
         self.follow_cursor();
+    }
+
+    /// The zoom of what the window shows.
+    fn shown_zoom(&self) -> f32 {
+        if self.on_canvas { self.canvas_view.zoom } else { self.view.zoom }
     }
 
     fn info(&self) -> String {
@@ -1905,6 +1955,7 @@ impl Editor {
             n if n.len() >= 2 && "vsplit".starts_with(n) => self.split_window(true),
             n if n.len() >= 3 && "close".starts_with(n) => self.close_window(self.current),
             n if n.len() >= 2 && "only".starts_with(n) => self.only_window(),
+            n if n.len() >= 3 && "canvas".starts_with(n) => self.toggle_canvas(),
             "clear" => {
                 if self.annots.is_empty() {
                     self.fail("no annotations");
@@ -1932,9 +1983,9 @@ impl Editor {
             "layout" => self.set_layout(arg),
             "zoom" => match arg.trim_end_matches('%').parse::<f32>() {
                 // NaN parses too, but would panic laying the view out.
-                Ok(z) if !z.is_nan() => self.zoom(z / 100.0 / self.view.zoom),
+                Ok(z) if !z.is_nan() => self.zoom(z / 100.0 / self.shown_zoom()),
                 _ => {
-                    self.message = format!("zoom: {:.0}%", self.view.zoom * 100.0);
+                    self.message = format!("zoom: {:.0}%", self.shown_zoom() * 100.0);
                     if !arg.is_empty() {
                         self.refused += 1;
                     }
@@ -1948,6 +1999,7 @@ impl Editor {
             }
             _ => match name.parse::<usize>() {
                 Ok(page) => {
+                    self.on_canvas = false;
                     let page = page.saturating_sub(1).min(self.view.pages.len().saturating_sub(1));
                     let page = self.view.nearest_laid_out(page);
                     self.cursor = self.goto_page(page);
@@ -2031,7 +2083,9 @@ impl Editor {
     /// selection and the match of a search being typed.
     pub fn window_shapes(&self, i: usize, drawn: Drawn, trail: Drawn) -> Vec<Shape> {
         match self.windows.get(i).filter(|_| i != self.current) {
+            Some(w) if w.on_canvas => self.canvas_shapes(&w.canvas_view, w.canvas_cursor, false, drawn, trail),
             Some(w) => self.shapes_in(&w.view, w.cursor, false, drawn, trail),
+            None if self.on_canvas => self.canvas_shapes(&self.canvas_view, self.canvas_cursor, true, drawn, trail),
             None => self.shapes(drawn, trail),
         }
     }
@@ -2165,8 +2219,22 @@ impl Editor {
 
     /// The page and quad of the glyph at the cursor, if it is shown.
     pub fn cursor_quad(&self) -> Option<(usize, Quad)> {
-        let g = self.text.glyph(self.cursor).filter(|_| !matches!(self.mode, Mode::Insert | Mode::Place))?;
+        let g = self.text.glyph(self.cursor).filter(|_| !self.on_canvas && !matches!(self.mode, Mode::Insert | Mode::Place))?;
         Some((self.cursor.page, g.quad))
+    }
+
+    /// The corners of the cursor shown, in world positions of what the
+    /// current window shows.
+    pub fn cursor_corners(&self) -> Option<[Vec2; 4]> {
+        if !self.on_canvas {
+            let (page, q) = self.cursor_quad()?;
+            return Some([q.ul, q.ur, q.lr, q.ll].map(|p| self.view.to_world(page, p)));
+        }
+        if self.mode == Mode::Insert {
+            return None;
+        }
+        let r = self.canvas_cursor_world();
+        Some([Vec2::new(r.min.x, r.max.y), r.max, Vec2::new(r.max.x, r.min.y), r.min])
     }
 
     pub fn status(&self) -> (String, String) {
@@ -2199,10 +2267,13 @@ impl Editor {
 
     /// Where window `i` is in the document: the page and the zoom.
     pub fn window_ruler(&self, i: usize) -> String {
-        let (view, cursor) = match self.windows.get(i).filter(|_| i != self.current) {
-            Some(w) => (&w.view, w.cursor),
-            None => (&self.view, self.cursor),
+        let (view, cursor, canvas) = match self.windows.get(i).filter(|_| i != self.current) {
+            Some(w) => (&w.view, w.cursor, w.on_canvas.then_some(&w.canvas_view)),
+            None => (&self.view, self.cursor, self.on_canvas.then_some(&self.canvas_view)),
         };
+        if let Some(view) = canvas {
+            return format!("canvas  {:.0}%", view.zoom * 100.0);
+        }
         format!("{}/{}  {:.0}%", self.page_in(view, cursor) + 1, view.pages.len(), view.zoom * 100.0)
     }
 }
@@ -2311,7 +2382,7 @@ mod tests {
 
     /// Pages of 600x800pt in a 624x400 viewport; `text[i]` says whether
     /// page `i` has the sample text or none, like a scanned figure.
-    fn editor_pages(text: &[bool]) -> Editor {
+    pub(super) fn editor_pages(text: &[bool]) -> Editor {
         let mut e = Editor::default();
         let page = PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
         e.open(vec![page; text.len()], vec![], Vec2::new(624.0, 400.0));
@@ -2321,7 +2392,7 @@ mod tests {
         e
     }
 
-    fn editor() -> Editor {
+    pub(super) fn editor() -> Editor {
         editor_pages(&[true, true])
     }
 
@@ -2354,7 +2425,7 @@ mod tests {
         t
     }
 
-    fn keys(e: &mut Editor, s: &str) -> Vec<Effect> {
+    pub(super) fn keys(e: &mut Editor, s: &str) -> Vec<Effect> {
         s.chars()
             .flat_map(|c| {
                 let k = match c {
@@ -2383,7 +2454,7 @@ mod tests {
     }
 
     /// How many times the keys typed are refused.
-    fn refused(e: &mut Editor, s: &str) -> u64 {
+    pub(super) fn refused(e: &mut Editor, s: &str) -> u64 {
         let before = e.refused;
         keys(e, s);
         e.refused - before
