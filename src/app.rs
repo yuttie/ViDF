@@ -1358,7 +1358,7 @@ mod tests {
                     assert_eq!(before, last, "{at}");
                 }
                 // A large window shows everything at once.
-                assert_eq!(end == 0, w >= 1280.0, "{at}: {end}");
+                assert_eq!(end == 0, w >= 1600.0, "{at}: {end}");
             }
         }
     }

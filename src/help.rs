@@ -69,6 +69,7 @@ pub const SECTIONS: &[Section] = &[
             ("i", "place a note and write it, or edit one here"),
             ("x dd", "delete the annotation at the cursor"),
             ("\"g cg", "green from now on, here; also y b r p o"),
+            ("^Q", "clip an area of the page for the canvas"),
             ("u ^R", "undo, redo"),
             ("^G", "count pages and annotations"),
         ],
@@ -80,6 +81,7 @@ pub const SECTIONS: &[Section] = &[
             ("y", "copy its text to the clipboard"),
             ("x d", "delete what it touches; cg makes that green"),
             ("o", "go to its other end"),
+            ("^Q", "clip what it covers for the canvas"),
             ("/ ?", "extend it to a match"),
             ("Esc", "cancel"),
         ],
@@ -94,9 +96,21 @@ pub const SECTIONS: &[Section] = &[
         ],
     },
     Section {
+        title: "Canvas",
+        keys: &[
+            ("gc", "show the canvas here, or the pages; :canvas"),
+            ("h j k l", "move the cursor; H J K L 8 cells"),
+            ("i", "write text at the cursor, or edit it"),
+            ("p", "put the area ^Q clipped at the cursor"),
+            ("m x cg", "move, delete, recolor what is at the cursor"),
+            ("mouse", "draw; right erases; middle, wheel pan"),
+            ("Ctrl mouse", "move what it is on; Ctrl wheel zooms"),
+        ],
+    },
+    Section {
         title: "Commands",
         keys: &[
-            (":w", "write the annotations into the PDF"),
+            (":w", "write annotations and the canvas to the PDF"),
             (":q", "close the window or quit; :q! discards"),
             (":wq ZZ", "write if needed and :q; also :x"),
             ("ZQ", "as :q!; :qa quits all windows"),
