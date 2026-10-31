@@ -418,10 +418,10 @@ impl Editor {
         Rect { min: info.origin, max: info.origin + info.size }
     }
 
-    /// Starts marking an area of the page to clip: `r`, or the cell of
-    /// the glyph at the cursor, or with no text there, the cell at the top
-    /// left of what is on screen of the page.
-    pub(super) fn start_clip(&mut self, r: Option<Rect>) {
+    /// Starts marking an area of the page to clip from the cell of the
+    /// glyph at the cursor, or with no text there, the cell at the top left
+    /// of what is on screen of the page.
+    pub(super) fn start_clip(&mut self) {
         let page = self.page();
         let bounds = self.page_bounds(page);
         let glyph = self.text.glyph(self.cursor).filter(|_| self.cursor.page == page).map(|g| g.quad.bbox().min);
@@ -429,12 +429,18 @@ impl Editor {
             let vp = self.view.viewport();
             Rect::from_corners(self.view.to_page(page, vp.min), self.view.to_page(page, vp.max)).min
         });
-        let r = r.unwrap_or(Rect { min: corner, max: corner + super::CELL });
-        let inside = |p: Vec2| p.min(bounds.max - super::CELL).max(bounds.min);
-        let (mark, at) = (inside(r.min), inside((r.max - super::CELL).max(r.min)));
-        self.placing = Some(Placing { page, anchor: None, at, size: super::CELL, mark: Some(mark) });
+        let at = corner.min(bounds.max - super::CELL).max(bounds.min);
+        self.placing = Some(Placing { page, anchor: None, at, size: super::CELL, mark: Some(at) });
         self.mode = Mode::Clip;
         self.follow_placing();
+    }
+
+    /// Clips `r` of `page`, as far as the page goes, for `p` to put.
+    pub(super) fn clip_area(&mut self, page: usize, r: Rect) {
+        let bounds = self.page_bounds(page);
+        self.clip = Some((page, Rect { min: r.min.max(bounds.min), max: r.max.min(bounds.max) }));
+        self.mode = Mode::Normal;
+        self.message = "clipped: p puts it on the canvas (gc)".into();
     }
 
     pub(super) fn clip_key(&mut self, k: Key) {
@@ -467,12 +473,8 @@ impl Editor {
             }
             Key::Char('o') => p.mark.replace(p.at).unwrap_or(p.at),
             Key::Char('y') | Key::Enter => {
-                let r = p.rect();
-                self.clip = Some((p.page, Rect { min: r.min.max(bounds.min), max: r.max.min(bounds.max) }));
                 self.placing = None;
-                self.mode = Mode::Normal;
-                self.message = "clipped: p puts it on the canvas (gc)".into();
-                return;
+                return self.clip_area(p.page, p.rect());
             }
             Key::Esc | Key::Ctrl('c') => {
                 self.placing = None;
@@ -1168,13 +1170,15 @@ mod tests {
         let mut e = editor();
         keys(&mut e, "vj");
         e.key(Key::Ctrl('q'));
-        let area = e.placing.unwrap().rect();
+        assert_eq!(e.mode, Mode::Normal);
+        let (page, area) = e.clip.unwrap();
         // The lines of "alpha beta gamma" down to "delta e".
-        assert_eq!(area.min, Vec2::new(50.0, 100.0));
+        assert_eq!((page, area.min), (0, Vec2::new(50.0, 100.0)));
         assert!((area.max - Vec2::new(50.0 + 16.0 * 6.0, 122.0)).length() < 1e-3, "{area:?}");
-        // o goes to the other corner, Esc leaves nothing clipped.
-        keys(&mut e, "o");
-        assert_eq!(e.placing.unwrap().rect(), area);
+        assert!(e.message.starts_with("clipped"));
+        // Esc in an area being sized leaves nothing clipped.
+        e.clip = None;
+        e.key(Key::Ctrl('q'));
         keys(&mut e, "\x1b");
         assert_eq!((e.mode, e.clip), (Mode::Normal, None));
         keys(&mut e, "gcp");

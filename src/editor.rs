@@ -780,7 +780,7 @@ impl Editor {
             Key::Char('v') => self.enter_visual(false),
             Key::Char('V') => self.enter_visual(true),
             Key::Char('i') => self.start_insert(),
-            Key::Ctrl('q') => self.start_clip(None),
+            Key::Ctrl('q') => self.start_clip(),
             Key::Char('s') => {
                 self.jump = Jump::default();
                 self.mode = Mode::Jump;
@@ -1260,8 +1260,10 @@ impl Editor {
                 let (a, b) = self.selection();
                 let page = self.cursor.page;
                 let quads: Vec<Quad> = self.text.line_quads(a, b).into_iter().filter(|q| q.0 == page).map(|q| q.1).collect();
-                let r = Quad::enclosing(&quads).map(|q| q.bbox());
-                self.start_clip(r);
+                match Quad::enclosing(&quads) {
+                    Some(q) => self.clip_area(page, q.bbox()),
+                    None => self.start_clip(),
+                }
             }
             Key::Char('/') => self.start_line(Mode::Search { forward: true }),
             Key::Char('?') => self.start_line(Mode::Search { forward: false }),
