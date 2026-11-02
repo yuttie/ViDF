@@ -82,6 +82,10 @@ const MAX_OVERLAY_SAMPLES: usize = 8;
 const MAX_HIGHLIGHT_SAMPLES: usize = 4;
 /// Opacity of the cursor's streak next to it, to the cursor's own.
 const STREAK_OPACITY: f32 = 0.4;
+/// Most physical pixels text is laid out at, and scaled up from there:
+/// egui leaves out glyphs over 1024 pixels, which some letters, wider or
+/// taller than their size, are at less.
+const MAX_TEXT_PIXELS: f32 = 512.0;
 
 #[derive(Default)]
 struct PageTexture {
@@ -412,7 +416,8 @@ fn draw_shapes(
         // again at every size.
         let galley = match shape {
             Shape::Text { text, underline, size, color: [r, g, b], .. } => {
-                let (font, ink) = (FontId::monospace(size * zoom), color([*r, *g, *b, 1.0]));
+                let laid = (size * zoom).min(MAX_TEXT_PIXELS / painter.pixels_per_point());
+                let (font, ink) = (FontId::monospace(laid), color([*r, *g, *b, 1.0]));
                 let galley = painter.layout_no_wrap(text.clone(), font, ink);
                 // Along the bottom of each row, not egui's underline,
                 // which goes as high as a letter from another font
@@ -428,7 +433,7 @@ fn draw_shapes(
                     }
                     from = to + 1;
                 }
-                Some((galley, ink, rows))
+                Some((galley, ink, rows, size * zoom / laid))
             }
             _ => None,
         };
@@ -479,17 +484,18 @@ fn draw_shapes(
                     };
                 }
                 Shape::Text { page, at, .. } => {
-                    let Some((galley, ink, rows)) = &galley else { continue };
+                    let Some((galley, ink, rows, grown)) = &galley else { continue };
                     let pos = to_page(*page, *at);
                     let opacity = blur_alpha(1.0, k, times.len());
                     let mut text = TextShape::new(pos, galley.clone(), *ink).with_opacity_factor(opacity);
-                    if d.scale != 1.0 {
+                    let scale = d.scale * grown;
+                    if scale != 1.0 {
                         // Scaled about where it starts.
-                        text.transform(TSTransform::new(pos.to_vec2() * (1.0 - d.scale), d.scale));
+                        text.transform(TSTransform::new(pos.to_vec2() * (1.0 - scale), scale));
                     }
                     painter.add(text);
                     for row in rows {
-                        let ends = row.map(|p| pos + p.to_vec2() * d.scale);
+                        let ends = row.map(|p| pos + p.to_vec2() * scale);
                         painter.line_segment(ends, Stroke::new(1.0, ink.gamma_multiply(opacity)));
                     }
                 }
@@ -2254,6 +2260,60 @@ mod tests {
                 assert!(frames.iter().any(|f| f.expand(1e-3).contains_rect(seen)), "{seen:?} in {frames:?}");
             }
         }
+    }
+
+    /// A viewer as `viewer`, 800 by 600, its window on a canvas of `items`.
+    fn viewer_on_canvas(items: Vec<Item>) -> Viewer {
+        let mut v = viewer();
+        let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+        v.ed.open(vec![page], Vec::new(), items, Vec2::new(800.0, 600.0));
+        v.ed.key(Key::Char('g'));
+        v.ed.key(Key::Char('c'));
+        v.areas = vec![egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))];
+        v
+    }
+
+    /// What window 0 of `v` draws over 800 by 600 at `ppp` pixels a point,
+    /// still or moving `moved` logical pixels down to where it is.
+    fn canvas_drawn(v: &Viewer, ctx: &egui::Context, ppp: f32, moved: f32) -> Vec<egui::epaint::ClippedShape> {
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+        let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut out = ctx.run_ui(input, |ui| {
+            let view = v.ed.window_canvas_view(0);
+            let drawn = Drawn::still(view.center);
+            let trail = Drawn::still(view.center + Vec2::new(0.0, moved / view.zoom));
+            v.draw_canvas(0, &ui.painter_at(area), area, ppp, drawn, trail, None);
+        });
+        out.textures_delta.clear();
+        out.shapes
+    }
+
+    #[test]
+    fn large_text_is_laid_out_at_a_size_egui_draws_and_scaled_up() {
+        // egui leaves out glyphs over 1024 pixels.
+        let text = |size| Item::Text { at: Vec2::ZERO, text: "W".into(), size, color: [0.0; 3] };
+        let mut v = viewer_on_canvas(vec![text(crate::canvas::TEXT_SIZE), text(crate::canvas::TEXT_SIZE * crate::canvas::MAX_GROWTH)]);
+        for k in ":zoom 800".chars().map(Key::Char).chain([Key::Enter]) {
+            v.ed.key(k);
+        }
+        let ctx = egui::Context::default();
+        let texts: Vec<(f32, f32, bool)> = (canvas_drawn(&v, &ctx, 2.0, 0.0).iter())
+            .filter_map(|s| match &s.shape {
+                EShape::Text(t) => {
+                    let size = t.galley.job.sections[0].format.font_id.size;
+                    let drawn = t.galley.rows.iter().any(|r| !r.row.visuals.mesh.is_empty());
+                    Some((size, t.galley.rect.width(), drawn))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 2);
+        for &(size, _, drawn) in &texts {
+            assert!(drawn && size * 2.0 <= 1024.0, "{texts:?}");
+        }
+        // As large as it is.
+        assert!((texts[1].1 / texts[0].1 / crate::canvas::MAX_GROWTH - 1.0).abs() < 1e-2, "{texts:?}");
     }
 
     #[test]
