@@ -989,17 +989,23 @@ impl Viewer {
         }
         let mut old = std::mem::take(&mut self.panes);
         // Every window split off since the last frame, as several are when
-        // keys come faster than frames, most likely from the one current then.
-        let seed: Vec<_> = match old.iter().find(|p| p.id == self.drawn_current) {
+        // keys come faster than frames, most likely from the one current
+        // then, and with the clips of its canvas.
+        let from = old.iter().find(|p| p.id == self.drawn_current);
+        let seed: Vec<_> = match from {
             Some(from) => from.pages.iter().map(|p| p.shown.clone()).collect(),
             None => vec![None; self.ed.view.pages.len()],
         };
+        let clips: Vec<_> = from.map_or_else(Vec::new, |from| {
+            from.clips.iter().filter_map(|(key, t)| Some((*key, t.shown.clone()?))).collect()
+        });
         for &id in &ids {
             let pane = match old.iter().position(|p| p.id == id) {
                 Some(i) => old.swap_remove(i),
                 None => {
                     let pages = seed.iter().map(|s| PageTexture { shown: s.clone(), requested: None }).collect();
-                    Pane { id, pages, ..Default::default() }
+                    let clips = clips.iter().map(|(key, s)| (*key, PageTexture { shown: Some(s.clone()), requested: None }));
+                    Pane { id, pages, clips: clips.collect(), ..Default::default() }
                 }
             };
             self.panes.push(pane);
@@ -2544,6 +2550,25 @@ mod tests {
         render(&mut v, zoomed);
         let t = &v.panes[0].clips[&larger.0];
         assert_eq!((t.shown.as_ref().map(|s| s.1), t.requested), (Some(zoomed.1), Some(again.1)));
+    }
+
+    #[test]
+    fn a_window_split_off_starts_with_the_clips_of_the_canvas() {
+        let rect = Rect { min: Vec2::new(10.0, 10.0), max: Vec2::new(110.0, 60.0) };
+        let mut v = viewer_on_canvas(vec![Item::Clip { page: 0, rect, at: Vec2::ZERO, scale: 1.0 }]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        v.worker.tx = tx;
+        let ctx = egui::Context::default();
+        v.request_renders(1.0);
+        let Some(Request::RenderClip { clip, scale, .. }) = rx.try_iter().next() else { panic!() };
+        let tex = ctx.load_texture("clip", egui::ColorImage::filled([2, 2], Color32::WHITE), TextureOptions::LINEAR);
+        v.panes[0].clips.insert(clip, PageTexture { shown: Some((tex, scale)), requested: None });
+        keys_to(&mut v, ":vs\n");
+        v.sync_panes();
+        v.request_renders(1.0);
+        assert_eq!(v.panes.len(), 2);
+        assert!(v.panes.iter().all(|p| p.clips.get(&clip).is_some_and(|t| t.shown.is_some())));
+        assert!(rx.try_iter().next().is_none());
     }
 
     /// Presses `keys` in `v`, each a letter or Enter.
