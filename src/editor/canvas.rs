@@ -425,6 +425,9 @@ impl Editor {
     /// glyph at the cursor, or with no text there, the cell at the top left
     /// of what is on screen of the page.
     pub(super) fn start_clip(&mut self) {
+        if self.view.pages.is_empty() {
+            return self.fail("no page to clip");
+        }
         let page = self.page();
         let bounds = self.page_bounds(page);
         let glyph = self.text.glyph(self.cursor).filter(|_| self.cursor.page == page).map(|g| g.quad.bbox().min);
@@ -1313,6 +1316,13 @@ mod tests {
         e.key(Key::Ctrl('q'));
         let (_, area) = e.clip.unwrap();
         assert_eq!((area.min.x, area.max.x), (590.0, 600.0));
+    }
+
+    #[test]
+    fn nothing_is_clipped_from_a_pdf_of_no_pages() {
+        let mut e = editor_pages(&[]);
+        e.key(Key::Ctrl('q'));
+        assert_eq!((e.mode, e.refused), (Mode::Normal, 1));
     }
 
     #[test]
