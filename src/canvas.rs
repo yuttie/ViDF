@@ -196,8 +196,7 @@ pub fn simplify(points: &[Vec2], tolerance: f32) -> Vec<Vec2> {
     let mut spans = vec![(first, last)];
     while let Some((a, b)) = spans.pop() {
         let far = (a + 1..b).map(|i| (point_apart(points[i], points[a], points[b]), i)).max_by(|x, y| x.0.total_cmp(&y.0));
-        if let Some((d, i)) = far.filter(|&(d, _)| d > tolerance) {
-            let _ = d;
+        if let Some((_, i)) = far.filter(|&(d, _)| d > tolerance) {
             keep[i] = true;
             spans.extend([(a, i), (i, b)]);
         }
