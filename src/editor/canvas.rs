@@ -250,14 +250,9 @@ impl Editor {
         }
     }
 
-    /// The cell the cursor is on, in canvas units.
-    fn cursor_cell(&self) -> Rect {
-        Rect { min: self.canvas_cursor, max: self.canvas_cursor + CELL }
-    }
-
     /// The item on top of those at the cursor's cell.
     fn canvas_item_at_cursor(&self) -> Option<usize> {
-        let cell = self.cursor_cell();
+        let cell = on_cell(self.canvas_cursor);
         self.canvas.iter().rposition(|it| it.touches(cell))
     }
 
@@ -710,7 +705,7 @@ impl Editor {
             out.push(Shape::Text { page: 0, at, text, underline, size, color, z: 3.0 });
         }
         // What keys act on: the item at the cursor, or the one moved.
-        let cell = Rect { min: cursor, max: cursor + CELL };
+        let cell = on_cell(cursor);
         let target = match self.mode {
             Mode::Normal if current => self.canvas.iter().rposition(|it| it.touches(cell)),
             Mode::Move if current => self.moving.as_ref().map(|m| m.0),
@@ -721,6 +716,14 @@ impl Editor {
         }
         out
     }
+}
+
+/// Where what is on the cell at `corner` is, for keys to find it: a
+/// little inside the cell, as what only meets its edge, as text written
+/// on the cell beside it does, is not on it.
+fn on_cell(corner: Vec2) -> Rect {
+    let inset = CELL * 0.01;
+    Rect { min: corner + inset, max: corner + CELL - inset }
 }
 
 /// What an item is called in messages.
@@ -958,6 +961,24 @@ mod tests {
         let Item::Clip { scale, .. } = &e.canvas[1] else { panic!() };
         assert_eq!(*scale, 1.0 / MAX_GROWTH);
         assert_eq!(decode(&encode(&e.canvas)), Ok(e.canvas.clone()));
+    }
+
+    #[test]
+    fn items_on_the_cells_beside_the_cursor_are_not_at_it() {
+        let mut e = on_canvas();
+        keys(&mut e, "ihello\x1bjiworld\x1b");
+        assert_eq!(e.canvas.iter().map(text_of).collect::<Vec<_>>(), ["hello", "world"]);
+        // Nor what is beside it on the line, nor outlined there.
+        keys(&mut e, "10jiab\x1bll");
+        assert_eq!(refused(&mut e, "x"), 1);
+        assert_eq!(e.canvas.len(), 3);
+        let view = e.canvas_view.clone();
+        let still = Drawn::still(view.center);
+        let shapes = e.window_shapes(0, still, still);
+        assert!(!shapes.iter().any(|s| matches!(s, Shape::Outline { color: AT_CURSOR, .. })));
+        keys(&mut e, "h");
+        let shapes = e.window_shapes(0, still, still);
+        assert!(shapes.iter().any(|s| matches!(s, Shape::Outline { color: AT_CURSOR, .. })));
     }
 
     #[test]
