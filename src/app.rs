@@ -718,7 +718,15 @@ fn request_clip_renders(worker: &Worker, ed: &Editor, i: usize, pane: &mut Pane,
     // is rendered at the size it is, as when a clip is made larger.
     let waiting: std::collections::HashSet<_> =
         kept.iter().filter(|k| pane.clips.get(k).is_none_or(|t| t.shown.is_none())).map(ClipKey::area).collect();
-    pane.clips.retain(|key, t| kept.contains(key) || t.shown.is_some() && waiting.contains(&key.area()));
+    let id = pane.id;
+    pane.clips.retain(|key, t| {
+        let wanted = kept.contains(key);
+        // Nor is one no longer wanted rendered, if it is not yet.
+        if !wanted && t.requested.take().is_some() {
+            let _ = worker.tx.send(Request::CancelClip { window: id, clip: *key });
+        }
+        wanted || t.shown.is_some() && waiting.contains(&key.area())
+    });
 }
 
 fn color(c: [f32; 4]) -> Color32 {
@@ -1020,6 +1028,11 @@ impl Viewer {
             for (page, pt) in gone.pages.iter().enumerate() {
                 if pt.requested.is_some() {
                     let _ = self.worker.tx.send(Request::Cancel { window: gone.id, page });
+                }
+            }
+            for (&clip, t) in &gone.clips {
+                if t.requested.is_some() {
+                    let _ = self.worker.tx.send(Request::CancelClip { window: gone.id, clip });
                 }
             }
         }
@@ -2591,6 +2604,35 @@ mod tests {
         v.request_renders(1.0);
         let pages: Vec<usize> = rx.try_iter().filter_map(|r| if let Request::RenderClip { clip, .. } = r { Some(clip.page) } else { None }).collect();
         assert_eq!(pages, [2, 3, 1, 0]);
+    }
+
+    #[test]
+    fn clips_no_longer_wanted_are_not_rendered() {
+        let rect = Rect { min: Vec2::new(10.0, 10.0), max: Vec2::new(110.0, 60.0) };
+        let mut v = viewer_on_canvas(vec![Item::Clip { page: 0, rect, at: Vec2::ZERO, scale: 1.0 }]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        v.worker.tx = tx;
+        let cancelled = |rx: &std::sync::mpsc::Receiver<Request>| {
+            rx.try_iter().filter_map(|r| if let Request::CancelClip { window, clip } = r { Some((window, clip)) } else { None }).collect::<Vec<_>>()
+        };
+        // Deleted before it is rendered.
+        v.request_renders(1.0);
+        let Some(Request::RenderClip { clip, .. }) = rx.try_iter().next() else { panic!() };
+        keys_to(&mut v, "x");
+        v.request_renders(1.0);
+        assert_eq!(cancelled(&rx), [(0, clip)]);
+        // Shown in a window closed before it is rendered.
+        keys_to(&mut v, "u:vs\n");
+        v.sync_panes();
+        v.request_renders(1.0);
+        rx.try_iter().count();
+        for (i, pane) in v.panes.iter_mut().enumerate() {
+            pane.clips.get_mut(&clip).unwrap().requested = Some(i as f32 + 2.0);
+        }
+        let closed = v.ed.window_id(v.ed.current_window());
+        keys_to(&mut v, ":q\n");
+        v.sync_panes();
+        assert_eq!(cancelled(&rx), [(closed, clip)]);
     }
 
     /// Presses `keys` in `v`, each a letter or Enter.

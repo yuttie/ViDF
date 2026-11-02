@@ -47,6 +47,8 @@ pub enum Request {
     Cancel { window: u64, page: usize },
     /// A clip on the canvas, for `window`, at `scale` pixels a point.
     RenderClip { window: u64, clip: ClipKey, scale: f32 },
+    /// Stops rendering `clip` for `window` if a request for it is still queued.
+    CancelClip { window: u64, clip: ClipKey },
     Save { annots: Vec<Annot>, canvas: Vec<Item> },
 }
 
@@ -157,6 +159,7 @@ fn run(path: PathBuf, rx: Receiver<Request>, send: impl Fn(Response) -> bool) {
                     clips.retain(|c| (c.0, c.1) != (window, clip));
                     clips.push_back((window, clip, scale));
                 }
+                Request::CancelClip { window, clip } => clips.retain(|c| (c.0, c.1) != (window, clip)),
                 Request::Save { annots, canvas } => {
                     let result = stored
                         .to_write(&canvas)
