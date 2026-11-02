@@ -438,8 +438,13 @@ fn draw_shapes(
             }
             _ => None,
         };
-        // Each shape is blurred with the pages.
-        let times = if highlight { highlight_times } else { overlay_times };
+        // Each shape is blurred with the pages, but for lines drawn by
+        // hand, which may be thousands, each tessellated again each time.
+        let times = match shape {
+            _ if highlight => highlight_times,
+            Shape::Path { .. } => &overlay_times[..1],
+            _ => overlay_times,
+        };
         for (k, &(d, t)) in times.iter().enumerate() {
             let to_page = |page: usize, p: Vec2| place(d, t, page, p);
             let fade = |[r, g, b, a]: [f32; 4]| color([r, g, b, blur_alpha(a, k, times.len())]);
@@ -2418,6 +2423,18 @@ mod tests {
         point(&mut v, &ctx, vec![button(300.0, 300.0, egui::PointerButton::Primary, true), moved(350.0, 300.0)]);
         assert_eq!(view(&v), before);
         assert!(v.ed.canvas.is_empty() && v.held.is_none());
+    }
+
+    #[test]
+    fn lines_drawn_by_hand_are_drawn_once_as_the_canvas_glides() {
+        let line = Item::Ink { points: [Vec2::ZERO, Vec2::new(100.0, 100.0)].into(), width: 1.5, color: [0.0; 3] };
+        let text = Item::Text { at: Vec2::ZERO, text: "W".into(), size: crate::canvas::TEXT_SIZE, color: [0.0; 3] };
+        let v = viewer_on_canvas(vec![line, text]);
+        let shapes = canvas_drawn(&v, &egui::Context::default(), 1.0, 40.0);
+        let count = |f: fn(&EShape) -> bool| shapes.iter().filter(|s| f(&s.shape)).count();
+        assert_eq!(count(|s| matches!(s, EShape::Path(p) if !p.closed)), 1);
+        // What else is over the canvas blurs.
+        assert_eq!(count(|s| matches!(s, EShape::Text(_))), MAX_OVERLAY_SAMPLES);
     }
 
     #[test]
