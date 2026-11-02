@@ -871,7 +871,7 @@ impl Viewer {
     /// draws, or moves what it is pressed on with Ctrl, the secondary one
     /// erases, and the middle one pans, each until let go or the pointer
     /// leaves the window; the wheel scrolls, or zooms with Ctrl, as a pinch
-    /// does. Under the overview of keys, which covers the windows, none
+    /// does, which with the middle button lands at once. Under the overview of keys, which covers the windows, none
     /// do.
     fn pointer(&mut self, ctx: &egui::Context) {
         if !self.opened {
@@ -911,6 +911,7 @@ impl Viewer {
                         Some(last) => {
                             if !help {
                                 self.ed.pan_canvas(i, Vec2::new(pos.x - last.x, pos.y - last.y));
+                                self.land(i);
                             }
                             self.held = Some((id, button, Some(pos)));
                         }
@@ -936,6 +937,7 @@ impl Viewer {
                     };
                     if modifiers.ctrl {
                         self.ed.zoom_canvas_at(i, (by.y / WHEEL_ZOOM).exp(), self.canvas_point(i, pos));
+                        self.land(i);
                     } else {
                         self.ed.pan_canvas(i, Vec2::new(by.x, by.y));
                     }
@@ -944,10 +946,21 @@ impl Viewer {
                     let Some((i, pos)) = at.and_then(|p| Some((self.window_at(p)?, p))) else { continue };
                     if self.ed.window_on_canvas(i) {
                         self.ed.zoom_canvas_at(i, factor, self.canvas_point(i, pos));
+                        self.land(i);
                     }
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Shows window `i`'s canvas where the pointer moved it at once, as
+    /// it moves under the pointer, rather than glide there behind it, which
+    /// would also put a line begun on the way off where it was drawn.
+    fn land(&mut self, i: usize) {
+        let id = self.ed.window_id(i);
+        if let Some(pane) = self.panes.iter_mut().find(|p| p.id == id) {
+            pane.canvas_glide.land();
         }
     }
 
@@ -2435,6 +2448,35 @@ mod tests {
         assert_eq!(count(|s| matches!(s, EShape::Path(p) if !p.closed)), 1);
         // What else is over the canvas blurs.
         assert_eq!(count(|s| matches!(s, EShape::Text(_))), MAX_OVERLAY_SAMPLES);
+    }
+
+    #[test]
+    fn the_canvas_lands_at_once_where_the_pointer_pans_and_zooms_it() {
+        let mut v = viewer_on_canvas(Vec::new());
+        let ctx = egui::Context::default();
+        let moved = |x, y| Event::PointerMoved(Pos2::new(x, y));
+        // Where the canvas is drawn a frame after `events`.
+        let drawn_after = |v: &mut Viewer, events: Vec<Event>| {
+            v.panes[0].canvas_glide.step(v.ed.window_canvas_view(0), 0.016);
+            point(v, &ctx, events);
+            let view = v.ed.window_canvas_view(0).clone();
+            (v.panes[0].canvas_glide.step(&view, 0.016), Drawn::still(view.center))
+        };
+        let pan = vec![moved(100.0, 100.0), button(100.0, 100.0, egui::PointerButton::Middle, true), moved(150.0, 130.0)];
+        let (drawn, view) = drawn_after(&mut v, pan);
+        assert_eq!(drawn, view);
+        let (drawn, view) = drawn_after(&mut v, vec![Event::Zoom(1.5)]);
+        assert_eq!(drawn, view);
+        // The wheel scrolls smoothly.
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -3.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (drawn, view) = drawn_after(&mut v, vec![button(150.0, 130.0, egui::PointerButton::Middle, false), wheel]);
+        assert_ne!(drawn, view);
     }
 
     #[test]

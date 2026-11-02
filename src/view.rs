@@ -466,6 +466,11 @@ impl Glide {
         drawn
     }
 
+    /// Lands at once where the view is, as on the first frame.
+    pub fn land(&mut self) {
+        *self = Glide::default();
+    }
+
     /// How the viewport last drawn was drawn as the shutter opened, from
     /// where to blur what moves with the pages to it.
     pub fn trail(&self, drawn: Drawn) -> Drawn {
