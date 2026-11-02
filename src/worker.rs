@@ -56,6 +56,30 @@ pub enum Response {
     Failed(String),
 }
 
+/// The canvas the file holds: whether it can be read, the one the
+/// original part of the file holds, if it can be read, and whether ViDF's
+/// update holds it.
+struct Stored {
+    canvas: Result<(), String>,
+    base: Option<Vec<Item>>,
+    own: bool,
+}
+
+impl Stored {
+    /// What to write of `canvas` with the annotations: none where the
+    /// original part holds it, as it does one that cannot be read unless
+    /// ViDF's update does, which is then not written over, nor is one
+    /// put on the canvas in its place.
+    fn to_write<'a>(&self, canvas: &'a [Item]) -> Result<Option<&'a [Item]>, String> {
+        match &self.canvas {
+            Err(e) if self.own => Err(format!("the canvas cannot be read ({e}), so ViDF writes nothing over it")),
+            Err(e) if !canvas.is_empty() => Err(format!("the canvas cannot be read ({e}): delete what is put on it to write")),
+            Err(_) => Ok(None),
+            Ok(()) => Ok((self.base.as_deref() != Some(canvas)).then_some(canvas)),
+        }
+    }
+}
+
 /// Wakes the UI event loop after a response is sent.
 pub type Waker = Arc<OnceLock<Box<dyn Fn() + Send + Sync>>>;
 
@@ -95,13 +119,9 @@ fn run(path: PathBuf, rx: Receiver<Request>, send: impl Fn(Response) -> bool) {
     let base_len = opened.base_len;
     let mut stamp = opened.stamp;
     let mut texts: VecDeque<usize> = (0..opened.pages.len()).collect();
-    // A canvas that cannot be read is not written over, nor is the update
-    // that may hold it; one as the original part has is not written again.
-    let (canvas, unreadable) = match opened.canvas {
-        Ok(canvas) => (canvas, None),
-        Err(e) => (Vec::new(), Some(e)),
-    };
-    let base_canvas = opened.base_canvas.ok();
+    let stored = Stored { canvas: opened.canvas.as_ref().map(|_| ()).map_err(Clone::clone), base: opened.base_canvas.ok(), own: opened.own_canvas };
+    // One that cannot be read shows as none.
+    let canvas = opened.canvas.unwrap_or_default();
     if !send(Response::Opened { pages: opened.pages, annots: opened.annots, canvas, warning: opened.warning }) {
         return;
     }
@@ -131,13 +151,10 @@ fn run(path: PathBuf, rx: Receiver<Request>, send: impl Fn(Response) -> bool) {
                     clips.push_back((window, clip, scale));
                 }
                 Request::Save { annots, canvas } => {
-                    let result = match &unreadable {
-                        Some(e) => Err(format!("the canvas cannot be read ({e}), so ViDF writes nothing over it")),
-                        None => {
-                            let write = (base_canvas.as_ref() != Some(&canvas)).then_some(&canvas[..]);
-                            pdf::save(&path, base_len, &annots, write, &mut stamp).map(|()| (annots, canvas))
-                        }
-                    };
+                    let result = stored
+                        .to_write(&canvas)
+                        .and_then(|write| pdf::save(&path, base_len, &annots, write, &mut stamp))
+                        .map(|()| (annots, canvas));
                     if !send(Response::Saved(result)) {
                         return;
                     }
@@ -169,5 +186,27 @@ fn run(path: PathBuf, rx: Receiver<Request>, send: impl Fn(Response) -> bool) {
         if !send(resp) {
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::Vec2;
+
+    #[test]
+    fn annotations_are_written_beside_an_older_canvas_that_cannot_be_read() {
+        let item = Item::Text { at: Vec2::ZERO, text: "x".into(), size: 12.0, color: [0.0; 3] };
+        // As the original part of the file has it, the canvas is left so.
+        let older = Stored { canvas: Err("line 2 not understood".into()), base: None, own: false };
+        assert_eq!(older.to_write(&[]), Ok(None));
+        assert!(older.to_write(std::slice::from_ref(&item)).is_err());
+        // ViDF's own update holds it, which writing replaces.
+        let own = Stored { own: true, ..older };
+        assert!(own.to_write(&[]).is_err());
+        // A canvas read is written unless the original part has it.
+        let read = Stored { canvas: Ok(()), base: Some(vec![item.clone()]), own: false };
+        assert_eq!(read.to_write(std::slice::from_ref(&item)), Ok(None));
+        assert_eq!(read.to_write(&[]), Ok(Some(&[][..])));
     }
 }

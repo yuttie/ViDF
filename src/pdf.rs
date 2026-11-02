@@ -260,7 +260,9 @@ pub fn open(path: &Path) -> Result<Opened, String> {
         warnings.push(stale_warning(stale));
     }
     if let Err(e) = &canvas {
-        warnings.push(format!("the canvas cannot be read ({e}), so ViDF will not write over it"));
+        // Writing replaces ViDF's own update, which would lose it.
+        let saved = if own_canvas { "nothing can be written" } else { "annotations can be written, but not the canvas" };
+        warnings.push(format!("the canvas cannot be read ({e}), so {saved}"));
     }
     if !can_annotate(&bytes[..base_len]) {
         warnings.push("this PDF is damaged, so ViDF cannot save annotations to it".to_string());
@@ -1368,9 +1370,15 @@ mod tests {
         let mut opts = PdfWriteOptions::default();
         opts.set_incremental(true);
         doc.save_with_options(tmp.0.to_str().unwrap(), opts).unwrap();
-        let opened = open(&tmp.0).unwrap();
+        let mut opened = open(&tmp.0).unwrap();
         assert!(opened.canvas.is_err());
-        assert!(opened.warning.is_some_and(|w| w.contains("canvas cannot be read")));
+        // Another update than ViDF's holds it, which writing leaves alone.
+        assert!(!opened.own_canvas);
+        let warning = opened.warning.clone().unwrap();
+        assert!(warning.contains("canvas cannot be read") && warning.contains("annotations can be written"), "{warning}");
+        save(&tmp.0, opened.base_len, &[note("x")], None, &mut opened.stamp).unwrap();
+        let reopened = open(&tmp.0).unwrap();
+        assert_eq!((reopened.annots.len(), reopened.canvas.is_err()), (1, true));
     }
 
     #[test]
