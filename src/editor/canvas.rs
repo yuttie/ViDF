@@ -1111,6 +1111,9 @@ mod tests {
         keys(&mut e, "iab\x1b");
         assert!(e.dirty());
         assert!(keys(&mut e, ":q\n").is_empty());
+        assert_eq!(e.message, "unsaved canvas (add ! to discard, or :wq)");
+        assert!(!e.may_close());
+        assert!(e.message.starts_with("unsaved canvas"));
         assert_eq!(keys(&mut e, ":wq\n"), [Effect::Save]);
         assert_eq!(e.saved(Ok((Vec::new(), e.canvas.clone()))), [Effect::Quit]);
         assert_eq!(e.message, "written: the canvas");

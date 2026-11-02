@@ -352,11 +352,20 @@ impl Editor {
         self.annots != self.saved || self.canvas != self.saved_canvas
     }
 
+    /// What has changed since it was written, as messages name it.
+    fn unwritten(&self) -> &'static str {
+        match (self.annots != self.saved, self.canvas != self.saved_canvas) {
+            (true, true) => "annotations and canvas",
+            (false, true) => "canvas",
+            _ => "annotations",
+        }
+    }
+
     /// Whether the window may close when asked by something other than a
     /// command, such as the window manager.
     pub fn may_close(&mut self) -> bool {
         if self.dirty() {
-            self.fail("unsaved annotations (:w to write, :q! to discard)");
+            self.fail(format!("unsaved {} (:w to write, :q! to discard)", self.unwritten()));
         }
         !self.dirty()
     }
@@ -386,7 +395,7 @@ impl Editor {
         if !quit {
             Vec::new()
         } else if self.dirty() {
-            self.fail("not quitting: annotations changed while writing");
+            self.fail(format!("not quitting: {} changed while writing", self.unwritten()));
             Vec::new()
         } else {
             vec![Effect::Quit]
@@ -1155,7 +1164,7 @@ impl Editor {
         if self.window_count() > 1 {
             self.close_window(i);
         } else if self.dirty() && !discard {
-            self.fail("unsaved annotations (add ! to discard, or :wq)");
+            self.fail(format!("unsaved {} (add ! to discard, or :wq)", self.unwritten()));
         } else {
             fx.push(Effect::Quit);
         }
@@ -2015,7 +2024,7 @@ impl Editor {
             "" => {}
             "w" => fx.push(Effect::Save),
             "q" | "q!" => self.quit(self.current, name == "q!", fx),
-            "qa" if self.dirty() => self.fail("unsaved annotations (add ! to discard, or :wq)"),
+            "qa" if self.dirty() => self.fail(format!("unsaved {} (add ! to discard, or :wq)", self.unwritten())),
             "qa" | "qa!" => fx.push(Effect::Quit),
             "wq" | "x" => self.write_close(fx),
             "wqa" | "xa" => self.write_quit(fx),
