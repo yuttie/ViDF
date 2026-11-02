@@ -88,7 +88,7 @@ impl Editor {
     fn scroll_canvas_with_cursor(&mut self, by: f32) {
         let by = (by / CELL.y).round() * CELL.y;
         self.canvas_view.scroll(Vec2::new(0.0, -by * self.canvas_view.zoom));
-        self.canvas_cursor.y += by;
+        self.canvas_cursor = on_grid(self.canvas_cursor + Vec2::Y * by);
     }
 
     /// Zooms by `factor`, keeping the cursor where it is on screen.
@@ -195,7 +195,7 @@ impl Editor {
             _ => return false,
         };
         self.count = None;
-        self.canvas_cursor = new;
+        self.canvas_cursor = on_grid(new);
         if follow {
             self.follow_canvas_cursor();
         }
@@ -269,7 +269,7 @@ impl Editor {
     /// down and from the left on, onto the cell of its top-left corner.
     fn jump_item(&mut self, forward: bool) {
         let key = |p: Vec2| (p.y, p.x);
-        let mut cells: Vec<Vec2> = self.canvas.iter().map(|it| (it.bounds().min / CELL).floor() * CELL).collect();
+        let mut cells: Vec<Vec2> = self.canvas.iter().map(|it| cell_of(it.bounds().min)).collect();
         cells.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
         let c = key(self.canvas_cursor);
         let target = if forward {
@@ -521,7 +521,7 @@ impl Editor {
             _ => return self.fail("move it (h j k l), or drop it (Enter)"),
         };
         self.canvas[i] = self.canvas[i].moved(by);
-        self.canvas_cursor += by;
+        self.canvas_cursor = on_grid(self.canvas_cursor + by);
         self.follow_moving();
         self.changed();
     }
@@ -716,6 +716,19 @@ impl Editor {
         }
         out
     }
+}
+
+/// The corner of the cell nearest `p`, so that the cursor stays on the
+/// grid as it moves by cells, each a fraction of a unit off as f32 holds
+/// it.
+fn on_grid(p: Vec2) -> Vec2 {
+    (p / CELL).round() * CELL
+}
+
+/// The corner of the cell `p` is in, or of the one whose corner it is
+/// within a rounding error of.
+fn cell_of(p: Vec2) -> Vec2 {
+    (p / CELL + 1e-3).floor() * CELL
 }
 
 /// Where what is on the cell at `corner` is, for keys to find it: a
@@ -979,6 +992,19 @@ mod tests {
         keys(&mut e, "h");
         let shapes = e.window_shapes(0, still, still);
         assert!(shapes.iter().any(|s| matches!(s, Shape::Outline { color: AT_CURSOR, .. })));
+    }
+
+    #[test]
+    fn the_cursor_stays_on_the_grid_however_far_it_goes() {
+        // A cell is 7.2 across, which no f32 is.
+        let mut e = on_canvas();
+        keys(&mut e, &"l".repeat(11));
+        keys(&mut e, "iab\x1b5j]a");
+        assert_eq!(e.canvas_cursor, Vec2::new(11.0 * CELL.x, 0.0));
+        keys(&mut e, "x");
+        assert!(e.canvas.is_empty());
+        keys(&mut e, &"l".repeat(1000));
+        assert_eq!(e.canvas_cursor.x, 1011.0 * CELL.x);
     }
 
     #[test]
