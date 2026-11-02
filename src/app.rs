@@ -904,8 +904,8 @@ impl Viewer {
     /// draws, or moves what it is pressed on with Ctrl, the secondary one
     /// erases, and the middle one pans, each until let go or the pointer
     /// leaves the window; the wheel scrolls, or zooms with Ctrl, as a pinch
-    /// does, which with the middle button lands at once. Under the overview of keys, which covers the windows, none
-    /// do.
+    /// does. Panned by the button or zoomed, the canvas lands at once.
+    /// Under the overview of keys, which covers the windows, none do.
     fn pointer(&mut self, ctx: &egui::Context) {
         if !self.opened {
             return;
