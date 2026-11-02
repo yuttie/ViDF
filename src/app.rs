@@ -468,11 +468,12 @@ fn draw_shapes(
                         painter.rect_filled(r, 0.0, tint);
                         continue;
                     };
-                    // The pixels that cover the area, of those rendered.
-                    let px = source.size() * rendered;
+                    // The whole pixels that cover the area, of those
+                    // rendered, as many as it is drawn on.
+                    let px = (source.size() * rendered).round();
                     let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(px.x / size[0] as f32, px.y / size[1] as f32));
                     let ppp = painter.pixels_per_point();
-                    let at = page_image_rect(r, [px.x.round() as usize, px.y.round() as usize], rendered, r.width() * ppp / source.width(), ppp);
+                    let at = page_image_rect(r, [px.x as usize, px.y as usize], rendered, r.width() * ppp / source.width(), ppp);
                     painter.image(tex, at, uv, tint);
                 }
                 Shape::Path { page, points, width, color: c, .. } => {
@@ -2315,6 +2316,28 @@ mod tests {
         }
         // As large as it is.
         assert!((texts[1].1 / texts[0].1 / crate::canvas::MAX_GROWTH - 1.0).abs() < 1e-2, "{texts:?}");
+    }
+
+    #[test]
+    fn clips_are_drawn_texel_for_pixel() {
+        // 100.4 points across at a pixel a point: rendered 101 pixels
+        // wide, the last only partly the area's, and drawn on 100.
+        let rect = Rect { min: Vec2::new(10.0, 10.0), max: Vec2::new(110.4, 60.0) };
+        let mut v = viewer_on_canvas(vec![Item::Clip { page: 0, rect, at: Vec2::ZERO, scale: 1.0 }]);
+        for k in ":zoom 100".chars().map(Key::Char).chain([Key::Enter]) {
+            v.ed.key(k);
+        }
+        let ctx = egui::Context::default();
+        let tex = ctx.load_texture("clip", egui::ColorImage::filled([101, 50], Color32::WHITE), TextureOptions::LINEAR);
+        v.panes[0].clips.insert(ClipKey::new(0, rect, 1.0), PageTexture { shown: Some((tex.clone(), 1.0)), requested: None });
+        let shapes = canvas_drawn(&v, &ctx, 1.0, 0.0);
+        let mesh = shapes.iter().find_map(|s| match &s.shape {
+            EShape::Mesh(m) if m.texture_id == tex.id() => Some(m.clone()),
+            _ => None,
+        });
+        let mesh = mesh.unwrap();
+        let (u, x) = mesh.vertices.iter().fold((0.0f32, (f32::MAX, f32::MIN)), |(u, x), v| (u.max(v.uv.x), (x.0.min(v.pos.x), x.1.max(v.pos.x))));
+        assert_eq!((u * 101.0, x.1 - x.0), (100.0, 100.0));
     }
 
     #[test]
