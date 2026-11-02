@@ -435,10 +435,16 @@ impl Editor {
         self.follow_placing();
     }
 
-    /// Clips `r` of `page`, as far as the page goes, for `p` to put.
+    /// Clips `r` of `page`, as far as the page goes, for `p` to put; with
+    /// none of the page there, refuses, leaving the area or selection.
     pub(super) fn clip_area(&mut self, page: usize, r: Rect) {
         let bounds = self.page_bounds(page);
-        self.clip = Some((page, Rect { min: r.min.max(bounds.min), max: r.max.min(bounds.max) }));
+        let r = Rect { min: r.min.max(bounds.min), max: r.max.min(bounds.max) };
+        if !r.min.cmplt(r.max).all() {
+            return self.fail("nothing of the page there to clip");
+        }
+        self.clip = Some((page, r));
+        self.placing = None;
         self.mode = Mode::Normal;
         self.message = "clipped: p puts it on the canvas (gc)".into();
     }
@@ -472,10 +478,7 @@ impl Editor {
                 return;
             }
             Key::Char('o') => p.mark.replace(p.at).unwrap_or(p.at),
-            Key::Char('y') | Key::Enter => {
-                self.placing = None;
-                return self.clip_area(p.page, p.rect());
-            }
+            Key::Char('y') | Key::Enter => return self.clip_area(p.page, p.rect()),
             Key::Esc | Key::Ctrl('c') => {
                 self.placing = None;
                 self.mode = Mode::Normal;
@@ -1219,6 +1222,21 @@ mod tests {
         assert_eq!(area.min, Vec2::new(50.0, 100.0));
         keys(&mut e, "\n");
         assert_eq!(e.clip, Some((0, area)));
+    }
+
+    #[test]
+    fn a_selection_beyond_the_page_is_not_clipped() {
+        // Letters from 10 points before the right edge of the page on.
+        let mut e = editor_with(&[("abcdefghij", 590.0, 100.0)]);
+        keys(&mut e, "llv$");
+        e.key(Key::Ctrl('q'));
+        assert_eq!((e.clip, e.refused), (None, 1));
+        assert!(matches!(e.mode, Mode::Visual { .. }));
+        // Some of the page, and what is beyond it left out.
+        keys(&mut e, "\x1b0v$");
+        e.key(Key::Ctrl('q'));
+        let (_, area) = e.clip.unwrap();
+        assert_eq!((area.min.x, area.max.x), (590.0, 600.0));
     }
 
     #[test]

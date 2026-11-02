@@ -2491,7 +2491,7 @@ mod tests {
     }
 
     /// One page with lines as `text_with` lays them out.
-    fn editor_with(lines: &[(&str, f32, f32)]) -> Editor {
+    pub(super) fn editor_with(lines: &[(&str, f32, f32)]) -> Editor {
         let mut e = Editor::default();
         let page = PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
         e.open(vec![page], vec![], Vec::new(), Vec2::new(624.0, 400.0));
