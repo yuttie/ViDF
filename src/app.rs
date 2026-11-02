@@ -128,9 +128,10 @@ struct Viewer {
     /// The id of the window current when the panes were last drawn,
     /// which a window split off is a copy of.
     drawn_current: u64,
-    /// Where each window's pages or canvas were drawn last frame, in the
-    /// editor's numbering, for the pointer to find them by.
-    areas: Vec<egui::Rect>,
+    /// Where each window's pages or canvas were drawn last frame, by the
+    /// window's id, for the pointer to find them by, as keys before it in
+    /// a frame may close windows and number the rest anew.
+    areas: Vec<(u64, egui::Rect)>,
     /// The id of the window a button of the pointer was pressed on, and
     /// the button, until let go, and where it last was if it pans the
     /// canvas rather than drawing; ids stay as keys close windows and
@@ -878,15 +879,25 @@ impl Viewer {
         }
     }
 
-    /// The window whose pages or canvas were drawn under `pos` last frame.
+    /// The window whose pages or canvas were drawn under `pos` last
+    /// frame, if it is still open.
     fn window_at(&self, pos: Pos2) -> Option<usize> {
-        self.areas.iter().position(|a| a.contains(pos)).filter(|&i| i < self.ed.window_count())
+        let id = self.areas.iter().find(|a| a.1.contains(pos))?.0;
+        (0..self.ed.window_count()).find(|&i| self.ed.window_id(i) == id)
     }
 
-    /// The point of window `i`'s canvas under `pos` on the screen.
-    fn canvas_point(&self, i: usize, pos: Pos2) -> Vec2 {
-        let (area, view) = (self.areas[i], self.ed.window_canvas_view(i));
-        view.canvas_at(view.center + Vec2::new(pos.x - area.center().x, area.center().y - pos.y))
+    /// Where window `i`'s pages or canvas were drawn last frame, if they
+    /// were.
+    fn area(&self, i: usize) -> Option<egui::Rect> {
+        let id = self.ed.window_id(i);
+        self.areas.iter().find(|a| a.0 == id).map(|a| a.1)
+    }
+
+    /// The point of window `i`'s canvas under `pos` on the screen, if it
+    /// was drawn last frame.
+    fn canvas_point(&self, i: usize, pos: Pos2) -> Option<Vec2> {
+        let (area, view) = (self.area(i)?, self.ed.window_canvas_view(i));
+        Some(view.canvas_at(view.center + Vec2::new(pos.x - area.center().x, area.center().y - pos.y)))
     }
 
     /// Feeds the pointer to windows showing the canvas: the primary button
@@ -916,7 +927,7 @@ impl Viewer {
                         egui::PointerButton::Secondary => Tool::Eraser,
                         _ => continue,
                     };
-                    if self.ed.press(i, tool, self.canvas_point(i, pos)) {
+                    if self.canvas_point(i, pos).is_some_and(|at| self.ed.press(i, tool, at)) {
                         self.held = Some((self.ed.window_id(i), button, None));
                     }
                 }
@@ -925,7 +936,7 @@ impl Viewer {
                     let Some((id, button, last)) = self.held else { continue };
                     // Gone, or showing the pages again, as keys may leave it.
                     let window = (0..self.ed.window_count()).find(|&i| self.ed.window_id(i) == id);
-                    let Some(i) = window.filter(|&i| self.ed.window_on_canvas(i) && i < self.areas.len()) else {
+                    let Some(i) = window.filter(|&i| self.ed.window_on_canvas(i) && self.area(i).is_some()) else {
                         self.held = None;
                         continue;
                     };
@@ -937,7 +948,7 @@ impl Viewer {
                             }
                             self.held = Some((id, button, Some(pos)));
                         }
-                        None => self.ed.drag(self.canvas_point(i, pos)),
+                        None => self.ed.drag(self.canvas_point(i, pos).unwrap()),
                     }
                 }
                 // Only the button held lets go of what it does.
@@ -955,10 +966,10 @@ impl Viewer {
                     let by = match unit {
                         egui::MouseWheelUnit::Point => delta,
                         egui::MouseWheelUnit::Line => delta * WHEEL_LINE,
-                        egui::MouseWheelUnit::Page => delta * self.areas[i].height(),
+                        egui::MouseWheelUnit::Page => delta * self.area(i).map_or(0.0, |a| a.height()),
                     };
                     if modifiers.ctrl {
-                        self.ed.zoom_canvas_at(i, (by.y / WHEEL_ZOOM).exp(), self.canvas_point(i, pos));
+                        self.ed.zoom_canvas_at(i, (by.y / WHEEL_ZOOM).exp(), self.canvas_point(i, pos).unwrap());
                         self.land(i);
                     } else {
                         self.ed.pan_canvas(i, Vec2::new(by.x, by.y));
@@ -967,7 +978,7 @@ impl Viewer {
                 Event::Zoom(factor) => {
                     let Some((i, pos)) = at.and_then(|p| Some((self.window_at(p)?, p))) else { continue };
                     if self.ed.window_on_canvas(i) {
-                        self.ed.zoom_canvas_at(i, factor, self.canvas_point(i, pos));
+                        self.ed.zoom_canvas_at(i, factor, self.canvas_point(i, pos).unwrap());
                         self.land(i);
                     }
                 }
@@ -1243,7 +1254,7 @@ impl Viewer {
         let whole = Rect { min: Vec2::new(area.min.x, area.min.y), max: Vec2::new(area.max.x, area.max.y) };
         let snap = |x: f32| (x * ppp).round() / ppp;
         let (mut moving, mut wake) = (self.shake.moving(), None);
-        self.areas = vec![egui::Rect::NOTHING; self.ed.window_count()];
+        self.areas.clear();
         for (i, r) in self.ed.window_rects(whole) {
             let snapped = |p: Vec2| Pos2::new(snap(p.x), snap(p.y));
             let frame = egui::Rect::from_min_max(snapped(r.min), snapped(r.max));
@@ -1261,7 +1272,7 @@ impl Viewer {
                 self.window_status(ui.painter(), bar, i);
             }
             self.ed.resize_window(i, Vec2::new(pages.width(), pages.height()).max(Vec2::ONE));
-            self.areas[i] = pages;
+            self.areas.push((self.ed.window_id(i), pages));
             let current = i == self.ed.current_window();
             // Only the current window shows the cursor, as in Vim.
             let corners = if current { self.cursor_corners() } else { None };
@@ -2343,7 +2354,7 @@ mod tests {
         v.ed.open(vec![page], Vec::new(), items, Vec2::new(800.0, 600.0));
         v.ed.key(Key::Char('g'));
         v.ed.key(Key::Char('c'));
-        v.areas = vec![egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))];
+        v.areas = vec![(v.ed.window_id(0), egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)))];
         v
     }
 
@@ -2437,7 +2448,7 @@ mod tests {
         point(&mut v, &ctx, vec![moved(200.0, 200.0)]);
         assert!(v.ed.canvas.is_empty());
         point(&mut v, &ctx, vec![button(200.0, 200.0, Primary, false)]);
-        let end = v.canvas_point(0, Pos2::new(200.0, 200.0));
+        let end = v.canvas_point(0, Pos2::new(200.0, 200.0)).unwrap();
         let Some(Item::Ink { points, .. }) = v.ed.canvas.first() else { panic!("{:?}", v.ed.canvas) };
         assert!((points[points.len() - 1] - end).length() < 0.01, "{points:?}");
         // The window left, the line ends where the pointer last was.
@@ -2635,6 +2646,22 @@ mod tests {
         assert_eq!(cancelled(&rx), [(closed, clip)]);
     }
 
+    #[test]
+    fn a_press_after_a_key_that_closes_its_window_goes_to_no_other() {
+        let mut v = viewer_on_canvas(Vec::new());
+        keys_to(&mut v, ":vs\n");
+        let (closed, other) = (v.ed.current_window(), 1 - v.ed.current_window());
+        let half = |x| egui::Rect::from_min_size(Pos2::new(x, 0.0), egui::vec2(400.0, 600.0));
+        v.areas = vec![(v.ed.window_id(closed), half(0.0)), (v.ed.window_id(other), half(400.0))];
+        // As drawn last frame, the key comes before the press in this one.
+        keys_to(&mut v, ":q\n");
+        let ctx = egui::Context::default();
+        let primary = egui::PointerButton::Primary;
+        point(&mut v, &ctx, vec![button(100.0, 100.0, primary, true), Event::PointerMoved(Pos2::new(150.0, 100.0))]);
+        point(&mut v, &ctx, vec![button(150.0, 100.0, primary, false)]);
+        assert!(v.ed.canvas.is_empty());
+    }
+
     /// Presses `keys` in `v`, each a letter or Enter.
     fn keys_to(v: &mut Viewer, keys: &str) {
         for c in keys.chars() {
@@ -2783,9 +2810,9 @@ mod e2e {
                         Step::Key(k) => v.press(ctx, k),
                         Step::Drag(tool, points) => {
                             let Some(i) = v.window_at(points[0]) else { continue };
-                            if v.ed.press(i, tool, v.canvas_point(i, points[0])) {
+                            if v.canvas_point(i, points[0]).is_some_and(|at| v.ed.press(i, tool, at)) {
                                 for &p in &points[1..] {
-                                    v.ed.drag(v.canvas_point(i, p));
+                                    v.ed.drag(v.canvas_point(i, p).unwrap());
                                 }
                                 v.ed.release();
                             }
