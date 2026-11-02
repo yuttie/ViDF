@@ -719,7 +719,8 @@ impl Editor {
             let [r, g, b] = PALETTE[self.color].ink;
             out.push(Shape::Path { page: 0, points: points.as_slice().into(), width: INK_WIDTH, color: [r, g, b, 1.0], z: 3.0 });
         }
-        if let Some((at, _)) = self.canvas_insert.filter(|_| current) {
+        // In every window, as the item it replaces is left out of each.
+        if let Some((at, _)) = self.canvas_insert {
             let (size, color) = self.canvas_insert_style();
             // What is composed underlined, and the text cursor after it.
             let mut text = self.written();
@@ -951,6 +952,18 @@ mod tests {
         assert!(e.canvas_view.viewport().min.y <= bottom);
         // The cursor is the text's own while it is written.
         assert_eq!(e.cursor_corners(), None);
+    }
+
+    #[test]
+    fn text_being_written_shows_in_every_window_on_the_canvas() {
+        let mut e = on_canvas();
+        keys(&mut e, "iab\x1b:vs\ni");
+        for i in 0..2 {
+            let view = e.window_canvas_view(i).clone();
+            let shapes = e.window_shapes(i, Drawn::still(view.center), Drawn::still(view.center));
+            let texts: Vec<&str> = shapes.iter().filter_map(|s| if let Shape::Text { text, .. } = s { Some(text.as_str()) } else { None }).collect();
+            assert_eq!(texts, ["ab|"], "{i}");
+        }
     }
 
     #[test]
