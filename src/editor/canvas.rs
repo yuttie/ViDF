@@ -510,7 +510,11 @@ impl Editor {
             Key::Char('J') => y * CELL_JUMP,
             Key::Char(c @ ('+' | '=' | '-')) => {
                 let f = 1.1f32.powf(if c == '-' { -n } else { n });
-                self.canvas[i] = self.canvas[i].scaled(f);
+                let sized = self.canvas[i].scaled(f);
+                if sized == self.canvas[i] {
+                    return self.fail(if c == '-' { "as small as it goes" } else { "as large as it goes" });
+                }
+                self.canvas[i] = sized;
                 self.follow_moving();
                 self.changed();
                 return;
@@ -739,6 +743,7 @@ fn union(a: Rect, b: Rect) -> Rect {
 mod tests {
     use super::super::tests::*;
     use super::*;
+    use crate::canvas::{decode, encode, MAX_GROWTH};
 
     fn on_canvas() -> Editor {
         let mut e = editor();
@@ -933,6 +938,23 @@ mod tests {
         keys(&mut e, "cr");
         assert_eq!(e.refused, before + 3);
         assert_eq!(e.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn items_sized_with_a_count_stay_as_large_or_small_as_can_be_written() {
+        let mut e = on_canvas();
+        keys(&mut e, "iab\x1bm999+");
+        let Item::Text { size, .. } = &e.canvas[0] else { panic!() };
+        assert_eq!(*size, TEXT_SIZE * MAX_GROWTH);
+        // No further.
+        assert_eq!(refused(&mut e, "+"), 1);
+        assert_eq!(e.message, "as large as it goes");
+        keys(&mut e, "\n");
+        e.clip = Some((0, Rect { min: Vec2::ZERO, max: Vec2::new(100.0, 50.0) }));
+        keys(&mut e, "100jp2000-\n");
+        let Item::Clip { scale, .. } = &e.canvas[1] else { panic!() };
+        assert_eq!(*scale, 1.0 / MAX_GROWTH);
+        assert_eq!(decode(&encode(&e.canvas)), Ok(e.canvas.clone()));
     }
 
     #[test]

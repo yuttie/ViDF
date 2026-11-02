@@ -21,6 +21,12 @@ pub const CELL: Vec2 = Vec2::new(CHAR_WIDTH * TEXT_SIZE, LINE_HEIGHT * TEXT_SIZE
 /// writes on paper.
 pub const INK_WIDTH: f32 = 1.5;
 
+/// How many times larger or smaller than it is made an item may grow:
+/// far enough for a letter to fill a screen or a page to shrink to a
+/// stamp, and no further, where sizes round to nothing or to infinity
+/// and do not read back.
+pub const MAX_GROWTH: f32 = 64.0;
+
 /// What is put on the canvas, drawn in order, each over those before.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
@@ -79,16 +85,54 @@ impl Item {
         }
     }
 
-    /// It made `f` times the size, its top-left corner where it is.
+    /// How large it is, as its letters, its line or a point of its page
+    /// are, and how large that is as it is made.
+    fn size(&self) -> (f32, f32) {
+        match self {
+            Item::Text { size, .. } => (*size, TEXT_SIZE),
+            Item::Ink { width, .. } => (*width, INK_WIDTH),
+            Item::Clip { scale, .. } => (*scale, 1.0),
+        }
+    }
+
+    /// Whether it is as ViDF writes it and reads it back: of finite
+    /// numbers, within `MAX_GROWTH` of the size it is made at, a line
+    /// through some point, and a clip of some area of a page that MuPDF
+    /// can number.
+    pub fn valid(&self) -> bool {
+        let (size, made) = self.size();
+        let finite = |v: &[f32]| v.iter().all(|v| v.is_finite());
+        let kind = match self {
+            Item::Text { at, color, .. } => at.is_finite() && finite(color),
+            Item::Ink { points, color, .. } => !points.is_empty() && points.iter().all(|p| p.is_finite()) && finite(color),
+            Item::Clip { page, rect, at, .. } => {
+                i32::try_from(*page).is_ok()
+                    && rect.min.is_finite()
+                    && rect.max.is_finite()
+                    && rect.min.cmplt(rect.max).all()
+                    && at.is_finite()
+            }
+        };
+        kind && (made / MAX_GROWTH..=made * MAX_GROWTH).contains(&size)
+    }
+
+    /// It made `f` times the size, as far as `MAX_GROWTH` lets it grow or
+    /// shrink, its top-left corner where it is.
     pub fn scaled(&self, f: f32) -> Item {
+        let (size, made) = self.size();
+        let to = (size * f).clamp(made / MAX_GROWTH, made * MAX_GROWTH);
+        if to == size {
+            return self.clone();
+        }
         let corner = self.bounds().min;
         match self.clone() {
-            Item::Text { at, text, size, color } => Item::Text { at, text, size: size * f, color },
+            Item::Text { at, text, color, .. } => Item::Text { at, text, size: to, color },
             // Its width with it, so that the corner of all it covers stays.
-            Item::Ink { points, width, color } => {
-                Item::Ink { points: points.iter().map(|&p| corner + (p - corner) * f).collect(), width: width * f, color }
+            Item::Ink { points, color, .. } => {
+                let f = to / size;
+                Item::Ink { points: points.iter().map(|&p| corner + (p - corner) * f).collect(), width: to, color }
             }
-            Item::Clip { page, rect, at, scale } => Item::Clip { page, rect, at, scale: scale * f },
+            Item::Clip { page, rect, at, .. } => Item::Clip { page, rect, at, scale: to },
         }
     }
 
@@ -193,12 +237,14 @@ pub fn encode(items: &[Item]) -> String {
     out
 }
 
-/// The items `encode` wrote as `s`, or why they cannot be read.
+/// The items `encode` wrote as `s`, or why they cannot be read; those
+/// that are not valid are not understood.
 pub fn decode(s: &str) -> Result<Vec<Item>, String> {
     let mut lines = s.lines();
     if lines.next() != Some(HEADER) {
         return Err("not a canvas ViDF knows".into());
     }
+    let item = |line| item(line).filter(Item::valid);
     lines.enumerate().map(|(i, line)| item(line).ok_or_else(|| format!("line {} not understood", i + 2))).collect()
 }
 
@@ -229,8 +275,7 @@ fn item(line: &str) -> Option<Item> {
             let mut n = || num(f.next());
             let (x0, y0, x1, y1, x, y, scale) = (n()?, n()?, n()?, n()?, n()?, n()?, n()?);
             let rect = Rect { min: Vec2::new(x0, y0), max: Vec2::new(x1, y1) };
-            let fits = f.next().is_none() && rect.min.cmplt(rect.max).all() && scale > 0.0;
-            fits.then_some(Item::Clip { page, rect, at: Vec2::new(x, y), scale })
+            f.next().is_none().then_some(Item::Clip { page, rect, at: Vec2::new(x, y), scale })
         }
         _ => None,
     }
@@ -281,7 +326,7 @@ mod tests {
     fn items_read_back_as_they_were_written() {
         let items = vec![
             Item::Text { at: Vec2::new(-1.5, 1e-3), text: "a\\n b\nc \\\\ 日本\n".into(), size: 12.0, color: [0.1, 0.3, 0.8] },
-            Item::Text { at: Vec2::new(1e7, -0.0), text: String::new(), size: 0.1, color: [1.0; 3] },
+            Item::Text { at: Vec2::new(1e7, -0.0), text: String::new(), size: TEXT_SIZE / MAX_GROWTH, color: [1.0; 3] },
         ];
         let s = encode(&items);
         assert_eq!(s.lines().count(), 3);
@@ -369,6 +414,38 @@ mod tests {
         assert!(decode("ViDF canvas 2\n").is_err());
         for line in ["text 1 2 3 4 5 6", "text 1 2 3 4 5 x y", "text 1 2 3 4 5 NaN y", "text 1 2 3 4 5 6 a\\b", "shape 1 2"] {
             assert_eq!(decode(&format!("{HEADER}\n{line}\n")), Err("line 2 not understood".into()), "{line}");
+        }
+    }
+
+    #[test]
+    fn items_too_large_or_small_to_read_back_are_not_understood() {
+        for line in [
+            "text 0 0 165000 0 0 0 W",
+            "text 0 0 0 0 0 0 W",
+            "ink 0 0 0 0 1 2",
+            "ink 1e9 0 0 0 1 2",
+            "clip 3 1 2 3 4 5 6 65",
+            "clip 3 1 2 1 4 5 6 1",
+            "clip 2147483648 1 2 3 4 5 6 1",
+        ] {
+            assert!(decode(&format!("{HEADER}\n{line}\n")).is_err(), "{line}");
+        }
+        let largest = Item::Text { at: Vec2::ZERO, text: "W".into(), size: TEXT_SIZE * MAX_GROWTH, color: [0.0; 3] };
+        assert_eq!(decode(&encode(std::slice::from_ref(&largest))), Ok(vec![largest]));
+    }
+
+    #[test]
+    fn items_grow_and_shrink_only_as_far_as_they_read_back() {
+        let t = Item::Text { at: Vec2::ZERO, text: "ab".into(), size: TEXT_SIZE, color: [0.0; 3] };
+        let clip = Item::Clip { page: 0, rect: Rect { min: Vec2::ZERO, max: Vec2::ONE }, at: Vec2::ZERO, scale: 1.0 };
+        for it in [t, clip, ink(&[(10.0, 10.0), (20.0, 30.0)])] {
+            for f in [f32::INFINITY, 1.1f32.powf(1e5), 0.0, 1.1f32.powf(-1e5)] {
+                let sized = it.scaled(f);
+                assert!(sized.valid(), "{sized:?}");
+                assert_eq!(decode(&encode(std::slice::from_ref(&sized))), Ok(vec![sized.clone()]));
+                // As far as it goes, it stays.
+                assert_eq!(sized.scaled(f), sized);
+            }
         }
     }
 
