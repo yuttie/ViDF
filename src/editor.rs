@@ -188,6 +188,11 @@ pub struct Editor {
     /// annotations.
     pub canvas: Vec<Item>,
     saved_canvas: Vec<Item>,
+    /// Whether the original part of the PDF holds a canvas, as an older
+    /// ViDF update leaves one, which restoring the original would show
+    /// again: with nothing on the canvas, a write covers it with an empty
+    /// one.
+    pub older_canvas: bool,
     /// The annotations and the canvas before and after each change.
     undo: Vec<(Vec<Annot>, Vec<Item>)>,
     redo: Vec<(Vec<Annot>, Vec<Item>)>,
@@ -383,6 +388,7 @@ impl Editor {
         };
         let n = written.len();
         self.message = match (n, canvas.is_empty()) {
+            (0, true) if self.older_canvas => "written: an empty canvas over the older one".into(),
             (0, true) => "written: original PDF restored".into(),
             (0, false) => "written: the canvas".into(),
             _ => {
@@ -2045,7 +2051,8 @@ impl Editor {
                 self.annots.clear();
                 self.canvas.clear();
                 self.changed();
-                self.message = format!("cleared {what}; :w restores the original PDF");
+                let then = if self.older_canvas { ":w writes the canvas empty" } else { ":w restores the original PDF" };
+                self.message = format!("cleared {what}; {then}");
             }
             "color" | "colour" => match swatch_by_name(arg) {
                 Some(i) => {

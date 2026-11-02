@@ -714,11 +714,12 @@ impl Viewer {
         let responses: Vec<Response> = self.worker.rx.lock().unwrap().try_iter().collect();
         for resp in responses {
             match resp {
-                Response::Opened { pages, annots, canvas, warning } => {
+                Response::Opened { pages, annots, canvas, older_canvas, warning } => {
                     let size = ctx.content_rect().size();
                     let viewport = Vec2::new(size.x, (size.y - STATUS_HEIGHT).max(1.0));
                     let n = pages.len();
                     self.ed.open(pages, annots, canvas, viewport);
+                    self.ed.older_canvas = older_canvas;
                     self.panes = vec![Pane::new(self.ed.window_id(0), n)];
                     if let Some(w) = warning {
                         self.ed.message = w;

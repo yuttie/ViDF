@@ -1117,6 +1117,20 @@ mod tests {
     }
 
     #[test]
+    fn clearing_over_an_older_canvas_says_writing_empties_it() {
+        let mut e = on_canvas();
+        e.saved(Ok((Vec::new(), Vec::new())));
+        assert_eq!(e.message, "written: original PDF restored");
+        // As the original part of the file holds one, which a write with
+        // nothing on the canvas covers.
+        e.older_canvas = true;
+        keys(&mut e, "gcvsgc:clear\n");
+        assert_eq!(e.message, "cleared all annotations; :w writes the canvas empty");
+        e.saved(Ok((Vec::new(), Vec::new())));
+        assert_eq!(e.message, "written: an empty canvas over the older one");
+    }
+
+    #[test]
     fn the_canvas_is_written_with_the_annotations() {
         let mut e = on_canvas();
         keys(&mut e, "iab\x1b");

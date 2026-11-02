@@ -46,7 +46,9 @@ pub enum Request {
 }
 
 pub enum Response {
-    Opened { pages: Vec<PageInfo>, annots: Vec<Annot>, canvas: Vec<Item>, warning: Option<String> },
+    /// The document, and whether its original part holds a canvas of an
+    /// older ViDF update, which nothing on the canvas is written over.
+    Opened { pages: Vec<PageInfo>, annots: Vec<Annot>, canvas: Vec<Item>, older_canvas: bool, warning: Option<String> },
     Text { page: usize, text: PageText },
     /// Built here rather than on the UI thread, which only uploads it.
     Rendered { window: u64, page: usize, scale: f32, image: ColorImage },
@@ -121,8 +123,8 @@ fn run(path: PathBuf, rx: Receiver<Request>, send: impl Fn(Response) -> bool) {
     let mut texts: VecDeque<usize> = (0..opened.pages.len()).collect();
     let stored = Stored { canvas: opened.canvas.as_ref().map(|_| ()).map_err(Clone::clone), base: opened.base_canvas.ok(), own: opened.own_canvas };
     // One that cannot be read shows as none.
-    let canvas = opened.canvas.unwrap_or_default();
-    if !send(Response::Opened { pages: opened.pages, annots: opened.annots, canvas, warning: opened.warning }) {
+    let (canvas, older_canvas) = (opened.canvas.unwrap_or_default(), stored.to_write(&[]).is_ok_and(|w| w.is_some()));
+    if !send(Response::Opened { pages: opened.pages, annots: opened.annots, canvas, older_canvas, warning: opened.warning }) {
         return;
     }
     let mut renders: VecDeque<(u64, usize, f32)> = VecDeque::new();
@@ -207,6 +209,9 @@ mod tests {
         // A canvas read is written unless the original part has it.
         let read = Stored { canvas: Ok(()), base: Some(vec![item.clone()]), own: false };
         assert_eq!(read.to_write(std::slice::from_ref(&item)), Ok(None));
+        // An empty one is written over an older one.
         assert_eq!(read.to_write(&[]), Ok(Some(&[][..])));
+        let none = Stored { canvas: Ok(()), base: Some(Vec::new()), own: false };
+        assert_eq!(none.to_write(&[]), Ok(None));
     }
 }
