@@ -103,6 +103,8 @@ pub const SECTIONS: &[Section] = &[
             ("i", "write text at the cursor, or edit it"),
             ("p", "put the area ^Q clipped at the cursor"),
             ("m x cg", "move, delete, recolor what is at the cursor"),
+            ("+ - Enter", "size what m moves, drop it there"),
+            ("zp zP", "fit what is at the cursor; all of the canvas"),
             ("mouse", "draw; right erases; middle, wheel pan"),
             ("Ctrl mouse", "move what it is on; Ctrl wheel zooms"),
         ],
