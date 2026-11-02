@@ -555,7 +555,7 @@ impl Editor {
         if !stepped && self.canvas[i] != was {
             let mut before = self.canvas.clone();
             before[i] = was;
-            self.undo.push((self.annots.clone(), before));
+            self.undo.push(self.annots.clone(), before);
             self.redo.clear();
         }
         self.changed();
@@ -648,7 +648,7 @@ impl Editor {
             Some(Gesture::Move { i, was, .. }) if self.canvas[i] != was => {
                 let mut before = self.canvas.clone();
                 before[i] = was;
-                self.undo.push((self.annots.clone(), before));
+                self.undo.push(self.annots.clone(), before);
                 self.redo.clear();
             }
             _ => {}
@@ -1128,6 +1128,33 @@ mod tests {
         assert_eq!(e.message, "cleared all annotations; :w writes the canvas empty");
         e.saved(Ok((Vec::new(), Vec::new())));
         assert_eq!(e.message, "written: an empty canvas over the older one");
+    }
+
+    #[test]
+    fn undo_goes_back_through_each_change_kept_as_what_it_changed() {
+        let mut e = on_canvas();
+        let mut states = vec![Vec::new()];
+        for y in [0.0, 30.0, 60.0, 90.0] {
+            stroke(&mut e, 0, Tool::Pen, &[(0.0, y), (50.0, y)]);
+            states.push(e.canvas.clone());
+        }
+        // Each line drawn is kept as none of the items, but the latest.
+        assert!(e.undo.older.iter().all(|(_, patch)| patch.items.is_empty()));
+        // One taken from between the others, one recolored, then all.
+        for k in ["2jx", "2jcr", ":clear\n"] {
+            keys(&mut e, k);
+            states.push(e.canvas.clone());
+        }
+        assert_eq!(states.iter().map(Vec::len).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 3, 3, 0]);
+        for state in states.iter().rev().skip(1) {
+            keys(&mut e, "u");
+            assert_eq!(&e.canvas, state);
+        }
+        assert_eq!(refused(&mut e, "u"), 1);
+        for state in &states[1..] {
+            e.key(Key::Ctrl('r'));
+            assert_eq!(&e.canvas, state);
+        }
     }
 
     #[test]

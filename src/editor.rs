@@ -194,8 +194,8 @@ pub struct Editor {
     /// one.
     pub older_canvas: bool,
     /// The annotations and the canvas before and after each change.
-    undo: Vec<(Vec<Annot>, Vec<Item>)>,
-    redo: Vec<(Vec<Annot>, Vec<Item>)>,
+    undo: History,
+    redo: History,
     pub cursor: Pos,
     /// Column kept by `j` and `k`, valid while the cursor stays where they
     /// left it.
@@ -274,6 +274,67 @@ pub struct Editor {
     /// or a key or command that ends in an error. Also for an error that
     /// comes otherwise, as when a write fails.
     pub refused: u64,
+}
+
+/// States to go back or forth to, as the annotations and the canvas
+/// were, the latest last. Each canvas but the latest is kept as what
+/// differs from the one after it, as a change touches few items of what
+/// may be thousands, and each kept whole would take room as the square of
+/// them: 5000 lines drawn took 580 MB.
+#[derive(Default)]
+struct History {
+    older: Vec<(Vec<Annot>, Patch)>,
+    latest: Option<(Vec<Annot>, Vec<Item>)>,
+}
+
+impl History {
+    fn push(&mut self, annots: Vec<Annot>, canvas: Vec<Item>) {
+        if let Some((was, items)) = self.latest.take() {
+            self.older.push((was, Patch::between(items, &canvas)));
+        }
+        self.latest = Some((annots, canvas));
+    }
+
+    fn pop(&mut self) -> Option<(Vec<Annot>, Vec<Item>)> {
+        let (annots, canvas) = self.latest.take()?;
+        self.latest = self.older.pop().map(|(was, patch)| (was, patch.undo(&canvas)));
+        Some((annots, canvas))
+    }
+
+    fn clear(&mut self) {
+        *self = History::default();
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.older.len() + usize::from(self.latest.is_some())
+    }
+}
+
+/// What makes the items of a canvas of those after a change: `items` in
+/// place of the `len` from `at` on.
+struct Patch {
+    at: usize,
+    len: usize,
+    items: Vec<Item>,
+}
+
+impl Patch {
+    /// What makes `was` of `now`.
+    fn between(mut was: Vec<Item>, now: &[Item]) -> Patch {
+        let at = was.iter().zip(now).take_while(|(a, b)| a == b).count();
+        let tail = was[at..].iter().rev().zip(now[at..].iter().rev()).take_while(|(a, b)| a == b).count();
+        was.truncate(was.len() - tail);
+        Patch { at, len: now.len() - at - tail, items: was.split_off(at) }
+    }
+
+    /// `now` made back into what it was.
+    fn undo(self, now: &[Item]) -> Vec<Item> {
+        let mut was = now[..self.at].to_vec();
+        was.extend(self.items);
+        was.extend_from_slice(&now[self.at + self.len..]);
+        was
+    }
 }
 
 /// What `s` has typed, and the matches on screen it labels.
@@ -419,7 +480,7 @@ impl Editor {
     }
 
     fn snapshot(&mut self) {
-        self.undo.push((self.annots.clone(), self.canvas.clone()));
+        self.undo.push(self.annots.clone(), self.canvas.clone());
         self.redo.clear();
     }
 
@@ -1443,7 +1504,7 @@ impl Editor {
         match self.undo.pop() {
             Some((annots, canvas)) => {
                 let now = (std::mem::replace(&mut self.annots, annots), std::mem::replace(&mut self.canvas, canvas));
-                self.redo.push(now);
+                self.redo.push(now.0, now.1);
                 self.changed();
             }
             None => self.fail("already at oldest change"),
@@ -1454,7 +1515,7 @@ impl Editor {
         match self.redo.pop() {
             Some((annots, canvas)) => {
                 let now = (std::mem::replace(&mut self.annots, annots), std::mem::replace(&mut self.canvas, canvas));
-                self.undo.push(now);
+                self.undo.push(now.0, now.1);
                 self.changed();
             }
             None => self.fail("already at newest change"),
