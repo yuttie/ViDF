@@ -240,7 +240,9 @@ pub fn encode(items: &[Item]) -> String {
 /// The items `encode` wrote as `s`, or why they cannot be read; those
 /// that are not valid are not understood.
 pub fn decode(s: &str) -> Result<Vec<Item>, String> {
-    let mut lines = s.lines();
+    // Not `lines`, which would take a carriage return that ends text
+    // for the end of the line.
+    let mut lines = s.strip_suffix('\n').unwrap_or(s).split('\n');
     if lines.next() != Some(HEADER) {
         return Err("not a canvas ViDF knows".into());
     }
@@ -327,9 +329,10 @@ mod tests {
         let items = vec![
             Item::Text { at: Vec2::new(-1.5, 1e-3), text: "a\\n b\nc \\\\ 日本\n".into(), size: 12.0, color: [0.1, 0.3, 0.8] },
             Item::Text { at: Vec2::new(1e7, -0.0), text: String::new(), size: TEXT_SIZE / MAX_GROWTH, color: [1.0; 3] },
+            Item::Text { at: Vec2::ZERO, text: "a\r".into(), size: 12.0, color: [0.0; 3] },
         ];
         let s = encode(&items);
-        assert_eq!(s.lines().count(), 3);
+        assert_eq!(s.lines().count(), 4);
         assert_eq!(decode(&s), Ok(items));
         assert_eq!(decode(HEADER), Ok(vec![]));
     }
