@@ -76,9 +76,10 @@ struct Stored {
 
 impl Stored {
     /// What to write of `canvas` with the annotations: none where the
-    /// original part holds it, as it does one that cannot be read unless
-    /// ViDF's update does, which is then not written over, nor is one
-    /// put on the canvas in its place.
+    /// original part of the file holds it as it is. A canvas that cannot
+    /// be read is not written over: where ViDF's own update holds it,
+    /// nothing is written, as a write replaces that update; elsewhere the
+    /// annotations are, unless something is put on the canvas in its place.
     fn to_write<'a>(&self, canvas: &'a [Item]) -> Result<Option<&'a [Item]>, String> {
         match &self.canvas {
             Err(e) if self.own => Err(format!("the canvas cannot be read ({e}), so ViDF writes nothing over it")),
