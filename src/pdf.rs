@@ -59,8 +59,10 @@ pub struct Opened {
     /// The canvas, or why it cannot be read.
     pub canvas: Result<Vec<Item>, String>,
     /// The canvas in the original part of the file, which an update need
-    /// not hold again, and whether an older ViDF update left it there.
+    /// not hold again.
     pub base_canvas: Result<Vec<Item>, String>,
+    /// Whether the original part holds a canvas, as an older ViDF update
+    /// leaves one there once another program changes the file after it.
     pub stale_canvas: bool,
     /// Whether the ViDF update holds a canvas.
     pub own_canvas: bool,
