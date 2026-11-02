@@ -224,7 +224,7 @@ fn open(
                 refused: 0,
                 failure: fail,
                 #[cfg(feature = "e2e")]
-                script: e2e::Script::from_env(),
+                script: e2e::Script::from_env()?,
             }))
         }),
     )
@@ -2637,8 +2637,9 @@ mod e2e {
     }
 
     /// Keys in Vim's notation, and drags as `<Draw 10,20 30,40>`, or
-    /// `Erase` or `Move` for the eraser or the hand.
-    fn parse(s: &str) -> Vec<Step> {
+    /// `Erase` or `Move` for the eraser or the hand; a drag through no
+    /// point, or through what is not one, is refused rather than typed.
+    fn parse(s: &str) -> Result<Vec<Step>, String> {
         let mut out = Vec::new();
         let mut rest = s;
         while let Some(c) = rest.chars().next() {
@@ -2652,8 +2653,10 @@ mod e2e {
                         _ => None,
                     };
                     let point = |w: &str| w.split_once(',').and_then(|(x, y)| Some(Pos2::new(x.parse().ok()?, y.parse().ok()?)));
-                    if let Some(points) = tool.and_then(|_| words.map(point).collect::<Option<Vec<_>>>()) {
-                        out.push(Step::Drag(tool.unwrap(), points));
+                    if let Some(tool) = tool {
+                        let points = words.map(point).collect::<Option<Vec<_>>>().filter(|p| !p.is_empty());
+                        let Some(points) = points else { return Err(format!("not a drag: {}", &rest[..=end])) };
+                        out.push(Step::Drag(tool, points));
                         rest = &rest[end + 1..];
                         continue;
                     }
@@ -2675,13 +2678,15 @@ mod e2e {
             out.push(Step::Key(Key::Char(c)));
             rest = &rest[c.len_utf8()..];
         }
-        out
+        Ok(out)
     }
 
     impl Script {
-        pub fn from_env() -> Option<Script> {
-            let (Ok(keys), Ok(shot)) = (std::env::var("VIDF_KEYS"), std::env::var("VIDF_SHOT")) else { return None };
-            Some(Script { keys: parse(&keys), shot: shot.into(), frames: 0, stage: 0, done: Arc::default() })
+        /// The script in the environment, if any, or why it cannot run.
+        pub fn from_env() -> Result<Option<Script>, String> {
+            let (Ok(keys), Ok(shot)) = (std::env::var("VIDF_KEYS"), std::env::var("VIDF_SHOT")) else { return Ok(None) };
+            let keys = parse(&keys).map_err(|e| format!("VIDF_KEYS: {e}"))?;
+            Ok(Some(Script { keys, shot: shot.into(), frames: 0, stage: 0, done: Arc::default() }))
         }
     }
 
@@ -2759,6 +2764,22 @@ mod e2e {
             }
             2 if script.done.load(Ordering::SeqCst) => v.quit(ctx),
             _ => {}
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn drags_through_no_point_or_what_is_not_one_are_refused() {
+            for drag in ["<Draw>", "<Erase 10,20 x>", "<Move 1,2 3>"] {
+                assert!(parse(drag).is_err(), "{drag}");
+            }
+            let steps = parse("i<Esc><Move 1,2>").unwrap();
+            assert!(matches!(&steps[..], [Step::Key(Key::Char('i')), Step::Key(Key::Esc), Step::Drag(Tool::Hand, p)] if p.len() == 1));
+            // Nothing a drag or a key names is typed.
+            assert_eq!(parse("<x>").unwrap().len(), 3);
         }
     }
 }
