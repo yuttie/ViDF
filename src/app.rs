@@ -688,7 +688,7 @@ fn request_clip_renders(worker: &Worker, ed: &Editor, i: usize, pane: &mut Pane,
     let vp = view.viewport();
     let near = Rect::from_center_size(vp.center(), vp.size() * 3.0);
     let far = Rect::from_center_size(vp.center(), vp.size() * Vec2::new(4.0, 5.0));
-    let mut kept = std::collections::HashSet::new();
+    let (mut kept, mut asked) = (std::collections::HashSet::new(), Vec::new());
     for it in &ed.canvas {
         let Item::Clip { page, rect, scale, .. } = it else { continue };
         let b = it.bounds();
@@ -700,13 +700,19 @@ fn request_clip_renders(worker: &Worker, ed: &Editor, i: usize, pane: &mut Pane,
             let close = |s: Option<f32>| s.is_some_and(|s| (s / wanted - 1.0).abs() < 0.01);
             let t = pane.clips.entry(key).or_default();
             if !close(t.shown.as_ref().map(|s| s.1)) && !close(t.requested) {
-                let _ = worker.tx.send(Request::RenderClip { window: pane.id, clip: key, scale: wanted });
+                let away = (r.min - vp.center()).max(vp.center() - r.max).max(Vec2::ZERO).length();
+                asked.push((away, key, wanted));
                 t.requested = Some(wanted);
             }
         }
         if overlaps(far) {
             kept.insert(key);
         }
+    }
+    // Nearest to the middle of the screen first, as pages are.
+    asked.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, clip, scale) in asked {
+        let _ = worker.tx.send(Request::RenderClip { window: pane.id, clip, scale });
     }
     // Renders of an area at a size since left are kept to show until it
     // is rendered at the size it is, as when a clip is made larger.
@@ -2569,6 +2575,22 @@ mod tests {
         assert_eq!(v.panes.len(), 2);
         assert!(v.panes.iter().all(|p| p.clips.get(&clip).is_some_and(|t| t.shown.is_some())));
         assert!(rx.try_iter().next().is_none());
+    }
+
+    #[test]
+    fn clips_nearest_the_middle_of_the_screen_are_rendered_first() {
+        let view = viewer_on_canvas(Vec::new()).ed.window_canvas_view(0).clone();
+        let middle = view.canvas_at(view.center);
+        let clip = |page: usize, dx: f32| {
+            let rect = Rect { min: Vec2::ZERO, max: Vec2::new(10.0, 10.0) };
+            Item::Clip { page, rect, at: middle + Vec2::new(dx, 0.0) / view.zoom, scale: 1.0 }
+        };
+        let mut v = viewer_on_canvas(vec![clip(0, -350.0), clip(1, 200.0), clip(2, 0.0), clip(3, -100.0)]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        v.worker.tx = tx;
+        v.request_renders(1.0);
+        let pages: Vec<usize> = rx.try_iter().filter_map(|r| if let Request::RenderClip { clip, .. } = r { Some(clip.page) } else { None }).collect();
+        assert_eq!(pages, [2, 3, 1, 0]);
     }
 
     /// Presses `keys` in `v`, each a letter or Enter.
