@@ -866,16 +866,18 @@ impl Viewer {
     /// draws, or moves what it is pressed on with Ctrl, the secondary one
     /// erases, and the middle one pans, each until let go or the pointer
     /// leaves the window; the wheel scrolls, or zooms with Ctrl, as a pinch
-    /// does.
+    /// does. Under the overview of keys, which covers the windows, none
+    /// do.
     fn pointer(&mut self, ctx: &egui::Context) {
         if !self.opened {
             return;
         }
         let (events, hover) = ctx.input(|i| (i.events.clone(), i.pointer.latest_pos()));
         let mut at = hover;
+        let help = self.ed.help_shown();
         for ev in events {
             match ev {
-                Event::PointerButton { pos, button, pressed: true, modifiers } if self.held.is_none() => {
+                Event::PointerButton { pos, button, pressed: true, modifiers } if self.held.is_none() && !help => {
                     let Some(i) = self.window_at(pos).filter(|&i| self.ed.window_on_canvas(i)) else { continue };
                     let tool = match button {
                         egui::PointerButton::Middle => {
@@ -902,7 +904,9 @@ impl Viewer {
                     };
                     match last {
                         Some(last) => {
-                            self.ed.pan_canvas(i, Vec2::new(pos.x - last.x, pos.y - last.y));
+                            if !help {
+                                self.ed.pan_canvas(i, Vec2::new(pos.x - last.x, pos.y - last.y));
+                            }
                             self.held = Some((id, button, Some(pos)));
                         }
                         None => self.ed.drag(self.canvas_point(i, pos)),
@@ -914,6 +918,7 @@ impl Viewer {
                 }
                 // Nor is the button let go seen once the pointer leaves.
                 Event::PointerGone | Event::WindowFocused(false) => self.let_go(),
+                Event::MouseWheel { .. } | Event::Zoom(_) if help => {}
                 Event::MouseWheel { unit, delta, modifiers, .. } => {
                     let Some((i, pos)) = at.and_then(|p| Some((self.window_at(p)?, p))) else { continue };
                     if !self.ed.window_on_canvas(i) {
@@ -2385,6 +2390,34 @@ mod tests {
             point(&mut v, &ctx, vec![moved(400.0, 400.0)]);
         }
         assert_eq!(v.ed.canvas.len(), 3);
+    }
+
+    #[test]
+    fn the_pointer_leaves_the_canvas_alone_under_the_overview_of_keys() {
+        use egui::PointerButton::Middle;
+        let mut v = viewer_on_canvas(Vec::new());
+        let ctx = egui::Context::default();
+        let moved = |x, y| Event::PointerMoved(Pos2::new(x, y));
+        // Panning as it opens, and after.
+        point(&mut v, &ctx, vec![moved(100.0, 100.0), button(100.0, 100.0, Middle, true)]);
+        for k in ":help".chars().map(Key::Char).chain([Key::Enter]) {
+            v.ed.key(k);
+        }
+        let view = |v: &Viewer| (v.ed.window_canvas_view(0).center, v.ed.window_canvas_view(0).zoom);
+        let before = view(&v);
+        let wheel = |modifiers| Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -3.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers,
+        };
+        point(&mut v, &ctx, vec![moved(200.0, 200.0), button(200.0, 200.0, Middle, false)]);
+        point(&mut v, &ctx, vec![button(200.0, 200.0, Middle, true), moved(300.0, 300.0), button(300.0, 300.0, Middle, false)]);
+        point(&mut v, &ctx, vec![wheel(egui::Modifiers::NONE), wheel(egui::Modifiers::CTRL), Event::Zoom(2.0)]);
+        point(&mut v, &ctx, vec![button(300.0, 300.0, egui::PointerButton::Primary, true), moved(350.0, 300.0)]);
+        assert_eq!(view(&v), before);
+        assert!(v.ed.canvas.is_empty() && v.held.is_none());
     }
 
     #[test]
