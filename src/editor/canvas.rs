@@ -1106,6 +1106,17 @@ mod tests {
     }
 
     #[test]
+    fn clearing_says_what_goes() {
+        let mut e = on_canvas();
+        keys(&mut e, "iab\x1b:clear\n");
+        assert_eq!(e.message, "cleared the canvas; :w restores the original PDF");
+        keys(&mut e, "iab\x1bgcvs:clear\n");
+        assert!(e.message.starts_with("cleared all annotations and the canvas;"), "{}", e.message);
+        assert_eq!(refused(&mut e, ":clear\n"), 1);
+        assert_eq!(e.message, "nothing to clear");
+    }
+
+    #[test]
     fn the_canvas_is_written_with_the_annotations() {
         let mut e = on_canvas();
         keys(&mut e, "iab\x1b");

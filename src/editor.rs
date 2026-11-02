@@ -2035,15 +2035,17 @@ impl Editor {
             n if n.len() >= 2 && "only".starts_with(n) => self.only_window(),
             n if n.len() >= 3 && "canvas".starts_with(n) => self.toggle_canvas(),
             "clear" => {
-                if self.annots.is_empty() && self.canvas.is_empty() {
-                    self.fail("no annotations");
-                } else {
-                    self.snapshot();
-                    self.annots.clear();
-                    self.canvas.clear();
-                    self.changed();
-                    self.message = "cleared all annotations; :w restores the original PDF".into();
-                }
+                let what = match (self.annots.is_empty(), self.canvas.is_empty()) {
+                    (true, true) => return self.fail("nothing to clear"),
+                    (false, true) => "all annotations",
+                    (true, false) => "the canvas",
+                    (false, false) => "all annotations and the canvas",
+                };
+                self.snapshot();
+                self.annots.clear();
+                self.canvas.clear();
+                self.changed();
+                self.message = format!("cleared {what}; :w restores the original PDF");
             }
             "color" | "colour" => match swatch_by_name(arg) {
                 Some(i) => {
