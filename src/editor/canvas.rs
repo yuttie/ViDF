@@ -659,9 +659,12 @@ impl Editor {
     /// Scrolls window `i`'s canvas by `by` logical pixels, as the content
     /// is dragged, the cursor kept on screen.
     pub fn pan_canvas(&mut self, i: usize, by: Vec2) {
+        let keep = self.keeps_cursor_on_screen(i);
         self.with_window(i, |e| {
             e.canvas_view.scroll(Vec2::new(-by.x, by.y));
-            e.keep_canvas_cursor_on_screen();
+            if keep {
+                e.keep_canvas_cursor_on_screen();
+            }
             e.changed();
         });
     }
@@ -669,11 +672,20 @@ impl Editor {
     /// Zooms window `i`'s canvas by `factor`, keeping `at` where it is on
     /// screen, the cursor kept on screen.
     pub fn zoom_canvas_at(&mut self, i: usize, factor: f32, at: Vec2) {
+        let keep = self.keeps_cursor_on_screen(i);
         self.with_window(i, |e| {
             e.canvas_view.zoom_canvas_about(factor, at);
-            e.keep_canvas_cursor_on_screen();
+            if keep {
+                e.keep_canvas_cursor_on_screen();
+            }
             e.changed();
         });
+    }
+
+    /// Whether window `i`'s cursor is kept on screen as the pointer moves
+    /// its canvas: not while it is on what keys move, which it goes with.
+    fn keeps_cursor_on_screen(&self, i: usize) -> bool {
+        i != self.current || self.mode != Mode::Move
     }
 
     /// What to draw over the canvas in a window looking as `view` does,
@@ -1236,6 +1248,19 @@ mod tests {
         let before = screen(&e);
         e.zoom_canvas_at(other, 1.5, at);
         assert!((screen(&e) - before).length() < 1e-3);
+    }
+
+    #[test]
+    fn the_wheel_leaves_the_cursor_on_what_keys_move() {
+        let mut e = on_canvas();
+        keys(&mut e, "iab\x1bm");
+        e.pan_canvas(0, Vec2::new(0.0, -5000.0));
+        e.zoom_canvas_at(0, 2.0, Vec2::new(1000.0, 1000.0));
+        keys(&mut e, "l\n");
+        let Item::Text { at, .. } = &e.canvas[0] else { panic!() };
+        assert_eq!(*at, e.canvas_cursor);
+        // Shown again as it moves.
+        assert!(e.canvas_view.viewport().contains(e.canvas_cursor_world().center()));
     }
 
     #[test]
