@@ -197,11 +197,13 @@ fn canvas_stream(doc: &PdfDocument) -> Result<Option<PdfObject>, String> {
     Ok(ours.get_dict("Private").map_err(err)?.filter(|p| p.is_stream().unwrap_or(false)))
 }
 
-/// The base that the canvas `stream` records.
+/// The base that the canvas `stream` records: none without its hash,
+/// which ViDF recorded before it wrote a canvas, so that a canvas is
+/// never taken for ViDF's own by the length of the base alone.
 fn canvas_base(stream: &PdfObject) -> Option<Base> {
     let len = stream.get_dict(BASE_KEY).ok()??.as_int().ok()?;
-    let hash = stream.get_dict(HASH_KEY).ok()?.and_then(|v| u64::from_str_radix(&v.as_string().ok()?, 16).ok());
-    Some(Base { len, hash })
+    let hash = u64::from_str_radix(&stream.get_dict(HASH_KEY).ok()??.as_string().ok()?, 16).ok()?;
+    Some(Base { len, hash: Some(hash) })
 }
 
 /// What is put on the canvas of `doc`: nothing if it has none.
@@ -275,7 +277,7 @@ pub fn open(path: &Path) -> Result<Opened, String> {
         PdfDocument::from_bytes(&bytes[..base_len]).map_err(err)?
     };
     let base_canvas = if own_canvas { read_canvas(&doc) } else { canvas.clone() };
-    let stale_canvas = canvas_stream(&doc)?.is_some_and(|s| canvas_base(&s).is_some());
+    let stale_canvas = canvas_stream(&doc)?.is_some();
     let mut pages = Vec::new();
     for i in 0..doc.page_count().map_err(err)? {
         let b = doc.load_page(i).map_err(err)?.bounds().map_err(err)?;
@@ -1379,6 +1381,16 @@ mod tests {
         save(&tmp.0, opened.base_len, &[note("x")], None, &mut opened.stamp).unwrap();
         let reopened = open(&tmp.0).unwrap();
         assert_eq!((reopened.annots.len(), reopened.canvas.is_err()), (1, true));
+    }
+
+    #[test]
+    fn a_canvas_is_ours_only_with_the_hash_of_its_base() {
+        let doc = PdfDocument::from_bytes(&classic_pdf(0)).unwrap();
+        let mut info = doc.new_dict().unwrap();
+        info.dict_put(BASE_KEY, PdfObject::new_int(100).unwrap()).unwrap();
+        assert_eq!(canvas_base(&info), None);
+        info.dict_put(HASH_KEY, PdfObject::new_string("00000000000000ff").unwrap()).unwrap();
+        assert_eq!(canvas_base(&info), Some(Base { len: 100, hash: Some(255) }));
     }
 
     #[test]
