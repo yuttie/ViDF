@@ -33,6 +33,11 @@ impl ClipKey {
         let [x0, y0, x1, y1] = self.rect.map(f32::from_bits);
         Rect { min: crate::geom::Vec2::new(x0, y0), max: crate::geom::Vec2::new(x1, y1) }
     }
+
+    /// The area it is of, whatever the scale.
+    pub fn area(&self) -> (usize, [u32; 4]) {
+        (self.page, self.rect)
+    }
 }
 
 /// Renders are asked for by window, each rendering pages at its own zoom.

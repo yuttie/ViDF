@@ -708,7 +708,11 @@ fn request_clip_renders(worker: &Worker, ed: &Editor, i: usize, pane: &mut Pane,
             kept.insert(key);
         }
     }
-    pane.clips.retain(|key, _| kept.contains(key));
+    // Renders of an area at a size since left are kept to show until it
+    // is rendered at the size it is, as when a clip is made larger.
+    let waiting: std::collections::HashSet<_> =
+        kept.iter().filter(|k| pane.clips.get(k).is_none_or(|t| t.shown.is_none())).map(ClipKey::area).collect();
+    pane.clips.retain(|key, t| kept.contains(key) || t.shown.is_some() && waiting.contains(&key.area()));
 }
 
 fn color(c: [f32; 4]) -> Color32 {
@@ -760,13 +764,17 @@ impl Viewer {
                     }
                 }
                 Response::RenderedClip { window, clip, scale, image } => {
-                    let Some(t) = self.panes.iter_mut().find(|p| p.id == window).and_then(|p| p.clips.get_mut(&clip)) else {
+                    // For the window it was rendered for, unless it no longer
+                    // waits for it; at a zoom left since, shown stretched
+                    // until rendered at the new one, as pages are.
+                    let pane = self.panes.iter_mut().find(|p| p.id == window);
+                    let Some(t) = pane.and_then(|p| p.clips.get_mut(&clip)).filter(|t| t.requested.is_some()) else {
                         continue;
                     };
                     if t.requested == Some(scale) {
                         t.requested = None;
-                        t.shown = Some((ctx.load_texture(format!("clip-{}", clip.page), image, TextureOptions::LINEAR), scale));
                     }
+                    t.shown = Some((ctx.load_texture(format!("clip-{}", clip.page), image, TextureOptions::LINEAR), scale));
                 }
                 Response::Saved(result) => {
                     let fx = self.ed.saved(result);
@@ -1145,7 +1153,13 @@ impl Viewer {
         let shapes = self.ed.window_shapes(i, drawn, trail);
         let place = |d: Drawn, _: f32, _: usize, p: Vec2| screen(area, d)(view.canvas_to_world(p));
         let clips = &self.panes[i].clips;
-        let image = |key| clips.get(&key)?.shown.as_ref().map(|(tex, scale)| (tex.id(), tex.size(), *scale));
+        // Until rendered at the size it is, any render of the area, which
+        // is stretched over it.
+        let shown = |t: &PageTexture| t.shown.as_ref().map(|(tex, scale)| (tex.id(), tex.size(), *scale));
+        let image = |key: ClipKey| {
+            let alike = || clips.iter().filter(|(k, _)| k.area() == key.area()).find_map(|(_, t)| shown(t));
+            clips.get(&key).and_then(shown).or_else(alike)
+        };
         draw_shapes(painter, shapes, view.zoom, &overlay_times, &highlight_times, place, image);
         if let Some(cursor) = cursor {
             draw_cursor(painter, cursor, drawn, &overlay_times, |d, _, w| screen(area, d)(w));
@@ -2477,6 +2491,66 @@ mod tests {
         };
         let (drawn, view) = drawn_after(&mut v, vec![button(150.0, 130.0, egui::PointerButton::Middle, false), wheel]);
         assert_ne!(drawn, view);
+    }
+
+    #[test]
+    fn clips_show_what_is_rendered_of_them_until_rendered_at_their_size() {
+        let rect = Rect { min: Vec2::new(10.0, 10.0), max: Vec2::new(110.0, 60.0) };
+        let mut v = viewer_on_canvas(vec![Item::Clip { page: 0, rect, at: Vec2::ZERO, scale: 1.0 }]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        v.worker.tx = tx;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        v.worker.rx = Mutex::new(done_rx);
+        let ctx = egui::Context::default();
+        let asked = |rx: &std::sync::mpsc::Receiver<Request>| {
+            let asked = rx.try_iter().filter_map(|r| if let Request::RenderClip { clip, scale, .. } = r { Some((clip, scale)) } else { None });
+            asked.collect::<Vec<_>>()
+        };
+        let render = |v: &mut Viewer, (clip, scale): (ClipKey, f32)| {
+            let image = egui::ColorImage::filled([2, 2], Color32::WHITE);
+            done_tx.send(Response::RenderedClip { window: 0, clip, scale, image }).unwrap();
+            v.poll_worker(&ctx);
+        };
+        // The textures each time the clip is drawn.
+        let drawn = |v: &Viewer| {
+            let shapes = canvas_drawn(v, &ctx, 1.0, 0.0);
+            let textures = shapes.iter().filter_map(|s| if let EShape::Mesh(m) = &s.shape { Some(m.texture_id) } else { None });
+            textures.filter(|&t| t != egui::TextureId::default()).collect::<Vec<_>>()
+        };
+        v.request_renders(1.0);
+        let first = asked(&rx)[0];
+        render(&mut v, first);
+        let tex = drawn(&v);
+        assert_eq!(tex.len(), 1);
+        // Made larger, it shows the render at the old size, stretched,
+        // until rendered at its size, rather than nothing.
+        keys_to(&mut v, "m+");
+        v.request_renders(1.0);
+        let larger = asked(&rx)[0];
+        assert_eq!(drawn(&v), tex);
+        render(&mut v, larger);
+        v.request_renders(1.0);
+        assert_eq!(drawn(&v).len(), 1);
+        assert_ne!(drawn(&v), tex);
+        assert_eq!(v.panes[0].clips.len(), 1);
+        // Zoomed twice, the render for the first zoom shows until the
+        // second's comes.
+        keys_to(&mut v, "\n+");
+        v.request_renders(1.0);
+        let zoomed = asked(&rx)[0];
+        keys_to(&mut v, "+");
+        v.request_renders(1.0);
+        let again = asked(&rx)[0];
+        render(&mut v, zoomed);
+        let t = &v.panes[0].clips[&larger.0];
+        assert_eq!((t.shown.as_ref().map(|s| s.1), t.requested), (Some(zoomed.1), Some(again.1)));
+    }
+
+    /// Presses `keys` in `v`, each a letter or Enter.
+    fn keys_to(v: &mut Viewer, keys: &str) {
+        for c in keys.chars() {
+            v.ed.key(if c == '\n' { Key::Enter } else { Key::Char(c) });
+        }
     }
 
     #[test]
