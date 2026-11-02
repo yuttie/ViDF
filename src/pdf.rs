@@ -208,7 +208,19 @@ fn canvas_base(stream: &PdfObject) -> Option<Base> {
 fn read_canvas(doc: &PdfDocument) -> Result<Vec<Item>, String> {
     let Some(stream) = canvas_stream(doc)? else { return Ok(Vec::new()) };
     let bytes = stream.read_stream().map_err(err)?;
-    canvas::decode(&String::from_utf8(bytes).map_err(|_| "the canvas is not text".to_string())?)
+    let items = canvas::decode(&String::from_utf8(bytes).map_err(|_| "the canvas is not text".to_string())?)?;
+    clips_on_pages(doc, &items)?;
+    Ok(items)
+}
+
+/// Fails if a clip of `items` is of a page that `doc` does not have.
+fn clips_on_pages(doc: &PdfDocument, items: &[Item]) -> Result<(), String> {
+    let pages = doc.page_count().map_err(err)? as usize;
+    let missing = items.iter().find_map(|it| match it {
+        Item::Clip { page, .. } if *page >= pages => Some(page + 1),
+        _ => None,
+    });
+    missing.map_or(Ok(()), |page| Err(format!("a clip of page {page}, which the PDF does not have")))
 }
 
 /// Finds the ViDF update of the file `bytes`: the length of the file
@@ -649,6 +661,14 @@ fn annotate(base: &[u8], annots: &[Annot], canvas: Option<&[Item]>, own: fn(&str
     let locale = Collection::locale();
     if !doc.can_be_saved_incrementally() {
         return Err(DAMAGED.into());
+    }
+    // What would not read back is not the file's fault.
+    if let Some(items) = canvas {
+        match canvas::decode(&canvas::encode(items)).and_then(|back| clips_on_pages(&doc, &back).map(|()| back)) {
+            Ok(back) if back == items => {}
+            Ok(_) => return Err("the canvas would not read back as it is".into()),
+            Err(e) => return Err(format!("the canvas cannot be written ({e})")),
+        }
     }
     let base_len = base.len();
     let base_obj = PdfObject::new_int(i32::try_from(base_len).map_err(err)?).map_err(err)?;
@@ -1351,6 +1371,24 @@ mod tests {
         let opened = open(&tmp.0).unwrap();
         assert!(opened.canvas.is_err());
         assert!(opened.warning.is_some_and(|w| w.contains("canvas cannot be read")));
+    }
+
+    #[test]
+    fn a_canvas_that_cannot_be_written_is_said_to_be_so() {
+        // Not that the PDF is damaged, as for a note it would be.
+        let base = classic_pdf(0);
+        let huge = Item::Text { at: Vec2::ZERO, text: "W".into(), size: f32::INFINITY, color: [0.0; 3] };
+        let rect = crate::geom::Rect { min: Vec2::ZERO, max: Vec2::ONE };
+        let elsewhere = Item::Clip { page: 1, rect, at: Vec2::ZERO, scale: 1.0 };
+        for item in [huge, elsewhere.clone()] {
+            let e = with_annots(&base, &[note("x")], Some(&[item])).unwrap_err();
+            assert!(e.starts_with("the canvas cannot be written"), "{e}");
+        }
+        // Nor is it read from a PDF without the page.
+        let mut doc = PdfDocument::from_bytes(&base).unwrap();
+        let (len, hash) = (PdfObject::new_int(1).unwrap(), PdfObject::new_string("0").unwrap());
+        put_canvas(&mut doc, &[elsewhere], &len, &hash).unwrap();
+        assert_eq!(read_canvas(&doc), Err("a clip of page 2, which the PDF does not have".into()));
     }
 
     #[test]
