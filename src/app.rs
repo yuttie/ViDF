@@ -131,10 +131,11 @@ struct Viewer {
     /// Where each window's pages or canvas were drawn last frame, in the
     /// editor's numbering, for the pointer to find them by.
     areas: Vec<egui::Rect>,
-    /// The id of the window a button of the pointer was pressed on, until
-    /// let go, and where it last was if it pans the canvas rather than
-    /// drawing; ids stay as keys close windows and number the rest anew.
-    held: Option<(u64, Option<Pos2>)>,
+    /// The id of the window a button of the pointer was pressed on, and
+    /// the button, until let go, and where it last was if it pans the
+    /// canvas rather than drawing; ids stay as keys close windows and
+    /// number the rest anew.
+    held: Option<(u64, egui::PointerButton, Option<Pos2>)>,
     blink: Blink,
     shake: Shake,
     /// The editor's `refused` as last shaken for.
@@ -863,8 +864,9 @@ impl Viewer {
 
     /// Feeds the pointer to windows showing the canvas: the primary button
     /// draws, or moves what it is pressed on with Ctrl, the secondary one
-    /// erases, and the middle one pans; the wheel scrolls, or zooms with
-    /// Ctrl, as a pinch does.
+    /// erases, and the middle one pans, each until let go or the pointer
+    /// leaves the window; the wheel scrolls, or zooms with Ctrl, as a pinch
+    /// does.
     fn pointer(&mut self, ctx: &egui::Context) {
         if !self.opened {
             return;
@@ -877,7 +879,7 @@ impl Viewer {
                     let Some(i) = self.window_at(pos).filter(|&i| self.ed.window_on_canvas(i)) else { continue };
                     let tool = match button {
                         egui::PointerButton::Middle => {
-                            self.held = Some((self.ed.window_id(i), Some(pos)));
+                            self.held = Some((self.ed.window_id(i), button, Some(pos)));
                             continue;
                         }
                         egui::PointerButton::Primary if modifiers.ctrl => Tool::Hand,
@@ -886,12 +888,12 @@ impl Viewer {
                         _ => continue,
                     };
                     if self.ed.press(i, tool, self.canvas_point(i, pos)) {
-                        self.held = Some((self.ed.window_id(i), None));
+                        self.held = Some((self.ed.window_id(i), button, None));
                     }
                 }
                 Event::PointerMoved(pos) => {
                     at = Some(pos);
-                    let Some((id, last)) = self.held else { continue };
+                    let Some((id, button, last)) = self.held else { continue };
                     // Gone, or showing the pages again, as keys may leave it.
                     let window = (0..self.ed.window_count()).find(|&i| self.ed.window_id(i) == id);
                     let Some(i) = window.filter(|&i| self.ed.window_on_canvas(i) && i < self.areas.len()) else {
@@ -901,16 +903,17 @@ impl Viewer {
                     match last {
                         Some(last) => {
                             self.ed.pan_canvas(i, Vec2::new(pos.x - last.x, pos.y - last.y));
-                            self.held = Some((id, Some(pos)));
+                            self.held = Some((id, button, Some(pos)));
                         }
                         None => self.ed.drag(self.canvas_point(i, pos)),
                     }
                 }
-                Event::PointerButton { pressed: false, .. } | Event::PointerGone => {
-                    if let Some((_, None)) = self.held.take() {
-                        self.ed.release();
-                    }
+                // Only the button held lets go of what it does.
+                Event::PointerButton { button, pressed: false, .. } if self.held.is_some_and(|h| h.1 == button) => {
+                    self.let_go();
                 }
+                // Nor is the button let go seen once the pointer leaves.
+                Event::PointerGone | Event::WindowFocused(false) => self.let_go(),
                 Event::MouseWheel { unit, delta, modifiers, .. } => {
                     let Some((i, pos)) = at.and_then(|p| Some((self.window_at(p)?, p))) else { continue };
                     if !self.ed.window_on_canvas(i) {
@@ -935,6 +938,13 @@ impl Viewer {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Ends what the button held does.
+    fn let_go(&mut self) {
+        if let Some((_, _, None)) = self.held.take() {
+            self.ed.release();
         }
     }
 
@@ -2338,6 +2348,43 @@ mod tests {
         let mesh = mesh.unwrap();
         let (u, x) = mesh.vertices.iter().fold((0.0f32, (f32::MAX, f32::MIN)), |(u, x), v| (u.max(v.uv.x), (x.0.min(v.pos.x), x.1.max(v.pos.x))));
         assert_eq!((u * 101.0, x.1 - x.0), (100.0, 100.0));
+    }
+
+    /// Runs the pointer of `v` over a frame of `events` on `ctx`.
+    fn point(v: &mut Viewer, ctx: &egui::Context, events: Vec<Event>) {
+        let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)));
+        let input = egui::RawInput { screen_rect, events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| v.pointer(ui.ctx()));
+        out.textures_delta.clear();
+    }
+
+    fn button(x: f32, y: f32, button: egui::PointerButton, pressed: bool) -> Event {
+        Event::PointerButton { pos: Pos2::new(x, y), button, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    #[test]
+    fn only_the_button_drawing_ends_the_line_as_it_is_let_go() {
+        use egui::PointerButton::{Primary, Secondary};
+        let mut v = viewer_on_canvas(Vec::new());
+        let ctx = egui::Context::default();
+        let moved = |x, y| Event::PointerMoved(Pos2::new(x, y));
+        point(&mut v, &ctx, vec![moved(100.0, 100.0), button(100.0, 100.0, Primary, true)]);
+        // Another button clicked as it draws.
+        let other = vec![moved(150.0, 150.0), button(150.0, 150.0, Secondary, true), button(150.0, 150.0, Secondary, false)];
+        point(&mut v, &ctx, other);
+        point(&mut v, &ctx, vec![moved(200.0, 200.0)]);
+        assert!(v.ed.canvas.is_empty());
+        point(&mut v, &ctx, vec![button(200.0, 200.0, Primary, false)]);
+        let end = v.canvas_point(0, Pos2::new(200.0, 200.0));
+        let Some(Item::Ink { points, .. }) = v.ed.canvas.first() else { panic!("{:?}", v.ed.canvas) };
+        assert!((points[points.len() - 1] - end).length() < 0.01, "{points:?}");
+        // The window left, the line ends where the pointer last was.
+        for left in [Event::WindowFocused(false), Event::PointerGone] {
+            point(&mut v, &ctx, vec![button(300.0, 300.0, Primary, true), moved(350.0, 350.0), left]);
+            assert!(v.held.is_none());
+            point(&mut v, &ctx, vec![moved(400.0, 400.0)]);
+        }
+        assert_eq!(v.ed.canvas.len(), 3);
     }
 
     #[test]
