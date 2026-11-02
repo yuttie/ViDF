@@ -319,9 +319,11 @@ impl Editor {
         self.message = format!("{} {}", name(&self.canvas[j]), PALETTE[i].name);
     }
 
-    /// Edits the text at the cursor, or starts writing new text there.
+    /// Edits the text at the cursor, under whatever else is there, or
+    /// starts writing new text there.
     fn start_canvas_insert(&mut self) {
-        let text = self.canvas_item_at_cursor().filter(|&i| matches!(self.canvas[i], Item::Text { .. }));
+        let cell = on_cell(self.canvas_cursor);
+        let text = self.canvas.iter().rposition(|it| matches!(it, Item::Text { .. }) && it.touches(cell));
         self.line.clear();
         self.canvas_insert = Some(match text.map(|i| (i, &self.canvas[i])) {
             Some((i, Item::Text { at, text, .. })) => {
@@ -903,6 +905,16 @@ mod tests {
         // Nothing typed, nothing written.
         keys(&mut e, "10ji\x1b");
         assert_eq!(e.canvas.len(), 1);
+    }
+
+    #[test]
+    fn text_is_edited_under_a_line_drawn_over_it() {
+        let mut e = on_canvas();
+        keys(&mut e, "iab\x1b");
+        stroke(&mut e, 0, Tool::Pen, &[(0.0, 5.0), (20.0, 5.0)]);
+        keys(&mut e, "i!\x1b");
+        assert_eq!(e.canvas.len(), 2);
+        assert_eq!(text_of(&e.canvas[0]), "ab!");
     }
 
     #[test]
