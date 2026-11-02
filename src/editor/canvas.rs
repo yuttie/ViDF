@@ -266,10 +266,16 @@ impl Editor {
     }
 
     /// Goes to the next or previous item from the cursor, from the top
-    /// down and from the left on, onto the cell of its top-left corner.
+    /// down and from the left on, onto the cell of its top-left corner,
+    /// or for a line, which may be far from the corner of all it covers,
+    /// of its top.
     fn jump_item(&mut self, forward: bool) {
         let key = |p: Vec2| (p.y, p.x);
-        let mut cells: Vec<Vec2> = self.canvas.iter().map(|it| cell_of(it.bounds().min)).collect();
+        let top = |it: &Item| match it {
+            Item::Ink { points, .. } => points.iter().copied().min_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x))),
+            _ => None,
+        };
+        let mut cells: Vec<Vec2> = self.canvas.iter().map(|it| cell_of(top(it).unwrap_or(it.bounds().min))).collect();
         cells.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)));
         let c = key(self.canvas_cursor);
         let target = if forward {
@@ -1005,6 +1011,17 @@ mod tests {
         assert!(e.canvas.is_empty());
         keys(&mut e, &"l".repeat(1000));
         assert_eq!(e.canvas_cursor.x, 1011.0 * CELL.x);
+    }
+
+    #[test]
+    fn jumps_go_onto_lines_drawn() {
+        let mut e = on_canvas();
+        // As a / is drawn, from its top, and as a \ is.
+        for line in [[(100.0, 30.0), (0.0, 130.0)], [(200.0, 200.0), (300.0, 300.0)]] {
+            stroke(&mut e, 0, Tool::Pen, &line);
+        }
+        keys(&mut e, "]ax]ax");
+        assert_eq!((e.canvas.len(), e.refused), (0, 0));
     }
 
     #[test]
