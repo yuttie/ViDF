@@ -277,27 +277,28 @@ pub struct Editor {
 }
 
 /// States to go back or forth to, as the annotations and the canvas
-/// were, the latest last. Each canvas but the latest is kept as what
-/// differs from the one after it, as a change touches few items of what
-/// may be thousands, and each kept whole would take room as the square of
-/// them: 5000 lines drawn took 580 MB.
+/// were, the latest last. Each state but the latest is kept as what
+/// differs from the one after it, as a change touches few annotations or
+/// items of what may be thousands, and each kept whole would take room as
+/// the square of them: 5000 lines drawn took 580 MB, 3000 highlights
+/// 850 MB.
 #[derive(Default)]
 struct History {
-    older: Vec<(Vec<Annot>, Patch)>,
+    older: Vec<(Patch<Annot>, Patch<Item>)>,
     latest: Option<(Vec<Annot>, Vec<Item>)>,
 }
 
 impl History {
     fn push(&mut self, annots: Vec<Annot>, canvas: Vec<Item>) {
         if let Some((was, items)) = self.latest.take() {
-            self.older.push((was, Patch::between(items, &canvas)));
+            self.older.push((Patch::between(was, &annots), Patch::between(items, &canvas)));
         }
         self.latest = Some((annots, canvas));
     }
 
     fn pop(&mut self) -> Option<(Vec<Annot>, Vec<Item>)> {
         let (annots, canvas) = self.latest.take()?;
-        self.latest = self.older.pop().map(|(was, patch)| (was, patch.undo(&canvas)));
+        self.latest = self.older.pop().map(|(was, items)| (was.undo(&annots), items.undo(&canvas)));
         Some((annots, canvas))
     }
 
@@ -311,17 +312,17 @@ impl History {
     }
 }
 
-/// What makes the items of a canvas of those after a change: `items` in
-/// place of the `len` from `at` on.
-struct Patch {
+/// What makes a list of those after a change, the annotations or the
+/// items of a canvas: `items` in place of the `len` from `at` on.
+struct Patch<T> {
     at: usize,
     len: usize,
-    items: Vec<Item>,
+    items: Vec<T>,
 }
 
-impl Patch {
+impl<T: Clone + PartialEq> Patch<T> {
     /// What makes `was` of `now`.
-    fn between(mut was: Vec<Item>, now: &[Item]) -> Patch {
+    fn between(mut was: Vec<T>, now: &[T]) -> Patch<T> {
         let at = was.iter().zip(now).take_while(|(a, b)| a == b).count();
         let tail = was[at..].iter().rev().zip(now[at..].iter().rev()).take_while(|(a, b)| a == b).count();
         was.truncate(was.len() - tail);
@@ -329,7 +330,7 @@ impl Patch {
     }
 
     /// `now` made back into what it was.
-    fn undo(self, now: &[Item]) -> Vec<Item> {
+    fn undo(self, now: &[T]) -> Vec<T> {
         let mut was = now[..self.at].to_vec();
         was.extend(self.items);
         was.extend_from_slice(&now[self.at + self.len..]);
@@ -3250,6 +3251,35 @@ mod tests {
         keys(&mut e, "\x1b:clear\n");
         assert!(e.annots.is_empty());
         assert_eq!(keys(&mut e, ":w\n"), vec![Effect::Save]);
+    }
+
+    #[test]
+    fn undo_goes_back_through_each_change_kept_as_what_it_changed() {
+        let mut e = editor();
+        let mut states = vec![Vec::new()];
+        for k in ["ves", "wves", "wwves"] {
+            keys(&mut e, k);
+            states.push(e.annots.clone());
+        }
+        // Each highlight made is kept as none of the annotations, but the
+        // latest.
+        assert!(e.undo.older.iter().all(|(patch, _)| patch.items.is_empty()));
+        // One deleted, one recolored, then all.
+        for k in ["bbx", "ggcr", ":clear\n"] {
+            keys(&mut e, k);
+            states.push(e.annots.clone());
+        }
+        assert_eq!(states.iter().map(Vec::len).collect::<Vec<_>>(), [0, 1, 2, 3, 2, 2, 0]);
+        assert_ne!(states[4], states[5]);
+        for state in states.iter().rev().skip(1) {
+            keys(&mut e, "u");
+            assert_eq!(&e.annots, state);
+        }
+        assert_eq!(refused(&mut e, "u"), 1);
+        for state in &states[1..] {
+            e.key(Key::Ctrl('r'));
+            assert_eq!(&e.annots, state);
+        }
     }
 
     #[test]
