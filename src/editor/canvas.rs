@@ -1139,7 +1139,7 @@ mod tests {
             states.push(e.canvas.clone());
         }
         // Each line drawn is kept as none of the items, but the latest.
-        assert!(e.undo.older.iter().all(|(_, patch)| patch.items.is_empty()));
+        assert!(e.undo.older.iter().all(|(_, patch)| patch.kept().is_empty()));
         // One taken from between the others, one recolored, then all.
         for k in ["2jx", "2jcr", ":clear\n"] {
             keys(&mut e, k);

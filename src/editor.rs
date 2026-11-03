@@ -277,11 +277,11 @@ pub struct Editor {
 }
 
 /// States to go back or forth to, as the annotations and the canvas
-/// were, the latest last. Each state but the latest is kept as what
-/// differs from the one after it, as a change touches few annotations or
-/// items of what may be thousands, and each kept whole would take room as
-/// the square of them: 5000 lines drawn took 580 MB, 3000 highlights
-/// 850 MB.
+/// were, the latest last. Each state but the latest is kept as only the
+/// annotations and items that differ from the one after it, as a change
+/// touches few of what may be thousands, and each kept whole would take
+/// room as the square of them: 5000 lines drawn took 580 MB, 3000
+/// highlights 850 MB.
 #[derive(Default)]
 struct History {
     older: Vec<(Patch<Annot>, Patch<Item>)>,
@@ -313,11 +313,12 @@ impl History {
 }
 
 /// What makes a list of those after a change, the annotations or the
-/// items of a canvas: `items` in place of the `len` from `at` on.
+/// items of a canvas: runs of what was, each in place of the `len` from
+/// `at` on, the first first. A change may touch some far apart, as the
+/// first and the last annotation recolored together, and what is between
+/// them is in no run.
 struct Patch<T> {
-    at: usize,
-    len: usize,
-    items: Vec<T>,
+    runs: Vec<(usize, usize, Vec<T>)>,
 }
 
 impl<T: Clone + PartialEq> Patch<T> {
@@ -326,15 +327,52 @@ impl<T: Clone + PartialEq> Patch<T> {
         let at = was.iter().zip(now).take_while(|(a, b)| a == b).count();
         let tail = was[at..].iter().rev().zip(now[at..].iter().rev()).take_while(|(a, b)| a == b).count();
         was.truncate(was.len() - tail);
-        Patch { at, len: now.len() - at - tail, items: was.split_off(at) }
+        let now = &now[..now.len() - tail];
+        let mut was = was.drain(at..).peekable();
+        let (mut j, mut runs) = (at, Vec::<(usize, usize, Vec<T>)>::new());
+        // What was and what is go on together while the same. Where they
+        // differ, one of what was is gone if more of it is left, one of
+        // what is has come if more of that is left, and else the one
+        // replaces the other, as a change removes, adds or replaces some
+        // and leaves the rest in order; for any other, more is kept, but
+        // what was still comes back.
+        while was.len() > 0 || j < now.len() {
+            if j < now.len() && was.peek() == Some(&now[j]) {
+                was.next();
+                j += 1;
+                continue;
+            }
+            let (gone, came) = (was.len() >= now.len() - j, was.len() <= now.len() - j);
+            let item = if gone { was.next() } else { None };
+            match runs.last_mut() {
+                Some((at, len, items)) if *at + *len == j => {
+                    *len += usize::from(came);
+                    items.extend(item);
+                }
+                _ => runs.push((j, usize::from(came), item.into_iter().collect())),
+            }
+            j += usize::from(came);
+        }
+        Patch { runs }
     }
 
     /// `now` made back into what it was.
     fn undo(self, now: &[T]) -> Vec<T> {
-        let mut was = now[..self.at].to_vec();
-        was.extend(self.items);
-        was.extend_from_slice(&now[self.at + self.len..]);
+        let mut was = Vec::with_capacity(now.len());
+        let mut from = 0;
+        for (at, len, items) in self.runs {
+            was.extend_from_slice(&now[from..at]);
+            was.extend(items);
+            from = at + len;
+        }
+        was.extend_from_slice(&now[from..]);
         was
+    }
+
+    /// What it keeps of what was, in order.
+    #[cfg(test)]
+    fn kept(&self) -> Vec<&T> {
+        self.runs.iter().flat_map(|(_, _, items)| items).collect()
     }
 }
 
@@ -3263,7 +3301,7 @@ mod tests {
         }
         // Each highlight made is kept as none of the annotations, but the
         // latest.
-        assert!(e.undo.older.iter().all(|(patch, _)| patch.items.is_empty()));
+        assert!(e.undo.older.iter().all(|(patch, _)| patch.kept().is_empty()));
         // One deleted, one recolored, then all.
         for k in ["bbx", "ggcr", ":clear\n"] {
             keys(&mut e, k);
@@ -3279,6 +3317,67 @@ mod tests {
         for state in &states[1..] {
             e.key(Key::Ctrl('r'));
             assert_eq!(&e.annots, state);
+        }
+    }
+
+    #[test]
+    fn a_change_to_the_first_and_last_of_many_annotations_keeps_those_two() {
+        // A word highlighted on the first page, then on each of 100 more,
+        // then the next word on the first page, last.
+        let mut e = editor_pages(&[true; 101]);
+        keys(&mut e, "ves");
+        for p in 2..=101 {
+            keys(&mut e, &format!("{p}ggves"));
+        }
+        keys(&mut e, "ggwves");
+        let mut states = vec![e.annots.clone()];
+        // Both recolored, then both deleted, then a step after to keep the
+        // delete too.
+        for k in ["ggvwecr", "ggvwed", "ves"] {
+            keys(&mut e, k);
+            states.push(e.annots.clone());
+        }
+        assert_eq!(states.iter().map(Vec::len).collect::<Vec<_>>(), [102, 102, 100, 101]);
+        let older = &e.undo.older[e.undo.older.len() - 2..];
+        assert_eq!(older[0].0.kept(), [&states[0][0], &states[0][101]]);
+        assert_eq!(older[1].0.kept(), [&states[1][0], &states[1][101]]);
+        for state in states.iter().rev().skip(1) {
+            keys(&mut e, "u");
+            assert_eq!(&e.annots, state);
+        }
+    }
+
+    #[test]
+    fn a_patch_keeps_only_what_changed_and_makes_back_what_was() {
+        // Lists of up to 11 of three values, so that many are the same,
+        // changed by some removed, replaced or added, then anyhow.
+        let mut seed = 1u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        for i in 0..20_000 {
+            let was: Vec<usize> = (0..next(12)).map(|_| next(3)).collect();
+            let (mut now, mut changed) = (Vec::new(), 0);
+            for &x in &was {
+                match i % 3 {
+                    0 if next(3) == 0 => changed += 1,
+                    1 if next(3) == 0 => {
+                        now.push((x + 1 + next(2)) % 3);
+                        changed += 1;
+                    }
+                    2 if next(3) == 0 => now.extend([next(3), x]),
+                    _ => now.push(x),
+                }
+            }
+            if i % 3 == 2 && next(2) == 0 {
+                now.push(next(3));
+            }
+            let patch = Patch::between(was.clone(), &now);
+            assert_eq!(patch.kept().len(), changed, "{was:?} to {now:?}");
+            assert_eq!(patch.undo(&now), was, "back from {now:?}");
+            let now: Vec<usize> = (0..next(12)).map(|_| next(3)).collect();
+            assert_eq!(Patch::between(was.clone(), &now).undo(&now), was, "back from {now:?}");
         }
     }
 
