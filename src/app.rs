@@ -15,13 +15,14 @@ use eframe::egui::{
     TextureOptions, emath::TSTransform, epaint::TextShape, text::CCursor,
 };
 
-use crate::editor::{CURSOR, Editor, Effect, Key, Shape};
+use crate::editor::{CURSOR, Editor, Effect, Key, Shape, Tool};
 use crate::help::{self, Row};
 use crate::geom::{Rect, Vec2};
 use crate::view::View;
 use crate::multiply::{self, Highlights};
 use crate::view::{Blink, CursorTrail, Drawn, Glide, PageGlide, Shake};
-use crate::worker::{self, Request, Response, Waker, Worker};
+use crate::canvas::Item;
+use crate::worker::{self, ClipKey, Request, Response, Waker, Worker};
 
 // Compiles only if the egui-winit that ViDF depends on for the clipboard
 // is eframe's. Another version would get the feature instead, and ViDF
@@ -29,10 +30,22 @@ use crate::worker::{self, Request, Response, Waker, Worker};
 const _: fn(egui_winit::egui::Context) -> egui::Context = |ctx| ctx;
 
 const STATUS_HEIGHT: f32 = 24.0;
+/// Logical pixels a line of the wheel scrolls the canvas, as egui scrolls,
+/// and that zoom it in by e with Ctrl.
+const WHEEL_LINE: f32 = 40.0;
+const WHEEL_ZOOM: f32 = 400.0;
 const STATUS_FONT: f32 = 14.0;
 /// Largest rendered page side in pixels; bounds memory at high zoom.
 const MAX_TEXTURE: f32 = 6144.0;
 const BACKGROUND: Color32 = Color32::from_rgb(46, 46, 51);
+/// The canvas, as the paper of a notebook, dotted at every other cell
+/// across and every cell down, about 5 mm apart.
+const PAPER: Color32 = Color32::from_rgb(250, 250, 245);
+const PAPER_DOT: Color32 = Color32::from_rgb(200, 200, 195);
+/// Width of a dot on the paper, and the least room between dots, as
+/// those between are left out when zoomed out, in logical pixels.
+const PAPER_DOT_SIZE: f32 = 1.5;
+const PAPER_DOT_ROOM: f32 = 10.0;
 const STATUS_BACKGROUND: Color32 = Color32::from_rgb(26, 26, 31);
 const STATUS_TEXT: Color32 = Color32::from_rgb(230, 230, 230);
 /// Each window's status line, once the screen is split, as Vim's
@@ -69,6 +82,10 @@ const MAX_OVERLAY_SAMPLES: usize = 8;
 const MAX_HIGHLIGHT_SAMPLES: usize = 4;
 /// Opacity of the cursor's streak next to it, to the cursor's own.
 const STREAK_OPACITY: f32 = 0.4;
+/// Most physical pixels text is laid out at, and scaled up from there:
+/// egui leaves out glyphs over 1024 pixels, which some letters, wider or
+/// taller than their size, are at less.
+const MAX_TEXT_PIXELS: f32 = 512.0;
 
 #[derive(Default)]
 struct PageTexture {
@@ -86,6 +103,12 @@ struct Pane {
     glide: Glide,
     page_glide: PageGlide,
     cursor: CursorTrail,
+    /// How the canvas is drawn as it glides, and the trail of the cursor
+    /// on it, kept apart from the pages' as the canvas is elsewhere.
+    canvas_glide: Glide,
+    canvas_cursor: CursorTrail,
+    /// The clips the canvas shows, rendered at its zoom.
+    clips: std::collections::HashMap<ClipKey, PageTexture>,
 }
 
 impl Pane {
@@ -105,6 +128,15 @@ struct Viewer {
     /// The id of the window current when the panes were last drawn,
     /// which a window split off is a copy of.
     drawn_current: u64,
+    /// Where each window's pages or canvas were drawn last frame, by the
+    /// window's id, for the pointer to find them by, as keys before it in
+    /// a frame may close windows and number the rest anew.
+    areas: Vec<(u64, egui::Rect)>,
+    /// The id of the window a button of the pointer was pressed on, and
+    /// the button, until let go, and where it last was if it pans the
+    /// canvas rather than drawing; ids stay as keys close windows and
+    /// number the rest anew.
+    held: Option<(u64, egui::PointerButton, Option<Pos2>)>,
     blink: Blink,
     shake: Shake,
     /// The editor's `refused` as last shaken for.
@@ -186,12 +218,14 @@ fn open(
                 quitting: false,
                 panes: Vec::new(),
                 drawn_current: 0,
+                areas: Vec::new(),
+                held: None,
                 blink: Blink::default(),
                 shake: Shake::default(),
                 refused: 0,
                 failure: fail,
                 #[cfg(feature = "e2e")]
-                script: e2e::Script::from_env(),
+                script: e2e::Script::from_env()?,
             }))
         }),
     )
@@ -349,6 +383,188 @@ fn screen(area: egui::Rect, d: Drawn) -> impl Fn(Vec2) -> Pos2 {
     move |w: Vec2| area.center() + egui::vec2(w.x - d.center.x, d.center.y - w.y) * d.scale
 }
 
+/// How the viewport is drawn each of `n` times along the blur from
+/// `drawn` back to `trail`, and how far along.
+fn blur_times(drawn: Drawn, trail: Drawn, n: usize) -> Vec<(Drawn, f32)> {
+    (0..n).map(|k| k as f32 / n as f32).map(|t| (drawn.lerp(trail, t), t)).collect()
+}
+
+/// Draws `shapes`, their text laid out for `zoom`, each blurred along
+/// `overlay_times`, or highlights along `highlight_times`; `place` puts
+/// a point of a page on the screen as the viewport is drawn at a time
+/// along the blur, and `image` gives the texture of a clip of a page and
+/// the pixels a point it is rendered at, if it is.
+#[allow(clippy::too_many_arguments)]
+fn draw_shapes(
+    painter: &egui::Painter,
+    mut shapes: Vec<Shape>,
+    zoom: f32,
+    overlay_times: &[(Drawn, f32)],
+    highlight_times: &[(Drawn, f32)],
+    place: impl Fn(Drawn, f32, usize, Vec2) -> Pos2,
+    image: impl Fn(ClipKey) -> Option<(egui::TextureId, [usize; 2], f32)>,
+) {
+    shapes.sort_by(|a, b| a.z().total_cmp(&b.z()));
+    // Highlights next to each other in drawing order are drawn at once.
+    let mut highlights = Highlights::times(highlight_times.len() as u32);
+    for shape in &shapes {
+        let highlight = matches!(shape, Shape::Highlight { .. });
+        if !highlight && !highlights.is_empty() {
+            let done = std::mem::replace(&mut highlights, Highlights::times(highlight_times.len() as u32));
+            painter.add(done.shape(painter.clip_rect()));
+        }
+        // Text is laid out once, at the view's zoom, and scaled each time:
+        // at a size of its own each time, egui would render its glyphs
+        // again at every size.
+        let galley = match shape {
+            Shape::Text { text, underline, size, color: [r, g, b], .. } => {
+                let laid = (size * zoom).min(MAX_TEXT_PIXELS / painter.pixels_per_point());
+                let (font, ink) = (FontId::monospace(laid), color([*r, *g, *b, 1.0]));
+                let galley = painter.layout_no_wrap(text.clone(), font, ink);
+                // Along the bottom of each row, not egui's underline,
+                // which goes as high as a letter from another font
+                // would be without fonts::Aligned moving it down.
+                let at = |i: usize| galley.pos_from_cursor(CCursor::new(text[..i].chars().count()));
+                let mut rows = Vec::new();
+                let mut from = underline.start;
+                let breaks = text[underline.clone()].match_indices('\n').map(|(i, _)| underline.start + i);
+                for to in breaks.chain([underline.end]) {
+                    if from < to {
+                        let (a, b) = (at(from), at(to));
+                        rows.push([a.left_bottom(), egui::pos2(b.left(), a.bottom())]);
+                    }
+                    from = to + 1;
+                }
+                Some((galley, ink, rows, size * zoom / laid))
+            }
+            _ => None,
+        };
+        // Each shape is blurred with the pages, but for lines drawn by
+        // hand, which may be thousands, each tessellated again each time.
+        let times = match shape {
+            _ if highlight => highlight_times,
+            Shape::Path { .. } => &overlay_times[..1],
+            _ => overlay_times,
+        };
+        for (k, &(d, t)) in times.iter().enumerate() {
+            let to_page = |page: usize, p: Vec2| place(d, t, page, p);
+            let fade = |[r, g, b, a]: [f32; 4]| color([r, g, b, blur_alpha(a, k, times.len())]);
+            match shape {
+                Shape::Highlight { page, quad, color, .. } => {
+                    highlights.push([quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(*page, p)), *color);
+                }
+                Shape::Quad { page, quad, color: c, .. } => {
+                    let points = [quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(*page, p)).to_vec();
+                    painter.add(EShape::convex_polygon(points, fade(*c), Stroke::NONE));
+                }
+                Shape::Outline { page, quad, color: c, .. } => {
+                    let points = [quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(*page, p)).to_vec();
+                    painter.add(EShape::closed_line(points, Stroke::new(OUTLINE_WIDTH, fade(*c))));
+                }
+                Shape::Rect { page, rect, color: c, .. } => {
+                    let r = egui::Rect::from_two_pos(to_page(*page, rect.min), to_page(*page, rect.max));
+                    painter.rect_filled(r, 0.0, fade(*c));
+                }
+                Shape::Line { page, from, to, color: c, .. } => {
+                    painter.line_segment([to_page(*page, *from), to_page(*page, *to)], Stroke::new(LINE_WIDTH, fade(*c)));
+                }
+                Shape::Image { page, of, source, scale, rect, .. } => {
+                    let r = egui::Rect::from_two_pos(to_page(*page, rect.min), to_page(*page, rect.max));
+                    let tint = Color32::WHITE.gamma_multiply(blur_alpha(1.0, k, times.len()));
+                    let Some((tex, size, rendered)) = image(ClipKey::new(*of, *source, *scale)) else {
+                        painter.rect_filled(r, 0.0, tint);
+                        continue;
+                    };
+                    // The whole pixels that cover the area, of those
+                    // rendered, as many as it is drawn on.
+                    let px = (source.size() * rendered).round();
+                    let uv = egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(px.x / size[0] as f32, px.y / size[1] as f32));
+                    let ppp = painter.pixels_per_point();
+                    let at = page_image_rect(r, [px.x as usize, px.y as usize], rendered, r.width() * ppp / source.width(), ppp);
+                    painter.image(tex, at, uv, tint);
+                }
+                Shape::Path { page, points, width, color: c, .. } => {
+                    let width = width * zoom * d.scale;
+                    let points: Vec<Pos2> = points.iter().map(|&p| to_page(*page, p)).collect();
+                    match &points[..] {
+                        [p] => painter.circle_filled(*p, width / 2.0, fade(*c)),
+                        _ => painter.add(egui::epaint::PathShape::line(points, Stroke::new(width, fade(*c)))),
+                    };
+                }
+                Shape::Text { page, at, .. } => {
+                    let Some((galley, ink, rows, grown)) = &galley else { continue };
+                    let pos = to_page(*page, *at);
+                    let opacity = blur_alpha(1.0, k, times.len());
+                    let mut text = TextShape::new(pos, galley.clone(), *ink).with_opacity_factor(opacity);
+                    let scale = d.scale * grown;
+                    if scale != 1.0 {
+                        // Scaled about where it starts.
+                        text.transform(TSTransform::new(pos.to_vec2() * (1.0 - scale), scale));
+                    }
+                    painter.add(text);
+                    for row in rows {
+                        let ends = row.map(|p| pos + p.to_vec2() * scale);
+                        painter.line_segment(ends, Stroke::new(1.0, ink.gamma_multiply(opacity)));
+                    }
+                }
+            }
+        }
+    }
+    if !highlights.is_empty() {
+        painter.add(highlights.shape(painter.clip_rect()));
+    }
+}
+
+/// Draws the cursor at its `corners`, in world positions, as opaque as
+/// it is `shown`, blurred along `times`, over the trail it leaves back to
+/// the corners of its `end`, drawn as `drawn`; `place` puts a world
+/// position on the screen as the viewport is drawn at a time along the
+/// blur.
+fn draw_cursor(
+    painter: &egui::Painter,
+    (corners, end, shown): ([Vec2; 4], Option<[Vec2; 4]>, f32),
+    drawn: Drawn,
+    times: &[(Drawn, f32)],
+    place: impl Fn(Drawn, f32, Vec2) -> Pos2,
+) {
+    if let Some(end) = end {
+        let to_screen = |w: Vec2| place(drawn, 0.0, w);
+        let [r, g, b, a] = CURSOR;
+        let color = color([r, g, b, a * STREAK_OPACITY]);
+        painter.add(trail_mesh(corners.map(to_screen), end.map(to_screen), color));
+    }
+    // Each time so faint that where all cover it shows as it would once.
+    let [r, g, b, a] = CURSOR;
+    let faint = color([r, g, b, 1.0 - (1.0 - a * shown).powf(1.0 / times.len() as f32)]);
+    for &(d, t) in times {
+        let points = corners.map(|c| place(d, t, c)).to_vec();
+        painter.add(EShape::convex_polygon(points, faint, Stroke::NONE));
+    }
+}
+
+/// Dots the paper of the canvas over `area`, drawn as `d` by `view`, on
+/// the corners of cells, at every other one across and every one down,
+/// or as many of those as leave room between them.
+fn draw_paper_dots(painter: &egui::Painter, area: egui::Rect, view: &View, d: Drawn) {
+    let mut step = crate::canvas::CELL * Vec2::new(2.0, 1.0);
+    while step.min_element() * view.zoom * d.scale < PAPER_DOT_ROOM {
+        step *= 2.0;
+    }
+    let to_screen = screen(area, d);
+    let world = |p: Pos2| d.center + Vec2::new(p.x - area.center().x, area.center().y - p.y) / d.scale;
+    let (a, b) = (view.canvas_at(world(area.left_top())), view.canvas_at(world(area.right_bottom())));
+    let (first, last) = ((a / step).ceil(), (b / step).floor());
+    let mut mesh = egui::Mesh::default();
+    let half = egui::vec2(PAPER_DOT_SIZE, PAPER_DOT_SIZE) / 2.0;
+    for y in first.y as i64..=last.y as i64 {
+        for x in first.x as i64..=last.x as i64 {
+            let at = to_screen(view.canvas_to_world(Vec2::new(x as f32, y as f32) * step));
+            mesh.add_colored_rect(egui::Rect::from_min_max(at - half, at + half), PAPER_DOT);
+        }
+    }
+    painter.add(mesh);
+}
+
 /// Draws the overview of keys over `area`, in no more columns than fit,
 /// scrolled to `ed.help_scroll`, which it keeps in range.
 fn draw_help(ed: &mut Editor, painter: &egui::Painter, area: egui::Rect) {
@@ -465,6 +681,55 @@ fn request_pane_renders(
     took
 }
 
+/// Asks for the clips that window `i`'s canvas shows or soon may to be
+/// rendered for `pane` at its zoom, as `request_pane_renders` asks for
+/// pages, and frees those far off or gone.
+fn request_clip_renders(worker: &Worker, ed: &Editor, i: usize, pane: &mut Pane, dpr: f32) {
+    let view = ed.window_canvas_view(i);
+    let vp = view.viewport();
+    let near = Rect::from_center_size(vp.center(), vp.size() * 3.0);
+    let far = Rect::from_center_size(vp.center(), vp.size() * Vec2::new(4.0, 5.0));
+    let (mut kept, mut asked) = (std::collections::HashSet::new(), Vec::new());
+    for it in &ed.canvas {
+        let Item::Clip { page, rect, scale, .. } = it else { continue };
+        let b = it.bounds();
+        let r = Rect::from_corners(view.canvas_to_world(b.min), view.canvas_to_world(b.max));
+        let overlaps = |a: Rect| r.max.cmpge(a.min).all() && r.min.cmple(a.max).all();
+        let key = ClipKey::new(*page, *rect, *scale);
+        if overlaps(near) {
+            let wanted = (view.zoom * scale * dpr).min(MAX_TEXTURE / rect.size().max_element().max(1.0));
+            let close = |s: Option<f32>| s.is_some_and(|s| (s / wanted - 1.0).abs() < 0.01);
+            let t = pane.clips.entry(key).or_default();
+            if !close(t.shown.as_ref().map(|s| s.1)) && !close(t.requested) {
+                let away = (r.min - vp.center()).max(vp.center() - r.max).max(Vec2::ZERO).length();
+                asked.push((away, key, wanted));
+                t.requested = Some(wanted);
+            }
+        }
+        if overlaps(far) {
+            kept.insert(key);
+        }
+    }
+    // Nearest to the middle of the screen first, as pages are.
+    asked.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for (_, clip, scale) in asked {
+        let _ = worker.tx.send(Request::RenderClip { window: pane.id, clip, scale });
+    }
+    // Renders of an area at a size since left are kept to show until it
+    // is rendered at the size it is, as when a clip is made larger.
+    let waiting: std::collections::HashSet<_> =
+        kept.iter().filter(|k| pane.clips.get(k).is_none_or(|t| t.shown.is_none())).map(ClipKey::area).collect();
+    let id = pane.id;
+    pane.clips.retain(|key, t| {
+        let wanted = kept.contains(key);
+        // Nor is one no longer wanted rendered, if it is not yet.
+        if !wanted && t.requested.take().is_some() {
+            let _ = worker.tx.send(Request::CancelClip { window: id, clip: *key });
+        }
+        wanted || t.shown.is_some() && waiting.contains(&key.area())
+    });
+}
+
 fn color(c: [f32; 4]) -> Color32 {
     let [r, g, b, a] = c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
     Color32::from_rgba_unmultiplied(r, g, b, a)
@@ -475,11 +740,12 @@ impl Viewer {
         let responses: Vec<Response> = self.worker.rx.lock().unwrap().try_iter().collect();
         for resp in responses {
             match resp {
-                Response::Opened { pages, annots, warning } => {
+                Response::Opened { pages, annots, canvas, older_canvas, warning } => {
                     let size = ctx.content_rect().size();
                     let viewport = Vec2::new(size.x, (size.y - STATUS_HEIGHT).max(1.0));
                     let n = pages.len();
-                    self.ed.open(pages, annots, viewport);
+                    self.ed.open(pages, annots, canvas, viewport);
+                    self.ed.older_canvas = older_canvas;
                     self.panes = vec![Pane::new(self.ed.window_id(0), n)];
                     if let Some(w) = warning {
                         self.ed.message = w;
@@ -512,6 +778,19 @@ impl Viewer {
                         pt.shown = Some((tex.clone(), scale));
                     }
                 }
+                Response::RenderedClip { window, clip, scale, image } => {
+                    // For the window it was rendered for, unless it no longer
+                    // waits for it; at a zoom left since, shown stretched
+                    // until rendered at the new one, as pages are.
+                    let pane = self.panes.iter_mut().find(|p| p.id == window);
+                    let Some(t) = pane.and_then(|p| p.clips.get_mut(&clip)).filter(|t| t.requested.is_some()) else {
+                        continue;
+                    };
+                    if t.requested == Some(scale) {
+                        t.requested = None;
+                    }
+                    t.shown = Some((ctx.load_texture(format!("clip-{}", clip.page), image, TextureOptions::LINEAR), scale));
+                }
                 Response::Saved(result) => {
                     let fx = self.ed.saved(result);
                     self.apply(ctx, fx);
@@ -540,8 +819,8 @@ impl Viewer {
         for fx in effects {
             match fx {
                 Effect::Save => {
-                    let annots = self.ed.annots.clone();
-                    let _ = self.worker.tx.send(Request::Save { annots });
+                    let (annots, canvas) = (self.ed.annots.clone(), self.ed.canvas.clone());
+                    let _ = self.worker.tx.send(Request::Save { annots, canvas });
                 }
                 Effect::Quit => self.quit(ctx),
                 Effect::Yank(text) => ctx.copy_text(text),
@@ -600,6 +879,131 @@ impl Viewer {
         }
     }
 
+    /// The window whose pages or canvas were drawn under `pos` last
+    /// frame, if it is still open.
+    fn window_at(&self, pos: Pos2) -> Option<usize> {
+        let id = self.areas.iter().find(|a| a.1.contains(pos))?.0;
+        (0..self.ed.window_count()).find(|&i| self.ed.window_id(i) == id)
+    }
+
+    /// Where window `i`'s pages or canvas were drawn last frame, if they
+    /// were.
+    fn area(&self, i: usize) -> Option<egui::Rect> {
+        let id = self.ed.window_id(i);
+        self.areas.iter().find(|a| a.0 == id).map(|a| a.1)
+    }
+
+    /// The point of window `i`'s canvas under `pos` on the screen, if it
+    /// was drawn last frame.
+    fn canvas_point(&self, i: usize, pos: Pos2) -> Option<Vec2> {
+        let (area, view) = (self.area(i)?, self.ed.window_canvas_view(i));
+        Some(view.canvas_at(view.center + Vec2::new(pos.x - area.center().x, area.center().y - pos.y)))
+    }
+
+    /// Feeds the pointer to windows showing the canvas: the primary button
+    /// draws, or moves what it is pressed on with Ctrl, the secondary one
+    /// erases, and the middle one pans, each until let go or the pointer
+    /// leaves the window; the wheel scrolls, or zooms with Ctrl, as a pinch
+    /// does. Panned by the button or zoomed, the canvas lands at once.
+    /// Under the overview of keys, which covers the windows, none do.
+    fn pointer(&mut self, ctx: &egui::Context) {
+        if !self.opened {
+            return;
+        }
+        let (events, hover) = ctx.input(|i| (i.events.clone(), i.pointer.latest_pos()));
+        let mut at = hover;
+        let help = self.ed.help_shown();
+        for ev in events {
+            match ev {
+                Event::PointerButton { pos, button, pressed: true, modifiers } if self.held.is_none() && !help => {
+                    let Some(i) = self.window_at(pos).filter(|&i| self.ed.window_on_canvas(i)) else { continue };
+                    let tool = match button {
+                        egui::PointerButton::Middle => {
+                            self.held = Some((self.ed.window_id(i), button, Some(pos)));
+                            continue;
+                        }
+                        egui::PointerButton::Primary if modifiers.ctrl => Tool::Hand,
+                        egui::PointerButton::Primary => Tool::Pen,
+                        egui::PointerButton::Secondary => Tool::Eraser,
+                        _ => continue,
+                    };
+                    if self.canvas_point(i, pos).is_some_and(|at| self.ed.press(i, tool, at)) {
+                        self.held = Some((self.ed.window_id(i), button, None));
+                    }
+                }
+                Event::PointerMoved(pos) => {
+                    at = Some(pos);
+                    let Some((id, button, last)) = self.held else { continue };
+                    // Gone, or showing the pages again, as keys may leave it.
+                    let window = (0..self.ed.window_count()).find(|&i| self.ed.window_id(i) == id);
+                    let Some(i) = window.filter(|&i| self.ed.window_on_canvas(i) && self.area(i).is_some()) else {
+                        self.held = None;
+                        continue;
+                    };
+                    match last {
+                        Some(last) => {
+                            if !help {
+                                self.ed.pan_canvas(i, Vec2::new(pos.x - last.x, pos.y - last.y));
+                                self.land(i);
+                            }
+                            self.held = Some((id, button, Some(pos)));
+                        }
+                        None => self.ed.drag(self.canvas_point(i, pos).unwrap()),
+                    }
+                }
+                // Only the button held lets go of what it does.
+                Event::PointerButton { button, pressed: false, .. } if self.held.is_some_and(|h| h.1 == button) => {
+                    self.let_go();
+                }
+                // Nor is the button let go seen once the pointer leaves.
+                Event::PointerGone | Event::WindowFocused(false) => self.let_go(),
+                Event::MouseWheel { .. } | Event::Zoom(_) if help => {}
+                Event::MouseWheel { unit, delta, modifiers, .. } => {
+                    let Some((i, pos)) = at.and_then(|p| Some((self.window_at(p)?, p))) else { continue };
+                    if !self.ed.window_on_canvas(i) {
+                        continue;
+                    }
+                    let by = match unit {
+                        egui::MouseWheelUnit::Point => delta,
+                        egui::MouseWheelUnit::Line => delta * WHEEL_LINE,
+                        egui::MouseWheelUnit::Page => delta * self.area(i).map_or(0.0, |a| a.height()),
+                    };
+                    if modifiers.ctrl {
+                        self.ed.zoom_canvas_at(i, (by.y / WHEEL_ZOOM).exp(), self.canvas_point(i, pos).unwrap());
+                        self.land(i);
+                    } else {
+                        self.ed.pan_canvas(i, Vec2::new(by.x, by.y));
+                    }
+                }
+                Event::Zoom(factor) => {
+                    let Some((i, pos)) = at.and_then(|p| Some((self.window_at(p)?, p))) else { continue };
+                    if self.ed.window_on_canvas(i) {
+                        self.ed.zoom_canvas_at(i, factor, self.canvas_point(i, pos).unwrap());
+                        self.land(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Shows window `i`'s canvas where the pointer moved it at once, as
+    /// it moves under the pointer, rather than glide there behind it, which
+    /// would also put a line begun on the way off where it was drawn.
+    fn land(&mut self, i: usize) {
+        let id = self.ed.window_id(i);
+        if let Some(pane) = self.panes.iter_mut().find(|p| p.id == id) {
+            pane.canvas_glide.land();
+        }
+    }
+
+    /// Ends what the button held does.
+    fn let_go(&mut self) {
+        if let Some((_, _, None)) = self.held.take() {
+            self.ed.release();
+        }
+    }
+
     /// Keeps a pane for each of the editor's windows: those of windows
     /// closed go, and a window split off starts with the pages of the one
     /// it was split from, at the same zoom, rather than render them again.
@@ -610,17 +1014,23 @@ impl Viewer {
         }
         let mut old = std::mem::take(&mut self.panes);
         // Every window split off since the last frame, as several are when
-        // keys come faster than frames, most likely from the one current then.
-        let seed: Vec<_> = match old.iter().find(|p| p.id == self.drawn_current) {
+        // keys come faster than frames, most likely from the one current
+        // then, and with the clips of its canvas.
+        let from = old.iter().find(|p| p.id == self.drawn_current);
+        let seed: Vec<_> = match from {
             Some(from) => from.pages.iter().map(|p| p.shown.clone()).collect(),
             None => vec![None; self.ed.view.pages.len()],
         };
+        let clips: Vec<_> = from.map_or_else(Vec::new, |from| {
+            from.clips.iter().filter_map(|(key, t)| Some((*key, t.shown.clone()?))).collect()
+        });
         for &id in &ids {
             let pane = match old.iter().position(|p| p.id == id) {
                 Some(i) => old.swap_remove(i),
                 None => {
                     let pages = seed.iter().map(|s| PageTexture { shown: s.clone(), requested: None }).collect();
-                    Pane { id, pages, ..Default::default() }
+                    let clips = clips.iter().map(|(key, s)| (*key, PageTexture { shown: Some(s.clone()), requested: None }));
+                    Pane { id, pages, clips: clips.collect(), ..Default::default() }
                 }
             };
             self.panes.push(pane);
@@ -629,6 +1039,11 @@ impl Viewer {
             for (page, pt) in gone.pages.iter().enumerate() {
                 if pt.requested.is_some() {
                     let _ = self.worker.tx.send(Request::Cancel { window: gone.id, page });
+                }
+            }
+            for (&clip, t) in &gone.clips {
+                if t.requested.is_some() {
+                    let _ = self.worker.tx.send(Request::CancelClip { window: gone.id, clip });
                 }
             }
         }
@@ -647,6 +1062,10 @@ impl Viewer {
         let order = std::iter::once(current).chain((0..self.panes.len()).filter(|&i| i != current));
         let mut took = false;
         for i in order {
+            if self.ed.window_on_canvas(i) {
+                request_clip_renders(&self.worker, &self.ed, i, &mut self.panes[i], dpr);
+                continue;
+            }
             // Out of the others while it looks in them.
             let mut pane = std::mem::take(&mut self.panes[i]);
             let others = &self.panes;
@@ -686,14 +1105,9 @@ impl Viewer {
             + (trail.scale / drawn.scale - 1.0).abs() * area.size().length() / 2.0;
         let count = |span: f32| ((span * ppp / BLUR_STEP).ceil() as usize).clamp(1, MAX_BLUR_SAMPLES);
         let samples = count(span);
-        // How the viewport is drawn each of `n` times along the blur, and
-        // how far along.
-        let times = |n: usize| -> Vec<(Drawn, f32)> {
-            (0..n).map(|k| k as f32 / n as f32).map(|t| (drawn.lerp(trail, t), t)).collect()
-        };
-        let page_times = times(samples);
-        let overlay_times = times(samples.min(MAX_OVERLAY_SAMPLES));
-        let highlight_times = times(samples.min(MAX_HIGHLIGHT_SAMPLES));
+        let page_times = blur_times(drawn, trail, samples);
+        let overlay_times = blur_times(drawn, trail, samples.min(MAX_OVERLAY_SAMPLES));
+        let highlight_times = blur_times(drawn, trail, samples.min(MAX_HIGHLIGHT_SAMPLES));
         for (k, &(d, t)) in page_times.iter().enumerate() {
             // Each time over the ones before by 1/(k+1), so all weigh the same.
             let tint = Color32::WHITE.gamma_multiply(1.0 / (k + 1) as f32);
@@ -735,116 +1149,57 @@ impl Viewer {
         // page is drawn, as far as that is from where it goes.
         let reach = moved.reach();
         let wider = |d: Drawn| Drawn { scale: d.scale / (1.0 + 2.0 * reach * d.scale / view.size.min_element()), ..d };
-        let mut shapes = self.ed.window_shapes(i, wider(drawn), wider(trail));
-        let z = |s: &Shape| match s {
-            Shape::Highlight { z, .. }
-            | Shape::Quad { z, .. }
-            | Shape::Outline { z, .. }
-            | Shape::Rect { z, .. }
-            | Shape::Line { z, .. }
-            | Shape::Text { z, .. } => *z,
-        };
-        shapes.sort_by(|a, b| z(a).total_cmp(&z(b)));
-        // Highlights next to each other in drawing order are drawn at once.
-        let mut highlights = Highlights::times(highlight_times.len() as u32);
-        for shape in &shapes {
-            let highlight = matches!(shape, Shape::Highlight { .. });
-            if !highlight && !highlights.is_empty() {
-                let done = std::mem::replace(&mut highlights, Highlights::times(highlight_times.len() as u32));
-                painter.add(done.shape(painter.clip_rect()));
-            }
-            // Text is laid out once, at the view's zoom, and scaled each time:
-            // at a size of its own each time, egui would render its glyphs
-            // again at every size.
-            let galley = match shape {
-                Shape::Text { text, underline, size, color: [r, g, b], .. } => {
-                    let (font, ink) = (FontId::monospace(size * view.zoom), color([*r, *g, *b, 1.0]));
-                    let galley = painter.layout_no_wrap(text.clone(), font, ink);
-                    // Along the bottom of each row, not egui's underline,
-                    // which goes as high as a letter from another font
-                    // would be without fonts::Aligned moving it down.
-                    let at = |i: usize| galley.pos_from_cursor(CCursor::new(text[..i].chars().count()));
-                    let mut rows = Vec::new();
-                    let mut from = underline.start;
-                    let breaks = text[underline.clone()].match_indices('\n').map(|(i, _)| underline.start + i);
-                    for to in breaks.chain([underline.end]) {
-                        if from < to {
-                            let (a, b) = (at(from), at(to));
-                            rows.push([a.left_bottom(), egui::pos2(b.left(), a.bottom())]);
-                        }
-                        from = to + 1;
-                    }
-                    Some((galley, ink, rows))
-                }
-                _ => None,
-            };
-            // Each shape is blurred with the pages.
-            let times = if highlight { &highlight_times } else { &overlay_times };
-            for (k, &(d, t)) in times.iter().enumerate() {
-                let to_page = |page: usize, p: Vec2| screen(d)(view.to_world(page, p) + moved.offset(page, t));
-                let fade = |[r, g, b, a]: [f32; 4]| color([r, g, b, blur_alpha(a, k, times.len())]);
-                match shape {
-                    Shape::Highlight { page, quad, color, .. } => {
-                        highlights.push([quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(*page, p)), *color);
-                    }
-                    Shape::Quad { page, quad, color: c, .. } => {
-                        let points = [quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(*page, p)).to_vec();
-                        painter.add(EShape::convex_polygon(points, fade(*c), Stroke::NONE));
-                    }
-                    Shape::Outline { page, quad, color: c, .. } => {
-                        let points = [quad.ul, quad.ur, quad.lr, quad.ll].map(|p| to_page(*page, p)).to_vec();
-                        painter.add(EShape::closed_line(points, Stroke::new(OUTLINE_WIDTH, fade(*c))));
-                    }
-                    Shape::Rect { page, rect, color: c, .. } => {
-                        let r = egui::Rect::from_two_pos(to_page(*page, rect.min), to_page(*page, rect.max));
-                        painter.rect_filled(r, 0.0, fade(*c));
-                    }
-                    Shape::Line { page, from, to, color: c, .. } => {
-                        painter.line_segment([to_page(*page, *from), to_page(*page, *to)], Stroke::new(LINE_WIDTH, fade(*c)));
-                    }
-                    Shape::Text { page, at, .. } => {
-                        let Some((galley, ink, rows)) = &galley else { continue };
-                        let pos = to_page(*page, *at);
-                        let opacity = blur_alpha(1.0, k, times.len());
-                        let mut text = TextShape::new(pos, galley.clone(), *ink).with_opacity_factor(opacity);
-                        if d.scale != 1.0 {
-                            // Scaled about where it starts.
-                            text.transform(TSTransform::new(pos.to_vec2() * (1.0 - d.scale), d.scale));
-                        }
-                        painter.add(text);
-                        for row in rows {
-                            let ends = row.map(|p| pos + p.to_vec2() * d.scale);
-                            painter.line_segment(ends, Stroke::new(1.0, ink.gamma_multiply(opacity)));
-                        }
-                    }
-                }
-            }
-        }
-        if !highlights.is_empty() {
-            painter.add(highlights.shape(painter.clip_rect()));
-        }
-        if let Some((corners, end, shown)) = cursor {
+        let shapes = self.ed.window_shapes(i, wider(drawn), wider(trail));
+        let place = |d: Drawn, t: f32, page: usize, p: Vec2| screen(d)(view.to_world(page, p) + moved.offset(page, t));
+        draw_shapes(painter, shapes, view.zoom, &overlay_times, &highlight_times, place, |_| None);
+        if let Some(cursor) = cursor {
             let page = self.ed.cursor.page;
-            if let Some(end) = end {
-                let to_screen = |w: Vec2| screen(drawn)(w + moved.offset(page, 0.0));
-                let [r, g, b, a] = CURSOR;
-                let color = color([r, g, b, a * STREAK_OPACITY]);
-                painter.add(trail_mesh(corners.map(to_screen), end.map(to_screen), color));
-            }
-            // Each time so faint that where all cover it shows as it would once.
-            let [r, g, b, a] = CURSOR;
-            let faint = color([r, g, b, 1.0 - (1.0 - a * shown).powf(1.0 / overlay_times.len() as f32)]);
-            for &(d, t) in &overlay_times {
-                let points = corners.map(|c| screen(d)(c + moved.offset(page, t))).to_vec();
-                painter.add(EShape::convex_polygon(points, faint, Stroke::NONE));
-            }
+            draw_cursor(painter, cursor, drawn, &overlay_times, |d, t, w| screen(d)(w + moved.offset(page, t)));
         }
     }
 
-    /// The corners of the cursor shown, in world positions.
+    /// The corners of the cursor shown, in world positions of what the
+    /// current window shows.
     fn cursor_corners(&self) -> Option<[Vec2; 4]> {
-        let (page, q) = self.ed.cursor_quad()?;
-        Some([q.ul, q.ur, q.lr, q.ll].map(|p| self.ed.view.to_world(page, p)))
+        self.ed.cursor_corners()
+    }
+
+    /// Draws window `i`'s canvas and what is over it as seen as `drawn`,
+    /// blurred from there back to `trail`, and over everything the
+    /// cursor, as `draw_pages` draws the pages.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_canvas(
+        &self,
+        i: usize,
+        painter: &egui::Painter,
+        area: egui::Rect,
+        ppp: f32,
+        drawn: Drawn,
+        trail: Drawn,
+        cursor: Option<([Vec2; 4], Option<[Vec2; 4]>, f32)>,
+    ) {
+        let view = self.ed.window_canvas_view(i);
+        painter.rect_filled(area, 0.0, PAPER);
+        draw_paper_dots(painter, area, view, drawn);
+        let span = (trail.center - drawn.center).length() * drawn.scale
+            + (trail.scale / drawn.scale - 1.0).abs() * area.size().length() / 2.0;
+        let samples = ((span * ppp / BLUR_STEP).ceil() as usize).clamp(1, MAX_OVERLAY_SAMPLES);
+        let overlay_times = blur_times(drawn, trail, samples);
+        let highlight_times = blur_times(drawn, trail, samples.min(MAX_HIGHLIGHT_SAMPLES));
+        let shapes = self.ed.window_shapes(i, drawn, trail);
+        let place = |d: Drawn, _: f32, _: usize, p: Vec2| screen(area, d)(view.canvas_to_world(p));
+        let clips = &self.panes[i].clips;
+        // Until rendered at the size it is, any render of the area, which
+        // is stretched over it.
+        let shown = |t: &PageTexture| t.shown.as_ref().map(|(tex, scale)| (tex.id(), tex.size(), *scale));
+        let image = |key: ClipKey| {
+            let alike = || clips.iter().filter(|(k, _)| k.area() == key.area()).find_map(|(_, t)| shown(t));
+            clips.get(&key).and_then(shown).or_else(alike)
+        };
+        draw_shapes(painter, shapes, view.zoom, &overlay_times, &highlight_times, place, image);
+        if let Some(cursor) = cursor {
+            draw_cursor(painter, cursor, drawn, &overlay_times, |d, _, w| screen(area, d)(w));
+        }
     }
 
     fn status_bar(&self, ui: &mut egui::Ui) {
@@ -899,6 +1254,7 @@ impl Viewer {
         let whole = Rect { min: Vec2::new(area.min.x, area.min.y), max: Vec2::new(area.max.x, area.max.y) };
         let snap = |x: f32| (x * ppp).round() / ppp;
         let (mut moving, mut wake) = (self.shake.moving(), None);
+        self.areas.clear();
         for (i, r) in self.ed.window_rects(whole) {
             let snapped = |p: Vec2| Pos2::new(snap(p.x), snap(p.y));
             let frame = egui::Rect::from_min_max(snapped(r.min), snapped(r.max));
@@ -916,15 +1272,24 @@ impl Viewer {
                 self.window_status(ui.painter(), bar, i);
             }
             self.ed.resize_window(i, Vec2::new(pages.width(), pages.height()).max(Vec2::ONE));
+            self.areas.push((self.ed.window_id(i), pages));
             let current = i == self.ed.current_window();
             // Only the current window shows the cursor, as in Vim.
             let corners = if current { self.cursor_corners() } else { None };
-            let (view, pane) = (self.ed.window_view(i), &mut self.panes[i]);
-            let drawn = pane.glide.step(view, dt);
-            pane.page_glide.step(view, drawn, dt);
-            let end = pane.cursor.step(view, corners, dt);
-            moving |= pane.glide.moving(view) || pane.page_glide.moving(view) || pane.cursor.moving(corners);
-            let trail = pane.glide.trail(drawn);
+            let on_canvas = self.ed.window_on_canvas(i);
+            let pane = &mut self.panes[i];
+            let (view, glide, cursor_trail) = match on_canvas {
+                true => (self.ed.window_canvas_view(i), &mut pane.canvas_glide, &mut pane.canvas_cursor),
+                false => (self.ed.window_view(i), &mut pane.glide, &mut pane.cursor),
+            };
+            let drawn = glide.step(view, dt);
+            if !on_canvas {
+                pane.page_glide.step(view, drawn, dt);
+                moving |= pane.page_glide.moving(view);
+            }
+            let end = cursor_trail.step(view, corners, dt);
+            moving |= glide.moving(view) || cursor_trail.moving(corners);
+            let trail = glide.trail(drawn);
             let mut cursor = None;
             if current {
                 // The overview of keys all but hides the cursor, which stays
@@ -939,8 +1304,14 @@ impl Viewer {
             let shaken = |d: Drawn| Drawn { center: d.center - Vec2::new(by / d.scale, 0.0), ..d };
             // Only while a note is written, in its window: in the other
             // modes keys are commands, which an input method would take.
-            if let Some((page, rect, x)) = self.ed.composing().filter(|_| current) {
-                let to_screen = |p: Vec2| screen(pages, shaken(drawn))(view.to_world(page, p));
+            let composing = match on_canvas {
+                true => self.ed.canvas_composing().map(|(rect, x)| (None, rect, x)),
+                false => self.ed.composing().map(|(page, rect, x)| (Some(page), rect, x)),
+            };
+            if let Some((page, rect, x)) = composing.filter(|_| current) {
+                let to_screen = |p: Vec2| {
+                    screen(pages, shaken(drawn))(page.map_or_else(|| view.canvas_to_world(p), |page| view.to_world(page, p)))
+                };
                 let rect = egui::Rect::from_two_pos(to_screen(rect.min), to_screen(rect.max));
                 // What it offers goes below the note, by where it composes.
                 let x = to_screen(Vec2::new(x, 0.0)).x;
@@ -949,7 +1320,11 @@ impl Viewer {
                 let ime = egui::output::IMEOutput { purpose, rect, cursor_rect, should_interrupt_composition: false };
                 ui.ctx().output_mut(|o| o.ime = Some(ime));
             }
-            self.draw_pages(i, &ui.painter_at(pages), pages, ppp, shaken(drawn), shaken(trail), cursor);
+            if on_canvas {
+                self.draw_canvas(i, &ui.painter_at(pages), pages, ppp, shaken(drawn), shaken(trail), cursor);
+            } else {
+                self.draw_pages(i, &ui.painter_at(pages), pages, ppp, shaken(drawn), shaken(trail), cursor);
+            }
         }
         if moving {
             ui.ctx().request_repaint();
@@ -974,6 +1349,7 @@ impl eframe::App for Viewer {
         let ctx = ui.ctx().clone();
         self.poll_worker(&ctx);
         self.keyboard(&ctx);
+        self.pointer(&ctx);
         #[cfg(feature = "e2e")]
         e2e::step(self, &ctx);
         // Whether refused by a key or not, as when a write fails.
@@ -1080,7 +1456,7 @@ mod tests {
                     assert_eq!(before, last, "{at}");
                 }
                 // A large window shows everything at once.
-                assert_eq!(end == 0, w >= 1280.0, "{at}: {end}");
+                assert_eq!(end == 0, w >= 1600.0, "{at}: {end}");
             }
         }
     }
@@ -1153,6 +1529,8 @@ mod tests {
             quitting: false,
             panes: vec![Pane::new(0, 1)],
             drawn_current: 0,
+            areas: Vec::new(),
+            held: None,
             blink: Blink::default(),
             shake: Shake::default(),
             refused: 0,
@@ -1167,7 +1545,7 @@ mod tests {
     fn viewer_on_a_glyph() -> Viewer {
         let mut v = viewer();
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-        v.ed.open(vec![page], Vec::new(), Vec2::new(800.0, 600.0));
+        v.ed.open(vec![page], Vec::new(), Vec::new(), Vec2::new(800.0, 600.0));
         let p = |x, y| Vec2::new(x, y);
         let quad = crate::text::Quad { ul: p(50.0, 100.0), ur: p(56.0, 100.0), ll: p(50.0, 110.0), lr: p(56.0, 110.0) };
         let mut text = crate::text::PageText::default();
@@ -1448,7 +1826,7 @@ mod tests {
             v.shake.moving()
         };
         // A write, which the worker says later is done or has failed.
-        tx.send(Response::Saved(Ok(Vec::new()))).unwrap();
+        tx.send(Response::Saved(Ok((Vec::new(), Vec::new())))).unwrap();
         assert!(!shakes(&mut v, 0.0, false));
         tx.send(Response::Saved(Err("disk full".into()))).unwrap();
         assert!(shakes(&mut v, 0.0, false));
@@ -1475,7 +1853,7 @@ mod tests {
         // A note listed between highlights still goes over both.
         let annots = vec![highlight(100.0), Annot { page: 0, color: [0.0; 3], kind: note }, highlight(110.0)];
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-        v.ed.open(vec![page], annots, Vec2::new(800.0, 600.0));
+        v.ed.open(vec![page], annots, Vec::new(), Vec2::new(800.0, 600.0));
         let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
         let ctx = egui::Context::default();
         // What is drawn, in order: h for a set of highlights, r for a rect,
@@ -1520,7 +1898,7 @@ mod tests {
         let mut v = viewer();
         let note = AnnotKind::Note { at: Vec2::new(60.0, 105.0), width: 20.0, text: "hi".into(), size: NOTE_SIZE, anchor: None };
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-        v.ed.open(vec![page], vec![Annot { page: 0, color: [0.0; 3], kind: note }], Vec2::new(800.0, 600.0));
+        v.ed.open(vec![page], vec![Annot { page: 0, color: [0.0; 3], kind: note }], Vec::new(), Vec2::new(800.0, 600.0));
         let ctx = egui::Context::default();
         let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1593,7 +1971,7 @@ mod tests {
         let mut v = viewer();
         v.panes[0].pages.push(PageTexture::default());
         let page = crate::pdf::PageInfo { size: Vec2::new(500.0, 800.0), origin: Vec2::ZERO };
-        v.ed.open(vec![page; 2], Vec::new(), Vec2::new(800.0, 600.0));
+        v.ed.open(vec![page; 2], Vec::new(), Vec::new(), Vec2::new(800.0, 600.0));
         v.ed.view.set_zoom(1.0);
         v.ed.view.center.y = v.ed.view.page_rect(0).min.y;
         let ctx = egui::Context::default();
@@ -1634,7 +2012,7 @@ mod tests {
         let mut v = viewer();
         v.panes[0].pages.push(PageTexture::default());
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-        v.ed.open(vec![page; 2], Vec::new(), Vec2::new(800.0, 600.0));
+        v.ed.open(vec![page; 2], Vec::new(), Vec::new(), Vec2::new(800.0, 600.0));
         v.ed.view.set_zoom(0.5);
         let ctx = egui::Context::default();
         let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
@@ -1679,7 +2057,7 @@ mod tests {
     fn pages_nearest_the_middle_of_the_screen_are_rendered_first() {
         let mut v = viewer();
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-        v.ed.open(vec![page; 9], Vec::new(), Vec2::new(800.0, 600.0));
+        v.ed.open(vec![page; 9], Vec::new(), Vec::new(), Vec2::new(800.0, 600.0));
         v.panes[0].pages = (0..9).map(|_| PageTexture::default()).collect();
         let (tx, rx) = std::sync::mpsc::channel();
         v.worker.tx = tx;
@@ -1714,7 +2092,7 @@ mod tests {
         for (layout, kept, freed) in [(Layout::horizontal(13), 10, 11), (Layout::vertical(13), 9, 10)] {
             let mut v = viewer();
             let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-            v.ed.open(vec![page; 13], Vec::new(), Vec2::new(800.0, 600.0));
+            v.ed.open(vec![page; 13], Vec::new(), Vec::new(), Vec2::new(800.0, 600.0));
             let shown = || PageTexture { shown: Some((tex.clone(), 0.5)), requested: None };
             v.panes[0].pages = (0..13).map(|_| shown()).collect();
             v.ed.view.set_layout(layout);
@@ -1732,7 +2110,7 @@ mod tests {
         // page is rendered at, and the others smaller.
         let mut v = viewer();
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-        v.ed.open(vec![page], Vec::new(), Vec2::new(800.0, 600.0));
+        v.ed.open(vec![page], Vec::new(), Vec::new(), Vec2::new(800.0, 600.0));
         let ctx = egui::Context::default();
         let scale = v.ed.view.zoom;
         let size = [(600.0 * scale).round() as usize, (800.0 * scale).round() as usize];
@@ -1826,7 +2204,7 @@ mod tests {
         use eframe::App;
         let mut v = viewer();
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
-        v.ed.open(vec![page; 12], Vec::new(), Vec2::new(800.0, 600.0));
+        v.ed.open(vec![page; 12], Vec::new(), Vec::new(), Vec2::new(800.0, 600.0));
         v.panes = vec![Pane::new(0, 12)];
         let (tx, rx) = std::sync::mpsc::channel();
         v.worker.tx = tx;
@@ -1969,6 +2347,328 @@ mod tests {
         }
     }
 
+    /// A viewer as `viewer`, 800 by 600, its window on a canvas of `items`.
+    fn viewer_on_canvas(items: Vec<Item>) -> Viewer {
+        let mut v = viewer();
+        let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+        v.ed.open(vec![page], Vec::new(), items, Vec2::new(800.0, 600.0));
+        v.ed.key(Key::Char('g'));
+        v.ed.key(Key::Char('c'));
+        v.areas = vec![(v.ed.window_id(0), egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)))];
+        v
+    }
+
+    /// What window 0 of `v` draws over 800 by 600 at `ppp` pixels a point,
+    /// still or moving `moved` logical pixels down to where it is.
+    fn canvas_drawn(v: &Viewer, ctx: &egui::Context, ppp: f32, moved: f32) -> Vec<egui::epaint::ClippedShape> {
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+        let area = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let mut out = ctx.run_ui(input, |ui| {
+            let view = v.ed.window_canvas_view(0);
+            let drawn = Drawn::still(view.center);
+            let trail = Drawn::still(view.center + Vec2::new(0.0, moved / view.zoom));
+            v.draw_canvas(0, &ui.painter_at(area), area, ppp, drawn, trail, None);
+        });
+        out.textures_delta.clear();
+        out.shapes
+    }
+
+    #[test]
+    fn large_text_is_laid_out_at_a_size_egui_draws_and_scaled_up() {
+        // egui leaves out glyphs over 1024 pixels.
+        let text = |size| Item::Text { at: Vec2::ZERO, text: "W".into(), size, color: [0.0; 3] };
+        let mut v = viewer_on_canvas(vec![text(crate::canvas::TEXT_SIZE), text(crate::canvas::TEXT_SIZE * crate::canvas::MAX_GROWTH)]);
+        for k in ":zoom 800".chars().map(Key::Char).chain([Key::Enter]) {
+            v.ed.key(k);
+        }
+        let ctx = egui::Context::default();
+        let texts: Vec<(f32, f32, bool)> = (canvas_drawn(&v, &ctx, 2.0, 0.0).iter())
+            .filter_map(|s| match &s.shape {
+                EShape::Text(t) => {
+                    let size = t.galley.job.sections[0].format.font_id.size;
+                    let drawn = t.galley.rows.iter().any(|r| !r.row.visuals.mesh.is_empty());
+                    Some((size, t.galley.rect.width(), drawn))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts.len(), 2);
+        for &(size, _, drawn) in &texts {
+            assert!(drawn && size * 2.0 <= 1024.0, "{texts:?}");
+        }
+        // As large as it is.
+        assert!((texts[1].1 / texts[0].1 / crate::canvas::MAX_GROWTH - 1.0).abs() < 1e-2, "{texts:?}");
+    }
+
+    #[test]
+    fn clips_are_drawn_texel_for_pixel() {
+        // 100.4 points across at a pixel a point: rendered 101 pixels
+        // wide, the last only partly the area's, and drawn on 100.
+        let rect = Rect { min: Vec2::new(10.0, 10.0), max: Vec2::new(110.4, 60.0) };
+        let mut v = viewer_on_canvas(vec![Item::Clip { page: 0, rect, at: Vec2::ZERO, scale: 1.0 }]);
+        for k in ":zoom 100".chars().map(Key::Char).chain([Key::Enter]) {
+            v.ed.key(k);
+        }
+        let ctx = egui::Context::default();
+        let tex = ctx.load_texture("clip", egui::ColorImage::filled([101, 50], Color32::WHITE), TextureOptions::LINEAR);
+        v.panes[0].clips.insert(ClipKey::new(0, rect, 1.0), PageTexture { shown: Some((tex.clone(), 1.0)), requested: None });
+        let shapes = canvas_drawn(&v, &ctx, 1.0, 0.0);
+        let mesh = shapes.iter().find_map(|s| match &s.shape {
+            EShape::Mesh(m) if m.texture_id == tex.id() => Some(m.clone()),
+            _ => None,
+        });
+        let mesh = mesh.unwrap();
+        let (u, x) = mesh.vertices.iter().fold((0.0f32, (f32::MAX, f32::MIN)), |(u, x), v| (u.max(v.uv.x), (x.0.min(v.pos.x), x.1.max(v.pos.x))));
+        assert_eq!((u * 101.0, x.1 - x.0), (100.0, 100.0));
+    }
+
+    /// Runs the pointer of `v` over a frame of `events` on `ctx`.
+    fn point(v: &mut Viewer, ctx: &egui::Context, events: Vec<Event>) {
+        let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)));
+        let input = egui::RawInput { screen_rect, events, ..Default::default() };
+        let mut out = ctx.run_ui(input, |ui| v.pointer(ui.ctx()));
+        out.textures_delta.clear();
+    }
+
+    fn button(x: f32, y: f32, button: egui::PointerButton, pressed: bool) -> Event {
+        Event::PointerButton { pos: Pos2::new(x, y), button, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    #[test]
+    fn only_the_button_drawing_ends_the_line_as_it_is_let_go() {
+        use egui::PointerButton::{Primary, Secondary};
+        let mut v = viewer_on_canvas(Vec::new());
+        let ctx = egui::Context::default();
+        let moved = |x, y| Event::PointerMoved(Pos2::new(x, y));
+        point(&mut v, &ctx, vec![moved(100.0, 100.0), button(100.0, 100.0, Primary, true)]);
+        // Another button clicked as it draws.
+        let other = vec![moved(150.0, 150.0), button(150.0, 150.0, Secondary, true), button(150.0, 150.0, Secondary, false)];
+        point(&mut v, &ctx, other);
+        point(&mut v, &ctx, vec![moved(200.0, 200.0)]);
+        assert!(v.ed.canvas.is_empty());
+        point(&mut v, &ctx, vec![button(200.0, 200.0, Primary, false)]);
+        let end = v.canvas_point(0, Pos2::new(200.0, 200.0)).unwrap();
+        let Some(Item::Ink { points, .. }) = v.ed.canvas.first() else { panic!("{:?}", v.ed.canvas) };
+        assert!((points[points.len() - 1] - end).length() < 0.01, "{points:?}");
+        // The window left, the line ends where the pointer last was.
+        for left in [Event::WindowFocused(false), Event::PointerGone] {
+            point(&mut v, &ctx, vec![button(300.0, 300.0, Primary, true), moved(350.0, 350.0), left]);
+            assert!(v.held.is_none());
+            point(&mut v, &ctx, vec![moved(400.0, 400.0)]);
+        }
+        assert_eq!(v.ed.canvas.len(), 3);
+    }
+
+    #[test]
+    fn the_pointer_leaves_the_canvas_alone_under_the_overview_of_keys() {
+        use egui::PointerButton::Middle;
+        let mut v = viewer_on_canvas(Vec::new());
+        let ctx = egui::Context::default();
+        let moved = |x, y| Event::PointerMoved(Pos2::new(x, y));
+        // Panning as it opens, and after.
+        point(&mut v, &ctx, vec![moved(100.0, 100.0), button(100.0, 100.0, Middle, true)]);
+        for k in ":help".chars().map(Key::Char).chain([Key::Enter]) {
+            v.ed.key(k);
+        }
+        let view = |v: &Viewer| (v.ed.window_canvas_view(0).center, v.ed.window_canvas_view(0).zoom);
+        let before = view(&v);
+        let wheel = |modifiers| Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -3.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers,
+        };
+        point(&mut v, &ctx, vec![moved(200.0, 200.0), button(200.0, 200.0, Middle, false)]);
+        point(&mut v, &ctx, vec![button(200.0, 200.0, Middle, true), moved(300.0, 300.0), button(300.0, 300.0, Middle, false)]);
+        point(&mut v, &ctx, vec![wheel(egui::Modifiers::NONE), wheel(egui::Modifiers::CTRL), Event::Zoom(2.0)]);
+        point(&mut v, &ctx, vec![button(300.0, 300.0, egui::PointerButton::Primary, true), moved(350.0, 300.0)]);
+        assert_eq!(view(&v), before);
+        assert!(v.ed.canvas.is_empty() && v.held.is_none());
+    }
+
+    #[test]
+    fn lines_drawn_by_hand_are_drawn_once_as_the_canvas_glides() {
+        let line = Item::Ink { points: [Vec2::ZERO, Vec2::new(100.0, 100.0)].into(), width: 1.5, color: [0.0; 3] };
+        let text = Item::Text { at: Vec2::ZERO, text: "W".into(), size: crate::canvas::TEXT_SIZE, color: [0.0; 3] };
+        let v = viewer_on_canvas(vec![line, text]);
+        let shapes = canvas_drawn(&v, &egui::Context::default(), 1.0, 40.0);
+        let count = |f: fn(&EShape) -> bool| shapes.iter().filter(|s| f(&s.shape)).count();
+        assert_eq!(count(|s| matches!(s, EShape::Path(p) if !p.closed)), 1);
+        // What else is over the canvas blurs.
+        assert_eq!(count(|s| matches!(s, EShape::Text(_))), MAX_OVERLAY_SAMPLES);
+    }
+
+    #[test]
+    fn the_canvas_lands_at_once_where_the_pointer_pans_and_zooms_it() {
+        let mut v = viewer_on_canvas(Vec::new());
+        let ctx = egui::Context::default();
+        let moved = |x, y| Event::PointerMoved(Pos2::new(x, y));
+        // Where the canvas is drawn a frame after `events`.
+        let drawn_after = |v: &mut Viewer, events: Vec<Event>| {
+            v.panes[0].canvas_glide.step(v.ed.window_canvas_view(0), 0.016);
+            point(v, &ctx, events);
+            let view = v.ed.window_canvas_view(0).clone();
+            (v.panes[0].canvas_glide.step(&view, 0.016), Drawn::still(view.center))
+        };
+        let pan = vec![moved(100.0, 100.0), button(100.0, 100.0, egui::PointerButton::Middle, true), moved(150.0, 130.0)];
+        let (drawn, view) = drawn_after(&mut v, pan);
+        assert_eq!(drawn, view);
+        let (drawn, view) = drawn_after(&mut v, vec![Event::Zoom(1.5)]);
+        assert_eq!(drawn, view);
+        // The wheel scrolls smoothly.
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, -3.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let (drawn, view) = drawn_after(&mut v, vec![button(150.0, 130.0, egui::PointerButton::Middle, false), wheel]);
+        assert_ne!(drawn, view);
+    }
+
+    #[test]
+    fn clips_show_what_is_rendered_of_them_until_rendered_at_their_size() {
+        let rect = Rect { min: Vec2::new(10.0, 10.0), max: Vec2::new(110.0, 60.0) };
+        let mut v = viewer_on_canvas(vec![Item::Clip { page: 0, rect, at: Vec2::ZERO, scale: 1.0 }]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        v.worker.tx = tx;
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        v.worker.rx = Mutex::new(done_rx);
+        let ctx = egui::Context::default();
+        let asked = |rx: &std::sync::mpsc::Receiver<Request>| {
+            let asked = rx.try_iter().filter_map(|r| if let Request::RenderClip { clip, scale, .. } = r { Some((clip, scale)) } else { None });
+            asked.collect::<Vec<_>>()
+        };
+        let render = |v: &mut Viewer, (clip, scale): (ClipKey, f32)| {
+            let image = egui::ColorImage::filled([2, 2], Color32::WHITE);
+            done_tx.send(Response::RenderedClip { window: 0, clip, scale, image }).unwrap();
+            v.poll_worker(&ctx);
+        };
+        // The textures each time the clip is drawn.
+        let drawn = |v: &Viewer| {
+            let shapes = canvas_drawn(v, &ctx, 1.0, 0.0);
+            let textures = shapes.iter().filter_map(|s| if let EShape::Mesh(m) = &s.shape { Some(m.texture_id) } else { None });
+            textures.filter(|&t| t != egui::TextureId::default()).collect::<Vec<_>>()
+        };
+        v.request_renders(1.0);
+        let first = asked(&rx)[0];
+        render(&mut v, first);
+        let tex = drawn(&v);
+        assert_eq!(tex.len(), 1);
+        // Made larger, it shows the render at the old size, stretched,
+        // until rendered at its size, rather than nothing.
+        keys_to(&mut v, "m+");
+        v.request_renders(1.0);
+        let larger = asked(&rx)[0];
+        assert_eq!(drawn(&v), tex);
+        render(&mut v, larger);
+        v.request_renders(1.0);
+        assert_eq!(drawn(&v).len(), 1);
+        assert_ne!(drawn(&v), tex);
+        assert_eq!(v.panes[0].clips.len(), 1);
+        // Zoomed twice, the render for the first zoom shows until the
+        // second's comes.
+        keys_to(&mut v, "\n+");
+        v.request_renders(1.0);
+        let zoomed = asked(&rx)[0];
+        keys_to(&mut v, "+");
+        v.request_renders(1.0);
+        let again = asked(&rx)[0];
+        render(&mut v, zoomed);
+        let t = &v.panes[0].clips[&larger.0];
+        assert_eq!((t.shown.as_ref().map(|s| s.1), t.requested), (Some(zoomed.1), Some(again.1)));
+    }
+
+    #[test]
+    fn a_window_split_off_starts_with_the_clips_of_the_canvas() {
+        let rect = Rect { min: Vec2::new(10.0, 10.0), max: Vec2::new(110.0, 60.0) };
+        let mut v = viewer_on_canvas(vec![Item::Clip { page: 0, rect, at: Vec2::ZERO, scale: 1.0 }]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        v.worker.tx = tx;
+        let ctx = egui::Context::default();
+        v.request_renders(1.0);
+        let Some(Request::RenderClip { clip, scale, .. }) = rx.try_iter().next() else { panic!() };
+        let tex = ctx.load_texture("clip", egui::ColorImage::filled([2, 2], Color32::WHITE), TextureOptions::LINEAR);
+        v.panes[0].clips.insert(clip, PageTexture { shown: Some((tex, scale)), requested: None });
+        keys_to(&mut v, ":vs\n");
+        v.sync_panes();
+        v.request_renders(1.0);
+        assert_eq!(v.panes.len(), 2);
+        assert!(v.panes.iter().all(|p| p.clips.get(&clip).is_some_and(|t| t.shown.is_some())));
+        assert!(rx.try_iter().next().is_none());
+    }
+
+    #[test]
+    fn clips_nearest_the_middle_of_the_screen_are_rendered_first() {
+        let view = viewer_on_canvas(Vec::new()).ed.window_canvas_view(0).clone();
+        let middle = view.canvas_at(view.center);
+        let clip = |page: usize, dx: f32| {
+            let rect = Rect { min: Vec2::ZERO, max: Vec2::new(10.0, 10.0) };
+            Item::Clip { page, rect, at: middle + Vec2::new(dx, 0.0) / view.zoom, scale: 1.0 }
+        };
+        let mut v = viewer_on_canvas(vec![clip(0, -350.0), clip(1, 200.0), clip(2, 0.0), clip(3, -100.0)]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        v.worker.tx = tx;
+        v.request_renders(1.0);
+        let pages: Vec<usize> = rx.try_iter().filter_map(|r| if let Request::RenderClip { clip, .. } = r { Some(clip.page) } else { None }).collect();
+        assert_eq!(pages, [2, 3, 1, 0]);
+    }
+
+    #[test]
+    fn clips_no_longer_wanted_are_not_rendered() {
+        let rect = Rect { min: Vec2::new(10.0, 10.0), max: Vec2::new(110.0, 60.0) };
+        let mut v = viewer_on_canvas(vec![Item::Clip { page: 0, rect, at: Vec2::ZERO, scale: 1.0 }]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        v.worker.tx = tx;
+        let cancelled = |rx: &std::sync::mpsc::Receiver<Request>| {
+            rx.try_iter().filter_map(|r| if let Request::CancelClip { window, clip } = r { Some((window, clip)) } else { None }).collect::<Vec<_>>()
+        };
+        // Deleted before it is rendered.
+        v.request_renders(1.0);
+        let Some(Request::RenderClip { clip, .. }) = rx.try_iter().next() else { panic!() };
+        keys_to(&mut v, "x");
+        v.request_renders(1.0);
+        assert_eq!(cancelled(&rx), [(0, clip)]);
+        // Shown in a window closed before it is rendered.
+        keys_to(&mut v, "u:vs\n");
+        v.sync_panes();
+        v.request_renders(1.0);
+        rx.try_iter().count();
+        for (i, pane) in v.panes.iter_mut().enumerate() {
+            pane.clips.get_mut(&clip).unwrap().requested = Some(i as f32 + 2.0);
+        }
+        let closed = v.ed.window_id(v.ed.current_window());
+        keys_to(&mut v, ":q\n");
+        v.sync_panes();
+        assert_eq!(cancelled(&rx), [(closed, clip)]);
+    }
+
+    #[test]
+    fn a_press_after_a_key_that_closes_its_window_goes_to_no_other() {
+        let mut v = viewer_on_canvas(Vec::new());
+        keys_to(&mut v, ":vs\n");
+        let (closed, other) = (v.ed.current_window(), 1 - v.ed.current_window());
+        let half = |x| egui::Rect::from_min_size(Pos2::new(x, 0.0), egui::vec2(400.0, 600.0));
+        v.areas = vec![(v.ed.window_id(closed), half(0.0)), (v.ed.window_id(other), half(400.0))];
+        // As drawn last frame, the key comes before the press in this one.
+        keys_to(&mut v, ":q\n");
+        let ctx = egui::Context::default();
+        let primary = egui::PointerButton::Primary;
+        point(&mut v, &ctx, vec![button(100.0, 100.0, primary, true), Event::PointerMoved(Pos2::new(150.0, 100.0))]);
+        point(&mut v, &ctx, vec![button(150.0, 100.0, primary, false)]);
+        assert!(v.ed.canvas.is_empty());
+    }
+
+    /// Presses `keys` in `v`, each a letter or Enter.
+    fn keys_to(v: &mut Viewer, keys: &str) {
+        for c in keys.chars() {
+            v.ed.key(if c == '\n' { Key::Enter } else { Key::Char(c) });
+        }
+    }
+
     #[test]
     fn page_images_snap_to_pixels() {
         let rect = egui::Rect::from_min_size(Pos2::new(25.32, 10.7), egui::vec2(100.4, 200.3));
@@ -1990,20 +2690,45 @@ mod e2e {
 
     use super::*;
 
+    /// A key, or the pointer pressed with a tool and dragged through
+    /// points on the screen, in logical pixels.
+    enum Step {
+        Key(Key),
+        Drag(Tool, Vec<Pos2>),
+    }
+
     pub struct Script {
-        keys: Vec<Key>,
+        keys: Vec<Step>,
         shot: PathBuf,
         frames: u32,
         stage: u8,
         done: Arc<AtomicBool>,
     }
 
-    fn parse(s: &str) -> Vec<Key> {
+    /// Keys in Vim's notation, and drags as `<Draw 10,20 30,40>`, or
+    /// `Erase` or `Move` for the eraser or the hand; a drag through no
+    /// point, or through what is not one, is refused rather than typed.
+    fn parse(s: &str) -> Result<Vec<Step>, String> {
         let mut out = Vec::new();
         let mut rest = s;
         while let Some(c) = rest.chars().next() {
             if c == '<' {
                 if let Some(end) = rest.find('>') {
+                    let mut words = rest[1..end].split(' ');
+                    let tool = match words.next() {
+                        Some("Draw") => Some(Tool::Pen),
+                        Some("Erase") => Some(Tool::Eraser),
+                        Some("Move") => Some(Tool::Hand),
+                        _ => None,
+                    };
+                    let point = |w: &str| w.split_once(',').and_then(|(x, y)| Some(Pos2::new(x.parse().ok()?, y.parse().ok()?)));
+                    if let Some(tool) = tool {
+                        let points = words.map(point).collect::<Option<Vec<_>>>().filter(|p| !p.is_empty());
+                        let Some(points) = points else { return Err(format!("not a drag: {}", &rest[..=end])) };
+                        out.push(Step::Drag(tool, points));
+                        rest = &rest[end + 1..];
+                        continue;
+                    }
                     let k = match &rest[1..end] {
                         "Esc" => Some(Key::Esc),
                         "CR" => Some(Key::Enter),
@@ -2013,22 +2738,24 @@ mod e2e {
                         _ => None,
                     };
                     if let Some(k) = k {
-                        out.push(k);
+                        out.push(Step::Key(k));
                         rest = &rest[end + 1..];
                         continue;
                     }
                 }
             }
-            out.push(Key::Char(c));
+            out.push(Step::Key(Key::Char(c)));
             rest = &rest[c.len_utf8()..];
         }
-        out
+        Ok(out)
     }
 
     impl Script {
-        pub fn from_env() -> Option<Script> {
-            let (Ok(keys), Ok(shot)) = (std::env::var("VIDF_KEYS"), std::env::var("VIDF_SHOT")) else { return None };
-            Some(Script { keys: parse(&keys), shot: shot.into(), frames: 0, stage: 0, done: Arc::default() })
+        /// The script in the environment, if any, or why it cannot run.
+        pub fn from_env() -> Result<Option<Script>, String> {
+            let (Ok(keys), Ok(shot)) = (std::env::var("VIDF_KEYS"), std::env::var("VIDF_SHOT")) else { return Ok(None) };
+            let keys = parse(&keys).map_err(|e| format!("VIDF_KEYS: {e}"))?;
+            Ok(Some(Script { keys, shot: shot.into(), frames: 0, stage: 0, done: Arc::default() }))
         }
     }
 
@@ -2056,21 +2783,41 @@ mod e2e {
         v.blink.reset(ctx.input(|i| i.time));
         let settled = v.opened
             && v.ed.text.pages.iter().all(Option::is_some)
-            && v.panes.iter().all(|p| p.pages.iter().all(|p| p.requested.is_none()))
+            && v.panes.iter().all(|p| p.pages.iter().chain(p.clips.values()).all(|p| p.requested.is_none()))
             && v.panes.iter().enumerate().all(|(i, p)| {
-                let view = v.ed.window_view(i);
                 let cursor = cursor.filter(|_| i == v.ed.current_window());
+                if v.ed.window_on_canvas(i) {
+                    let view = v.ed.window_canvas_view(i);
+                    return !p.canvas_glide.moving(view) && !p.canvas_cursor.moving(cursor);
+                }
+                let view = v.ed.window_view(i);
                 !p.glide.moving(view) && !p.page_glide.moving(view) && !p.cursor.moving(cursor)
             })
             && !v.shake.moving();
         script.frames += 1;
         match script.stage {
-            0 if settled => {
-                let keys = std::mem::take(&mut script.keys);
-                script.stage = 1;
+            // Keys up to a drag, and from it in a frame after, as it finds
+            // the windows where they were drawn last.
+            0 if settled || script.frames > 1 && matches!(script.keys.first(), Some(Step::Drag(..))) => {
                 script.frames = 0;
-                for k in keys {
-                    v.press(ctx, k);
+                let drag = script.keys.iter().skip(1).position(|s| matches!(s, Step::Drag(..)));
+                let steps: Vec<Step> = script.keys.drain(..drag.map_or(script.keys.len(), |d| d + 1)).collect();
+                if script.keys.is_empty() {
+                    script.stage = 1;
+                }
+                for step in steps {
+                    match step {
+                        Step::Key(k) => v.press(ctx, k),
+                        Step::Drag(tool, points) => {
+                            let Some(i) = v.window_at(points[0]) else { continue };
+                            if v.canvas_point(i, points[0]).is_some_and(|at| v.ed.press(i, tool, at)) {
+                                for &p in &points[1..] {
+                                    v.ed.drag(v.canvas_point(i, p).unwrap());
+                                }
+                                v.ed.release();
+                            }
+                        }
+                    }
                 }
             }
             1 if settled && script.frames > 5 => {
@@ -2086,6 +2833,22 @@ mod e2e {
             }
             2 if script.done.load(Ordering::SeqCst) => v.quit(ctx),
             _ => {}
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn drags_through_no_point_or_what_is_not_one_are_refused() {
+            for drag in ["<Draw>", "<Erase 10,20 x>", "<Move 1,2 3>"] {
+                assert!(parse(drag).is_err(), "{drag}");
+            }
+            let steps = parse("i<Esc><Move 1,2>").unwrap();
+            assert!(matches!(&steps[..], [Step::Key(Key::Char('i')), Step::Key(Key::Esc), Step::Drag(Tool::Hand, p)] if p.len() == 1));
+            // Nothing a drag or a key names is typed.
+            assert_eq!(parse("<x>").unwrap().len(), 3);
         }
     }
 }
