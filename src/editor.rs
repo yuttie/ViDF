@@ -3301,7 +3301,8 @@ mod tests {
         }
         // Each highlight made is kept as none of the annotations, but the
         // latest.
-        assert!(e.undo.older.iter().all(|(patch, _)| patch.kept().is_empty()));
+        let kept = |e: &Editor| e.undo.older.iter().map(|(patch, _)| patch.kept().len()).collect::<Vec<_>>();
+        assert_eq!(kept(&e), [0, 0]);
         // One deleted, one recolored, then all.
         for k in ["bbx", "ggcr", ":clear\n"] {
             keys(&mut e, k);
@@ -3309,6 +3310,13 @@ mod tests {
         }
         assert_eq!(states.iter().map(Vec::len).collect::<Vec<_>>(), [0, 1, 2, 3, 2, 2, 0]);
         assert_ne!(states[4], states[5]);
+        // The delete and the recolor are each kept as the one annotation
+        // they changed, as it was; what the clear emptied is kept whole,
+        // as the latest.
+        assert_eq!(kept(&e), [0, 0, 0, 1, 1]);
+        assert_eq!(e.undo.older[3].0.kept(), [&states[3][1]]);
+        assert_eq!(e.undo.older[4].0.kept(), [&states[4][0]]);
+        assert_eq!(e.undo.latest.as_ref().map(|(annots, _)| annots), Some(&states[5]));
         for state in states.iter().rev().skip(1) {
             keys(&mut e, "u");
             assert_eq!(&e.annots, state);
