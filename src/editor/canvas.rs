@@ -1139,13 +1139,21 @@ mod tests {
             states.push(e.canvas.clone());
         }
         // Each line drawn is kept as none of the items, but the latest.
-        assert!(e.undo.older.iter().all(|(_, patch)| patch.items.is_empty()));
+        let kept = |e: &Editor| e.undo.older.iter().map(|(_, patch)| patch.kept().len()).collect::<Vec<_>>();
+        assert_eq!(kept(&e), [0, 0, 0]);
         // One taken from between the others, one recolored, then all.
         for k in ["2jx", "2jcr", ":clear\n"] {
             keys(&mut e, k);
             states.push(e.canvas.clone());
         }
         assert_eq!(states.iter().map(Vec::len).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 3, 3, 0]);
+        // The delete and the recolor are each kept as the one item they
+        // changed, as it was; what the clear emptied is kept whole, as the
+        // latest.
+        assert_eq!(kept(&e), [0, 0, 0, 0, 1, 1]);
+        assert_eq!(e.undo.older[4].1.kept(), [&states[4][1]]);
+        assert_eq!(e.undo.older[5].1.kept(), [&states[5][1]]);
+        assert_eq!(e.undo.latest.as_ref().map(|(_, items)| items), Some(&states[6]));
         for state in states.iter().rev().skip(1) {
             keys(&mut e, "u");
             assert_eq!(&e.canvas, state);
