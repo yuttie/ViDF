@@ -9,7 +9,7 @@
 - Split a commit that needs "and" to describe it; combine one too small to stand alone.
 - Never commit directly to the default branch unless the user explicitly asks for it.
     - Create a branch first, and say which branch you created.
-- Follow [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): subject`.
+- Follow [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): subject`, where `(scope)` is optional.
     - Type
         - Choose a type best describing your changes from:
             - `fix`
@@ -22,7 +22,7 @@
             - `refactor`
             - `perf`
             - `test`
-        - Append `!` after the scope for a breaking change.
+        - Put `!` immediately before the colon for a breaking change.
 - In the subject and body, record any numbers you measured when they matter to the change.
 - Wrap the commit body at approximately 72 columns.
 - The rules in this file always win. Consult past commit messages only where these rules leave a case ambiguous.
