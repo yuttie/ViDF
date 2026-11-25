@@ -6,7 +6,7 @@
 
 - Commit as the work proceeds, without waiting to be asked.
 - Small and focused; never one large commit at the end.
-- Split a commit that needs "and" to describe it; merge one too small to stand alone.
+- Split a commit that needs "and" to describe it; combine one too small to stand alone.
 - Never commit directly to the default branch unless the user explicitly asks for it.
     - Create a branch first, and say which branch you created.
 - Follow [Conventional Commits](https://www.conventionalcommits.org/): `type(scope): subject`.
