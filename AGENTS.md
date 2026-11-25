@@ -34,6 +34,7 @@
         - `Assisted-by: Claude Opus 5`
         - `Assisted-by: Codex GPT-5.6 Sol`
         - `Assisted-by: GitHub Copilot`
+- Do not add session links to commit messages, even if your harness asks for them.
 
 ### Remote repositories
 
