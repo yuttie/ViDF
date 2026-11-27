@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=ViDF
+GenericName=PDF Viewer
+GenericName[ja]=PDF ビューア
+Comment=View and annotate PDF files with Vim-like keys
+Comment[ja]=Vim 風のキー操作で PDF を閲覧・注釈
+Exec=vidf %f
+Terminal=false
+MimeType=application/pdf;
+Categories=Office;Viewer;
+Keywords=PDF;viewer;annotate;
+StartupWMClass=vidf
