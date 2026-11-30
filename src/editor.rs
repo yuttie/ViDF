@@ -236,6 +236,9 @@ pub struct Editor {
     clip: Option<(usize, Rect)>,
     /// What the pointer is doing on the canvas.
     gesture: Option<canvas::Gesture>,
+    /// Whether the last click on the pages put the cursor on text there,
+    /// for the pointer dragged from it to select from it.
+    clicked_text: bool,
     /// What the input method composes for the command line or the note
     /// being written, shown after its text until it comes as keys or is
     /// dropped.
@@ -1339,6 +1342,7 @@ impl Editor {
         (self.pending, self.count) = (String::new(), None);
         self.message.clear();
         let found = self.view.from_world(at).and_then(|(page, p)| self.text.nearest(page, p));
+        self.clicked_text = found.is_some();
         if let Some(p) = found {
             self.cursor = p;
             if let Some(r) = self.cursor_world() {
@@ -1352,9 +1356,12 @@ impl Editor {
     /// Selects from the cursor to the text nearest to world position `at`
     /// of the current window's pages, as the pointer is dragged from a
     /// click there, and says whether that moved the cursor. Text that
-    /// does not read on, across a hidden page, is not reached.
+    /// does not read on, across a hidden page, is not reached. From a
+    /// click that found no text, as on a page with none, nothing is
+    /// selected: the cursor, left where it was, is not what was clicked.
     pub fn select_to(&mut self, at: Vec2) -> bool {
-        if self.on_canvas || !matches!(self.mode, Mode::Normal | Mode::Visual { .. }) {
+        let begins = self.mode == Mode::Normal && self.clicked_text;
+        if self.on_canvas || !(begins || matches!(self.mode, Mode::Visual { .. })) {
             return false;
         }
         let found = self.view.from_world(at).and_then(|(page, p)| self.text.nearest(page, p));
@@ -5106,6 +5113,23 @@ mod tests {
         keys(&mut e, "\x1bgc");
         assert!(!e.select_to(Vec2::ZERO));
         assert_eq!(e.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn dragging_from_a_click_on_no_text_selects_nothing() {
+        let mut e = editor_pages(&[true, false, true]);
+        // Down to the foot of the page with none, and the top of the next
+        // above its text, with no text on screen to keep the cursor to.
+        e.pan_pages(0, Vec2::new(0.0, -1312.0));
+        assert_eq!(e.cursor, Pos { page: 0, idx: 0 });
+        assert!(e.click(0, e.view.to_world(1, Vec2::new(300.0, 700.0))));
+        // Not from the cursor, off screen, two pages up.
+        assert!(!e.select_to(e.view.to_world(2, Vec2::new(53.0, 50.0))));
+        assert_eq!((e.mode, e.cursor), (Mode::Normal, Pos { page: 0, idx: 0 }));
+        // From text clicked, still.
+        assert!(e.click(0, e.view.to_world(2, Vec2::new(53.0, 50.0))));
+        assert!(e.select_to(e.view.to_world(2, Vec2::new(119.0, 105.0))));
+        assert_eq!(e.selection(), (Pos { page: 2, idx: 0 }, Pos { page: 2, idx: 11 }));
     }
 
     #[test]
