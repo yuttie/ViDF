@@ -727,6 +727,10 @@ const WAY_SLOPE: f32 = 2.0;
 /// Seconds of scrolling before the fingers lift that the speed is taken
 /// from; lifted after resting longer, they leave it still.
 const FLING_SAMPLE: f64 = 0.1;
+/// Seconds after the fingers last went that they may be seen to lift
+/// though they went until then, as the lift comes a scan of the touchpad
+/// after, and in a frame after that.
+const FLING_LIFT: f64 = 1.0 / 30.0;
 /// The least speed that goes on once let go, and the speed it ends at,
 /// in logical pixels a second.
 const FLING_STARTS: f32 = 100.0;
@@ -830,12 +834,15 @@ impl Fling {
         scrolled.retain(|s| now - s.0 <= FLING_SAMPLE);
         let (Some(first), Some(last)) = (scrolled.first(), scrolled.last()) else { return };
         let span = (last.0 - first.0) as f32;
+        // How long they rested before they lifted, which slows it as it
+        // would have slowed them.
+        let rested = (now - FLING_LIFT - last.0).max(0.0) as f32;
         // How far it went after the first time, over the time that took;
         // all at one time, over the frame the fingers last went in, as
         // long as the gain was told it took, or one of 60 a second.
         let speed = match span > 0.0 {
-            true => scrolled.iter().filter(|s| s.0 > first.0).map(|s| s.1).sum::<Vec2>() / span,
-            false => scrolled.iter().map(|s| s.1).sum::<Vec2>() / frame,
+            true => scrolled.iter().filter(|s| s.0 > first.0).map(|s| s.1).sum::<Vec2>() / (span + rested),
+            false => scrolled.iter().map(|s| s.1).sum::<Vec2>() / (frame + rested),
         };
         if speed.length() >= FLING_STARTS {
             self.coast = Some((speed, now, now));
@@ -1023,6 +1030,31 @@ mod tests {
                 assert!((thrown(&f) / (500.0 * gain) - 1.0).abs() < 0.05, "{gain} {}", thrown(&f));
             }
         }
+    }
+
+    #[test]
+    fn a_window_let_go_after_the_fingers_rest_goes_on_slower() {
+        // 600 logical pixels a second down, at 60 frames a second, lifted
+        // `rest` seconds after the fingers last went.
+        let after = |rest: f64| {
+            let mut f = Fling::default();
+            for k in 0..20 {
+                f.scrolled(7, Vec2::new(0.0, -10.0), k as f64 / 60.0);
+            }
+            f.let_go(19.0 / 60.0 + rest);
+            thrown(&f)
+        };
+        // Lifted as they went, though seen a frame or two late, at that
+        // speed.
+        for rest in [0.0, 1.0 / 60.0, 2.0 / 60.0] {
+            assert!((after(rest) - 600.0).abs() < 0.1, "{rest} {}", after(rest));
+        }
+        // Slower the longer they rested, up to as long as the speed is
+        // taken from, after which it stays.
+        let speeds = [0.045, 0.065, 0.085].map(after);
+        assert!(speeds[0] < 600.0 * 0.9 && speeds[1] < speeds[0] && speeds[2] < speeds[1], "{speeds:?}");
+        assert!(speeds[2] < 600.0 / 3.0, "{speeds:?}");
+        assert_eq!(after(FLING_SAMPLE + 0.01), 0.0);
     }
 
     #[test]
