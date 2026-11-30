@@ -36,7 +36,7 @@ const WHEEL_LINE: f32 = 40.0;
 const WHEEL_ZOOM: f32 = 400.0;
 /// To what power of how far two fingers part on a touchpad a pinch
 /// zooms a window: by just as far, it felt slow.
-const PINCH_ZOOM: f32 = 1.5;
+const PINCH_ZOOM: f32 = 3.0;
 /// How far the pointer goes from where its button was pressed on the
 /// pages before it selects, in logical pixels, so that a click by a hand
 /// not quite still selects nothing.
