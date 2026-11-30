@@ -939,10 +939,12 @@ mod tests {
         assert!((twice - 2f32.powf(GAIN_POWER)).abs() < 1e-3 && twice < eight && eight < GAIN_MOST, "{twice} {eight}");
         assert_eq!(at(1e6, 40.0), GAIN_MOST);
         // A move again in the same frame goes as far as the one before,
-        // and the speed is told anew once the fingers have lifted.
-        assert_eq!(f.gain(Vec2::new(0.0, -1.0), 40.0 + 59.0 / 120.0), GAIN_MOST);
-        f.let_go(41.0);
-        assert_eq!(f.gain(Vec2::new(0.0, -1.0), 41.0), 1.0);
+        // and the speed is told anew once the fingers have lifted, even
+        // as they come down again at once.
+        let t = 40.0 + 59.0 / 120.0;
+        assert_eq!(f.gain(Vec2::new(0.0, -1.0), t), GAIN_MOST);
+        f.let_go(t);
+        assert_eq!(f.gain(Vec2::new(0.0, -1.0), t + 1.0 / 120.0), 1.0);
     }
 
     #[test]
@@ -982,9 +984,11 @@ mod tests {
         f.scrolled(7, Vec2::new(0.0, -10.0), 2.016);
         f.let_go(2.016);
         assert!(f.moving());
-        f.scrolled(8, Vec2::new(0.0, -0.1), 2.032);
+        f.scrolled(7, Vec2::new(0.0, -10.0), 2.032);
         assert!(!f.moving());
-        f.let_go(2.032);
+        f.scrolled(7, Vec2::new(0.0, -10.0), 2.048);
+        f.scrolled(8, Vec2::new(0.0, -0.1), 2.064);
+        f.let_go(2.064);
         assert!(!f.moving());
         f.scrolled(8, Vec2::new(50.0, 0.0), 3.0);
         f.let_go(3.0);
