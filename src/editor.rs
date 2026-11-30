@@ -1307,6 +1307,41 @@ impl Editor {
         }
     }
 
+    /// Makes window `i` current and puts its cursor on the text nearest
+    /// to world position `at` on the page there, as a click does in Vim,
+    /// and says whether it does anything: a note being written or
+    /// something moved by keys is left first and a selection ended, and
+    /// it does nothing in other modes, as on the command line, nor in a
+    /// window showing the canvas, where the pointer draws. The page is
+    /// scrolled only as far as shows the text gone to, so that it stays
+    /// under the pointer.
+    pub fn click(&mut self, i: usize, at: Vec2) -> bool {
+        if self.window_on_canvas(i) {
+            return false;
+        }
+        match self.mode {
+            Mode::Insert => self.finish_insert(),
+            Mode::Move => self.finish_move(),
+            Mode::Visual { .. } => self.mode = Mode::Normal,
+            Mode::Normal => {}
+            _ => return false,
+        }
+        // What is composed is for the mode it was composed in.
+        self.preedit.clear();
+        self.go_to_window(i);
+        (self.pending, self.count) = (String::new(), None);
+        self.message.clear();
+        let found = self.view.from_world(at).and_then(|(page, p)| self.text.nearest(page, p));
+        if let Some(p) = found {
+            self.cursor = p;
+            if let Some(r) = self.cursor_world() {
+                self.view.ensure_visible(r, 0.0);
+            }
+        }
+        self.changed();
+        true
+    }
+
     fn zoom(&mut self, factor: f32) {
         if self.on_canvas {
             return self.zoom_canvas(factor);
@@ -4921,5 +4956,91 @@ mod tests {
         assert_eq!(e.key(Key::Ctrl('v')), [Effect::Paste]);
         keys(&mut e, "\x1bs");
         assert_eq!(e.key(Key::Ctrl('v')), [Effect::Paste]);
+    }
+
+    #[test]
+    fn a_click_puts_the_cursor_on_the_text_nearest_to_it() {
+        let mut e = editor();
+        let at = |e: &Editor, page: usize, x: f32, y: f32| e.view.to_world(page, Vec2::new(x, y));
+        let center = e.view.center;
+        // On a letter, the g of gamma.
+        assert!(e.click(0, at(&e, 0, 119.0, 105.0)));
+        assert_eq!(e.cursor, Pos { page: 0, idx: 11 });
+        // Past the end of a line, its last letter, and below the text, the
+        // letter above on the last line.
+        e.click(0, at(&e, 0, 500.0, 118.0));
+        assert_eq!(e.cursor, Pos { page: 0, idx: 28 });
+        e.click(0, at(&e, 0, 64.0, 300.0));
+        assert_eq!(e.cursor, Pos { page: 0, idx: 18 });
+        // Beside the page, the nearest on it.
+        e.click(0, at(&e, 0, -50.0, 105.0));
+        assert_eq!(e.cursor, Pos { page: 0, idx: 0 });
+        // The page stays where it is under the pointer.
+        assert_eq!(e.view.center, center);
+        // A command begun is dropped, as a count.
+        keys(&mut e, "3");
+        e.click(0, at(&e, 0, 53.0, 105.0));
+        keys(&mut e, "w");
+        assert_eq!(e.cursor, Pos { page: 0, idx: 6 });
+        // Text off the edge is shown, scrolled to no further than that.
+        e.click(0, at(&e, 1, 53.0, 105.0));
+        assert_eq!(e.cursor, Pos { page: 1, idx: 0 });
+        let (v, r) = (e.view.viewport(), e.cursor_world().unwrap());
+        assert!((r.min.y - v.min.y).abs() < 1e-3 && v.contains(r.center()), "{r:?} in {v:?}");
+    }
+
+    #[test]
+    fn a_click_takes_its_window_and_leaves_the_cursor_of_the_one_left() {
+        let mut e = editor();
+        keys(&mut e, ":vs\nw");
+        let other = 1 - e.current_window();
+        let at = e.window_view(other).to_world(0, Vec2::new(119.0, 105.0));
+        assert!(e.click(other, at));
+        assert_eq!((e.current_window(), e.cursor), (other, Pos { page: 0, idx: 11 }));
+        window_keys(&mut e, "p");
+        assert_eq!(e.cursor, Pos { page: 0, idx: 6 });
+        // On a page with no text, the window is taken all the same.
+        let mut e = editor_pages(&[true, false]);
+        keys(&mut e, ":sp\nw");
+        let other = 1 - e.current_window();
+        let at = e.window_view(other).page_rect(1).center();
+        assert!(e.click(other, at));
+        assert_eq!((e.current_window(), e.cursor), (other, Pos { page: 0, idx: 0 }));
+    }
+
+    #[test]
+    fn a_click_ends_a_selection_and_a_note_but_not_a_command_being_typed() {
+        let mut e = editor();
+        let at = |e: &Editor, idx: usize| e.glyph_world(Pos { page: 0, idx }).unwrap().center();
+        keys(&mut e, "vw");
+        assert!(e.click(0, at(&e, 11)));
+        assert_eq!((e.mode, e.cursor.idx), (Mode::Normal, 11));
+        // A note being written is written first, with what is composed
+        // for it dropped.
+        keys(&mut e, "i\nhi");
+        e.compose("x");
+        assert!(e.click(0, at(&e, 0)));
+        assert_eq!((e.mode, e.annots.len(), e.cursor.idx, e.preedit.as_str()), (Mode::Normal, 1, 0, ""));
+        let AnnotKind::Note { text, .. } = &e.annots[0].kind else { panic!() };
+        assert_eq!(text, "hi");
+        // Nothing where keys are taken for something else.
+        for begun in [":", "/a", "s", "i"] {
+            keys(&mut e, begun);
+            let before = (e.mode, e.cursor, e.line.clone());
+            assert!(!e.click(0, at(&e, 11)), "{begun}");
+            assert_eq!((e.mode, e.cursor, e.line.clone()), before, "{begun}");
+            keys(&mut e, "\x1b");
+        }
+        // Nor on a window showing the canvas, where the pointer draws.
+        keys(&mut e, ":vs\ngc");
+        let (canvas, pages) = (e.current_window(), 1 - e.current_window());
+        assert!(!e.click(canvas, Vec2::ZERO));
+        // What keys move there is dropped where it is by a click on pages.
+        keys(&mut e, "iab\x1bml");
+        assert_eq!(e.mode, Mode::Move);
+        let at = e.window_view(pages).to_world(0, Vec2::new(119.0, 105.0));
+        assert!(e.click(pages, at));
+        assert_eq!((e.mode, e.current_window(), e.cursor.idx), (Mode::Normal, pages, 11));
+        assert_eq!(e.canvas[0].bounds().min, Vec2::new(crate::canvas::CELL.x, 0.0));
     }
 }

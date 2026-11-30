@@ -30,6 +30,7 @@ pub const SECTIONS: &[Section] = &[
             ("H M L", "top, middle, bottom of the screen"),
             ("s", "type letters, then the label shown to jump"),
             ("]a [a", "next, previous annotation"),
+            ("click", "to the text there, in the window clicked"),
         ],
     },
     Section {

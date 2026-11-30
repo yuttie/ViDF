@@ -900,10 +900,19 @@ impl Viewer {
         Some(view.canvas_at(view.center + Vec2::new(pos.x - area.center().x, area.center().y - pos.y)))
     }
 
-    /// Feeds the pointer to windows showing the canvas: the primary button
-    /// draws, or moves what it is pressed on with Ctrl, the secondary one
-    /// erases, and the middle one pans, each until let go or the pointer
-    /// leaves the window; the wheel scrolls, or zooms with Ctrl, as a pinch
+    /// The world position of window `i`'s pages under `pos` on the
+    /// screen, if they were drawn last frame.
+    fn pages_point(&self, i: usize, pos: Pos2) -> Option<Vec2> {
+        let (area, view) = (self.area(i)?, self.ed.window_view(i));
+        Some(view.center + Vec2::new(pos.x - area.center().x, area.center().y - pos.y))
+    }
+
+    /// Feeds the pointer to the windows. On one showing the pages, the
+    /// primary button makes it current and puts the cursor where it is
+    /// pressed. On one showing the canvas, the primary button draws, or
+    /// moves what it is pressed on with Ctrl, the secondary one erases,
+    /// and the middle one pans, each until let go or the pointer leaves
+    /// the window; the wheel scrolls, or zooms with Ctrl, as a pinch
     /// does. Panned by the button or zoomed, the canvas lands at once.
     /// Under the overview of keys, which covers the windows, none do.
     fn pointer(&mut self, ctx: &egui::Context) {
@@ -916,7 +925,15 @@ impl Viewer {
         for ev in events {
             match ev {
                 Event::PointerButton { pos, button, pressed: true, modifiers } if self.held.is_none() && !help => {
-                    let Some(i) = self.window_at(pos).filter(|&i| self.ed.window_on_canvas(i)) else { continue };
+                    let Some(i) = self.window_at(pos) else { continue };
+                    if !self.ed.window_on_canvas(i) {
+                        let at = self.pages_point(i, pos).filter(|_| button == egui::PointerButton::Primary);
+                        // It shows the cursor again as a key does.
+                        if at.is_some_and(|at| self.ed.click(i, at)) {
+                            self.blink.reset(ctx.input(|i| i.time));
+                        }
+                        continue;
+                    }
                     let tool = match button {
                         egui::PointerButton::Middle => {
                             self.held = Some((self.ed.window_id(i), button, Some(pos)));
@@ -2660,6 +2677,78 @@ mod tests {
         point(&mut v, &ctx, vec![button(100.0, 100.0, primary, true), Event::PointerMoved(Pos2::new(150.0, 100.0))]);
         point(&mut v, &ctx, vec![button(150.0, 100.0, primary, false)]);
         assert!(v.ed.canvas.is_empty());
+    }
+
+    /// A viewer as `viewer`, 800 by 600, on a page with the letters a and
+    /// b on lines far apart, the cursor on a.
+    fn viewer_on_two_letters() -> Viewer {
+        use crate::text::{Glyph, PageText, Quad};
+        let mut v = viewer();
+        let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
+        v.ed.open(vec![page], Vec::new(), Vec::new(), Vec2::new(800.0, 600.0));
+        let glyph = |c, x: f32, y: f32| {
+            let p = |x, y| Vec2::new(x, y);
+            Glyph { c, quad: Quad { ul: p(x, y), ur: p(x + 6.0, y), ll: p(x, y + 10.0), lr: p(x + 6.0, y + 10.0) } }
+        };
+        let mut text = PageText::default();
+        text.push_line(0, [glyph('a', 50.0, 100.0)]);
+        text.push_line(1, [glyph('b', 300.0, 300.0)]);
+        v.ed.set_text(0, text);
+        v.areas = vec![(v.ed.window_id(0), egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)))];
+        v
+    }
+
+    /// Where the middle of letter `idx` of the first page is on the
+    /// screen, in window `i` of `v`.
+    fn letter_on_screen(v: &Viewer, i: usize, idx: usize) -> Pos2 {
+        let (area, view) = (v.area(i).unwrap(), v.ed.window_view(i));
+        let quad = v.ed.text.glyph(crate::text::Pos { page: 0, idx }).unwrap().quad;
+        let at = screen(area, Drawn::still(view.center))(view.to_world(0, quad.center()));
+        assert!(area.contains(at), "{at:?} in {area:?}");
+        at
+    }
+
+    #[test]
+    fn a_click_on_the_pages_takes_the_window_and_puts_the_cursor_there() {
+        use egui::PointerButton::{Primary, Secondary};
+        let mut v = viewer_on_two_letters();
+        keys_to(&mut v, ":vs\n");
+        let (current, other) = (v.ed.current_window(), 1 - v.ed.current_window());
+        let half = |x| egui::Rect::from_min_size(Pos2::new(x, 0.0), egui::vec2(400.0, 600.0));
+        v.areas = vec![(v.ed.window_id(current), half(0.0)), (v.ed.window_id(other), half(400.0))];
+        for i in 0..2 {
+            v.ed.resize_window(i, Vec2::new(400.0, 600.0));
+        }
+        let ctx = egui::Context::default();
+        let b = letter_on_screen(&v, other, 1);
+        // Only the primary button.
+        point(&mut v, &ctx, vec![button(b.x, b.y, Secondary, true), button(b.x, b.y, Secondary, false)]);
+        assert_eq!((v.ed.current_window(), v.ed.cursor.idx), (current, 0));
+        point(&mut v, &ctx, vec![button(b.x, b.y, Primary, true)]);
+        assert_eq!((v.ed.current_window(), v.ed.cursor.idx), (other, 1));
+        // As it is pressed, with nothing to go on with as it moves.
+        assert!(v.held.is_none());
+        // Not under the overview of keys.
+        keys_to(&mut v, ":help\n");
+        let a = letter_on_screen(&v, other, 0);
+        point(&mut v, &ctx, vec![button(a.x, a.y, Primary, true)]);
+        assert_eq!(v.ed.cursor.idx, 1);
+    }
+
+    #[test]
+    fn a_click_shows_the_cursor_again_as_a_key_does() {
+        let mut v = viewer_on_two_letters();
+        let corners = v.cursor_corners();
+        let hidden = (0..1000).map(|i| i as f64 / 100.0).find(|&t| v.blink.step(corners, t).0 == 0.0).unwrap();
+        // On the letter the cursor is on already, which moving it to would
+        // show it again anyway.
+        let a = letter_on_screen(&v, 0, 0);
+        let events = vec![button(a.x, a.y, egui::PointerButton::Primary, true)];
+        let input = egui::RawInput { time: Some(hidden), events, ..Default::default() };
+        let mut out = egui::Context::default().run_ui(input, |ui| v.pointer(ui.ctx()));
+        out.textures_delta.clear();
+        assert_eq!(v.cursor_corners(), corners);
+        assert_eq!(v.blink.step(corners, hidden).0, 1.0);
     }
 
     /// Presses `keys` in `v`, each a letter or Enter.

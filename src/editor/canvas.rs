@@ -549,7 +549,7 @@ impl Editor {
     }
 
     /// Leaves what is moved where it is, one step to undo.
-    fn finish_move(&mut self) {
+    pub(super) fn finish_move(&mut self) {
         self.mode = Mode::Normal;
         let Some((i, was, stepped)) = self.moving.take() else { return };
         if !stepped && self.canvas[i] != was {
