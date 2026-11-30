@@ -34,6 +34,11 @@ const STATUS_HEIGHT: f32 = 24.0;
 /// and that zoom it in by e with Ctrl.
 const WHEEL_LINE: f32 = 40.0;
 const WHEEL_ZOOM: f32 = 400.0;
+/// How many times as far as two fingers go on a touchpad a window
+/// scrolls, and to what power of how far they part a pinch zooms it:
+/// by just as far, both felt slow.
+const TOUCHPAD_SCROLL: f32 = 1.5;
+const PINCH_ZOOM: f32 = 1.5;
 const STATUS_FONT: f32 = 14.0;
 /// Largest rendered page side in pixels; bounds memory at high zoom.
 const MAX_TEXTURE: f32 = 6144.0;
@@ -980,7 +985,7 @@ impl Viewer {
                 Event::MouseWheel { unit, delta, modifiers, .. } => {
                     let Some((i, pos)) = at.and_then(|p| Some((self.window_at(p)?, p))) else { continue };
                     let by = match unit {
-                        egui::MouseWheelUnit::Point => delta,
+                        egui::MouseWheelUnit::Point => delta * TOUCHPAD_SCROLL,
                         egui::MouseWheelUnit::Line => delta * WHEEL_LINE,
                         egui::MouseWheelUnit::Page => delta * self.area(i).map_or(0.0, |a| a.height()),
                     };
@@ -994,7 +999,7 @@ impl Viewer {
                 }
                 Event::Zoom(factor) => {
                     if let Some((i, pos)) = at.and_then(|p| Some((self.window_at(p)?, p))) {
-                        self.zoom_at(i, factor, pos);
+                        self.zoom_at(i, factor.powf(PINCH_ZOOM), pos);
                     }
                 }
                 _ => {}
@@ -2788,10 +2793,10 @@ mod tests {
         point(&mut v, &ctx, vec![Event::PointerMoved(Pos2::new(600.0, 300.0)), wheel(egui::MouseWheelUnit::Line, 0.0, -1.0)]);
         assert_eq!(centers(&v), [here, there - Vec2::new(0.0, WHEEL_LINE)]);
         assert_eq!(v.ed.current_window(), current);
-        // Two fingers on a touchpad, by as far as they go, also sideways,
-        // where the pointer was last seen.
-        point(&mut v, &ctx, vec![wheel(egui::MouseWheelUnit::Point, -7.0, 5.0)]);
-        assert_eq!(centers(&v), [here, there + Vec2::new(7.0, 5.0 - WHEEL_LINE)]);
+        // Two fingers on a touchpad, by half as far again as they go,
+        // also sideways, where the pointer was last seen.
+        point(&mut v, &ctx, vec![wheel(egui::MouseWheelUnit::Point, -8.0, 4.0)]);
+        assert_eq!(centers(&v), [here, there + Vec2::new(8.0, 4.0) * TOUCHPAD_SCROLL - Vec2::new(0.0, WHEEL_LINE)]);
         // Smoothly, as keys scroll them.
         let pane = &mut v.panes[other];
         let view = v.ed.window_view(other);
@@ -2832,10 +2837,10 @@ mod tests {
         assert_eq!(drawn, view);
         assert!((v.ed.view.zoom / zoom - (WHEEL_LINE / WHEEL_ZOOM).exp()).abs() < 1e-5);
         assert!((letter_on_screen(&v, 0, 1) - b).length() < 1e-2);
-        // And a pinch.
+        // And a pinch, by more than the fingers part.
         let (drawn, view) = drawn_after(&mut v, vec![Event::Zoom(1.5)]);
         assert_eq!(drawn, view);
-        assert!((v.ed.view.zoom / zoom - (WHEEL_LINE / WHEEL_ZOOM).exp() * 1.5).abs() < 1e-5);
+        assert!((v.ed.view.zoom / zoom - (WHEEL_LINE / WHEEL_ZOOM).exp() * 1.5f32.powf(PINCH_ZOOM)).abs() < 1e-5);
         assert!((letter_on_screen(&v, 0, 1) - b).length() < 1e-2);
         // Not under the overview of keys.
         keys_to(&mut v, ":help\n");
