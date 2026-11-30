@@ -249,9 +249,9 @@ pub struct Editor {
     /// Whether the matches of the last search are shown; `:noh` and ^L
     /// hide them until the next search.
     matches_shown: bool,
-    /// Where the view was when the command line opened, to go back to
-    /// when a search typed there is not taken.
-    line_view: Vec2,
+    /// Where the view was when the command line opened, and its zoom,
+    /// to go back to when a search typed there is not taken.
+    line_view: (Vec2, f32),
     /// Where the search being typed is searched from: the cursor, until
     /// ^G or ^T move on.
     line_from: Pos,
@@ -534,7 +534,7 @@ impl Editor {
         let refused = self.refused;
         // Where the view was, or for a search being typed, where it was as
         // the search began.
-        let center = if matches!(self.mode, Mode::Search { .. }) { self.line_view } else { self.view.center };
+        let (center, zoom) = if matches!(self.mode, Mode::Search { .. }) { self.line_view } else { (self.view.center, self.view.zoom) };
         match self.mode {
             Mode::Normal if self.on_canvas => {
                 self.message.clear();
@@ -572,7 +572,7 @@ impl Editor {
         if self.mode != before.1 {
             self.preedit.clear();
         }
-        self.keep_selection_reading_on(before.0, center, before.2);
+        self.keep_selection_reading_on(before.0, center, zoom);
         // Once for the key, as when each of `3]a` finds no annotation.
         self.refused = self.refused.min(refused + 1);
         if (self.cursor, self.mode, self.view.zoom, self.on_canvas, self.canvas_cursor, self.canvas_view.zoom) != before {
@@ -850,7 +850,7 @@ impl Editor {
     /// Puts the view back where it was when the command line opened,
     /// kept on the document should the window have changed size since.
     fn restore_view(&mut self) {
-        self.view.center = self.line_view;
+        (self.view.center, self.view.zoom) = self.line_view;
         self.view.scroll(Vec2::ZERO);
     }
 
@@ -2011,7 +2011,7 @@ impl Editor {
     fn start_line(&mut self, mode: Mode) {
         self.line.clear();
         self.line_back = std::mem::replace(&mut self.mode, mode);
-        self.line_view = self.view.center;
+        self.line_view = (self.view.center, self.view.zoom);
         self.line_from = self.cursor;
     }
 
@@ -5243,5 +5243,24 @@ mod tests {
         keys(&mut e, "\x1b");
         e.zoom_pages_at(0, 4.0, at);
         assert_eq!((e.cursor.page, e.view.zoom), (2, 4.0));
+    }
+
+    #[test]
+    fn a_search_left_shows_the_view_as_it_was_however_it_was_zoomed() {
+        let lines = [("aaa", 50.0, 100.0), ("bbb", 50.0, 200.0), ("ccc", 50.0, 300.0), ("ddd", 50.0, 400.0)];
+        let mut e = editor_with(&lines);
+        let view = (e.view.center, e.view.zoom);
+        keys(&mut e, "/c");
+        e.zoom_pages_at(0, 2.0, e.view.to_world(0, Vec2::new(50.0, 300.0)));
+        keys(&mut e, "\x1b");
+        assert_eq!((e.view.center, e.view.zoom), view);
+        // As where a search from a selection is refused.
+        let mut e = editor_pages(&[true, true, true, true]);
+        keys(&mut e, ":layout 1 3 | 4\nv");
+        let (first, view) = (e.cursor, (e.view.center, e.view.zoom));
+        keys(&mut e, "/alpha");
+        e.zoom_pages_at(0, 2.0, e.view.center);
+        keys(&mut e, "\n");
+        assert_eq!((e.cursor, e.view.center, e.view.zoom), (first, view.0, view.1));
     }
 }
