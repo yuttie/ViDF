@@ -31,7 +31,7 @@ const _: fn(egui_winit::egui::Context) -> egui::Context = |ctx| ctx;
 
 const STATUS_HEIGHT: f32 = 24.0;
 /// Logical pixels a line of the wheel scrolls a window, as egui scrolls,
-/// and that zoom the canvas in by e with Ctrl.
+/// and that zoom it in by e with Ctrl.
 const WHEEL_LINE: f32 = 40.0;
 const WHEEL_ZOOM: f32 = 400.0;
 const STATUS_FONT: f32 = 14.0;
@@ -908,14 +908,15 @@ impl Viewer {
     }
 
     /// Feeds the pointer to the windows. The wheel, or two fingers on a
-    /// touchpad, scrolls the one it is over, smoothly. On one showing the
-    /// pages, the primary button makes it current and puts the cursor
+    /// touchpad, scrolls the one it is over, smoothly, or zooms it with
+    /// Ctrl, as a pinch does, about where the pointer is. On one showing
+    /// the pages, the primary button makes it current and puts the cursor
     /// where it is pressed. On one showing the canvas, the primary button
     /// draws, or moves what it is pressed on with Ctrl, the secondary one
     /// erases, and the middle one pans, each until let go or the pointer
-    /// leaves the window; the wheel zooms with Ctrl, as a pinch does.
-    /// Panned by the button or zoomed, the canvas lands at once. Under
-    /// the overview of keys, which covers the windows, none do.
+    /// leaves the window. Panned by the button or zoomed, what a window
+    /// shows lands at once. Under the overview of keys, which covers the
+    /// windows, none do.
     fn pointer(&mut self, ctx: &egui::Context) {
         if !self.opened {
             return;
@@ -978,28 +979,22 @@ impl Viewer {
                 Event::MouseWheel { .. } | Event::Zoom(_) if help => {}
                 Event::MouseWheel { unit, delta, modifiers, .. } => {
                     let Some((i, pos)) = at.and_then(|p| Some((self.window_at(p)?, p))) else { continue };
-                    let on_canvas = self.ed.window_on_canvas(i);
                     let by = match unit {
                         egui::MouseWheelUnit::Point => delta,
                         egui::MouseWheelUnit::Line => delta * WHEEL_LINE,
                         egui::MouseWheelUnit::Page => delta * self.area(i).map_or(0.0, |a| a.height()),
                     };
                     if modifiers.ctrl {
-                        if on_canvas {
-                            self.ed.zoom_canvas_at(i, (by.y / WHEEL_ZOOM).exp(), self.canvas_point(i, pos).unwrap());
-                            self.land(i);
-                        }
-                    } else if on_canvas {
+                        self.zoom_at(i, (by.y / WHEEL_ZOOM).exp(), pos);
+                    } else if self.ed.window_on_canvas(i) {
                         self.ed.pan_canvas(i, Vec2::new(by.x, by.y));
                     } else {
                         self.ed.pan_pages(i, Vec2::new(by.x, by.y));
                     }
                 }
                 Event::Zoom(factor) => {
-                    let Some((i, pos)) = at.and_then(|p| Some((self.window_at(p)?, p))) else { continue };
-                    if self.ed.window_on_canvas(i) {
-                        self.ed.zoom_canvas_at(i, factor, self.canvas_point(i, pos).unwrap());
-                        self.land(i);
+                    if let Some((i, pos)) = at.and_then(|p| Some((self.window_at(p)?, p))) {
+                        self.zoom_at(i, factor, pos);
                     }
                 }
                 _ => {}
@@ -1007,13 +1002,27 @@ impl Viewer {
         }
     }
 
-    /// Shows window `i`'s canvas where the pointer moved it at once, as
+    /// Zooms what window `i` shows by `factor`, keeping what is under
+    /// `pos` on the screen there, where it lands at once.
+    fn zoom_at(&mut self, i: usize, factor: f32, pos: Pos2) {
+        if self.ed.window_on_canvas(i) {
+            let Some(at) = self.canvas_point(i, pos) else { return };
+            self.ed.zoom_canvas_at(i, factor, at);
+        } else {
+            let Some(at) = self.pages_point(i, pos) else { return };
+            self.ed.zoom_pages_at(i, factor, at);
+        }
+        self.land(i);
+    }
+
+    /// Shows what window `i` shows where the pointer moved it at once, as
     /// it moves under the pointer, rather than glide there behind it, which
-    /// would also put a line begun on the way off where it was drawn.
+    /// would also put a line begun on the canvas on the way off where it
+    /// was drawn.
     fn land(&mut self, i: usize) {
-        let id = self.ed.window_id(i);
+        let (id, on_canvas) = (self.ed.window_id(i), self.ed.window_on_canvas(i));
         if let Some(pane) = self.panes.iter_mut().find(|p| p.id == id) {
-            pane.canvas_glide.land();
+            if on_canvas { pane.canvas_glide.land() } else { pane.glide.land() }
         }
     }
 
@@ -2795,6 +2804,44 @@ mod tests {
         let before = centers(&v);
         point(&mut v, &ctx, vec![wheel(egui::MouseWheelUnit::Line, 0.0, -3.0)]);
         assert_eq!(centers(&v), before);
+    }
+
+    #[test]
+    fn the_pages_land_at_once_where_the_pointer_zooms_them() {
+        let mut v = viewer_on_two_letters();
+        let ctx = egui::Context::default();
+        let b = letter_on_screen(&v, 0, 1);
+        // Where the pages are drawn a frame after `events`.
+        let drawn_after = |v: &mut Viewer, events: Vec<Event>| {
+            v.panes[0].glide.step(v.ed.window_view(0), 0.016);
+            point(v, &ctx, events);
+            let view = v.ed.window_view(0).clone();
+            (v.panes[0].glide.step(&view, 0.016), Drawn::still(view.center))
+        };
+        let zoom = v.ed.view.zoom;
+        // A line of the wheel with Ctrl, by about what + zooms by, the
+        // letter under the pointer staying there.
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        let (drawn, view) = drawn_after(&mut v, vec![Event::PointerMoved(b), wheel]);
+        assert_eq!(drawn, view);
+        assert!((v.ed.view.zoom / zoom - (WHEEL_LINE / WHEEL_ZOOM).exp()).abs() < 1e-5);
+        assert!((letter_on_screen(&v, 0, 1) - b).length() < 1e-2);
+        // And a pinch.
+        let (drawn, view) = drawn_after(&mut v, vec![Event::Zoom(1.5)]);
+        assert_eq!(drawn, view);
+        assert!((v.ed.view.zoom / zoom - (WHEEL_LINE / WHEEL_ZOOM).exp() * 1.5).abs() < 1e-5);
+        assert!((letter_on_screen(&v, 0, 1) - b).length() < 1e-2);
+        // Not under the overview of keys.
+        keys_to(&mut v, ":help\n");
+        let zoom = v.ed.view.zoom;
+        point(&mut v, &ctx, vec![Event::Zoom(1.5)]);
+        assert_eq!(v.ed.view.zoom, zoom);
     }
 
     /// Presses `keys` in `v`, each a letter or Enter.

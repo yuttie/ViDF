@@ -572,7 +572,7 @@ impl Editor {
         if self.mode != before.1 {
             self.preedit.clear();
         }
-        self.keep_selection_reading_on(before.0, center);
+        self.keep_selection_reading_on(before.0, center, before.2);
         // Once for the key, as when each of `3]a` finds no annotation.
         self.refused = self.refused.min(refused + 1);
         if (self.cursor, self.mode, self.view.zoom, self.on_canvas, self.canvas_cursor, self.canvas_view.zoom) != before {
@@ -581,10 +581,10 @@ impl Editor {
         fx
     }
 
-    /// Puts the cursor back at `cursor` and the view at `center`, refused,
-    /// if the selection has come to reach across a hidden page: it is of
-    /// text that reads on.
-    fn keep_selection_reading_on(&mut self, cursor: Pos, center: Vec2) {
+    /// Puts the cursor back at `cursor` and the view at `center` and
+    /// `zoom`, refused, if the selection has come to reach across a hidden
+    /// page: it is of text that reads on.
+    fn keep_selection_reading_on(&mut self, cursor: Pos, center: Vec2, zoom: f32) {
         if self.selecting().is_none() {
             return;
         }
@@ -592,7 +592,7 @@ impl Editor {
         if self.text.hidden_between(a, b) {
             self.cursor = cursor;
             self.message = "a page between is hidden".into();
-            self.view.center = center;
+            (self.view.center, self.view.zoom) = (center, zoom);
             self.view.scroll(Vec2::ZERO);
             self.refused += 1;
         }
@@ -1353,11 +1353,24 @@ impl Editor {
     /// is dragged, as the wheel does, without going to the window, as in
     /// Vim. The cursor is kept on screen, as ^E and ^Y keep it.
     pub fn pan_pages(&mut self, i: usize, by: Vec2) {
-        let (cursor, center) = (self.cursor, self.view.center);
+        self.move_pages(i, |view| view.scroll(Vec2::new(-by.x, by.y)));
+    }
+
+    /// Zooms window `i`'s pages by `factor`, keeping what is at world
+    /// position `at` where it is on screen, as a pinch does, the cursor
+    /// kept on screen as `pan_pages` keeps it.
+    pub fn zoom_pages_at(&mut self, i: usize, factor: f32, at: Vec2) {
+        self.move_pages(i, |view| view.zoom_about(factor, at));
+    }
+
+    /// Moves where window `i` looks on the pages as `to` does, for the
+    /// pointer, and keeps the cursor on screen.
+    fn move_pages(&mut self, i: usize, to: impl FnOnce(&mut View)) {
+        let (cursor, center, zoom) = (self.cursor, self.view.center, self.view.zoom);
         let keep = self.keeps_text_cursor_on_screen(i);
         let jumping = i == self.current && self.mode == Mode::Jump;
         self.with_window(i, |e| {
-            e.view.scroll(Vec2::new(-by.x, by.y));
+            to(&mut e.view);
             if keep {
                 e.keep_cursor_on_screen();
             }
@@ -1368,7 +1381,7 @@ impl Editor {
             e.changed();
         });
         if i == self.current {
-            self.keep_selection_reading_on(cursor, center);
+            self.keep_selection_reading_on(cursor, center, zoom);
         }
     }
 
@@ -5148,5 +5161,38 @@ mod tests {
         keys(&mut e, "\x1b");
         e.pan_pages(0, Vec2::new(-700.0, 0.0));
         assert_eq!((e.cursor.page, e.view.center), (2, before.1 + Vec2::new(700.0, 0.0)));
+    }
+
+    #[test]
+    fn a_pinch_zooms_the_pages_of_any_window_about_where_it_is() {
+        let lines = [("aaa", 50.0, 100.0), ("bbb", 50.0, 200.0), ("ccc", 50.0, 300.0), ("ddd", 50.0, 400.0)];
+        let mut e = editor_with(&lines);
+        keys(&mut e, ":sp\n");
+        let other = 1 - e.current_window();
+        // About the c of the third line, which stays where it is on
+        // screen as the first leaves it, and the cursor for the second.
+        let c = Pos { page: 0, idx: 6 };
+        let on_screen = |e: &Editor| e.window_view(other).to_world(0, e.text.glyph(c).unwrap().quad.ul) - e.window_view(other).center;
+        let (before, at) = (on_screen(&e), e.window_view(other).to_world(0, e.text.glyph(c).unwrap().quad.ul));
+        e.zoom_pages_at(other, 2.0, at);
+        assert_eq!(e.window_view(other).zoom, 2.0);
+        assert!((on_screen(&e) - before).length() < 1e-3);
+        assert_eq!(e.windows[other].cursor.idx, 3);
+        assert_eq!((e.current_window(), e.view.zoom, e.cursor.idx), (1 - other, 1.0, 0));
+    }
+
+    #[test]
+    fn a_pinch_refused_leaves_the_pages_at_their_zoom() {
+        let mut e = editor_pages(&[true, true, true, true]);
+        keys(&mut e, ":layout 1 3-4\nggv");
+        let before = (e.cursor, e.view.center, e.view.zoom, e.refused);
+        // In on the third page, beside the first, past the second, left
+        // out: the selection would reach on to the text there.
+        let at = e.view.to_world(2, Vec2::new(60.0, 105.0));
+        e.zoom_pages_at(0, 4.0, at);
+        assert_eq!((e.cursor, e.view.center, e.view.zoom, e.refused), (before.0, before.1, before.2, before.3 + 1));
+        keys(&mut e, "\x1b");
+        e.zoom_pages_at(0, 4.0, at);
+        assert_eq!((e.cursor.page, e.view.zoom), (2, 4.0));
     }
 }

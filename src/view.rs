@@ -246,6 +246,16 @@ impl View {
         self.clamp();
     }
 
+    /// Zooms by `factor`, keeping what is at world position `w` where it
+    /// is on screen, as far as that keeps the document on it.
+    pub fn zoom_about(&mut self, factor: f32, w: Vec2) {
+        let off = w - self.center;
+        let zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.center = w * (zoom / self.zoom) - off;
+        self.zoom = zoom;
+        self.clamp();
+    }
+
     /// The zoom at which `width` points fit across the screen, and
     /// `height` points down it if given.
     fn zoom_to_fit(&self, width: f32, height: Option<f32>) -> f32 {
@@ -942,6 +952,24 @@ mod tests {
         assert!(v.viewport().min.y < v.page_top(0));
         v.scroll(Vec2::new(0.0, -1e7));
         assert!(v.viewport().max.y > v.page_rect(2).min.y);
+    }
+
+    #[test]
+    fn zoom_about_a_point_keeps_it_where_it_is_on_screen() {
+        let mut v = wide_view();
+        v.scroll(Vec2::new(0.0, -1000.0));
+        // Off the middle of the screen, on the second page.
+        let off = Vec2::new(300.0, -120.0);
+        let (page, at) = v.from_world(v.center + off).unwrap();
+        for factor in [1.5, 0.8, 100.0] {
+            v.zoom_about(factor, v.to_world(page, at));
+            assert!((v.to_world(page, at) - v.center - off).length() < 1e-2, "{factor}");
+        }
+        assert_eq!(v.zoom, MAX_ZOOM);
+        // Zoomed out to where the pages are narrower than the screen,
+        // they stay in the middle of it.
+        v.zoom_about(0.0, v.to_world(page, at));
+        assert_eq!((v.zoom, v.center.x), (MIN_ZOOM, 0.0));
     }
 
     #[test]
