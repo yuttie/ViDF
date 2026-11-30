@@ -749,30 +749,39 @@ pub struct Fling {
     /// once that is told.
     gone: Vec2,
     ways: Option<Vec2>,
-    /// When the fingers last went, and how fast, in logical pixels a
-    /// second, evened out over the frames before.
-    pace: Option<(f64, f32)>,
+    /// When the fingers last went, and how far they went of late and in
+    /// how long, in logical pixels and seconds, each frame counting for
+    /// half as much every sixtieth of a second after it: their speed is
+    /// the one over the other.
+    pace: Option<(f64, f32, f32)>,
 }
 
 impl Fling {
     /// How many times as far as the fingers went a window scrolls, as
     /// they went `by` in all in the frame at `now`: more the faster they
     /// go. Their speed is evened out from frame to frame, in which now
-    /// one and now two of their moves come.
+    /// one and now two of their moves come, as how far they went over
+    /// how long that took, rather than as the speeds of the frames, which
+    /// come out faster than the fingers went where moves come in some
+    /// frames and not others, as at a frame rate above the touchpad's.
     pub fn gain(&mut self, by: Vec2, now: f64) -> f32 {
         // As in a frame of 60 a second as they come down, and since the
-        // frame before from then on, never taken for less than one of 240.
-        let speed = match self.pace.filter(|p| now - p.0 <= FLING_SAMPLE) {
-            Some((last, _)) if now <= last => return self.gain_at(),
-            Some((last, speed)) => (speed + by.length() / ((now - last) as f32).max(1.0 / 240.0)) / 2.0,
-            None => by.length() * 60.0,
+        // frame before from then on.
+        let (far, long) = match self.pace.filter(|p| now - p.0 <= FLING_SAMPLE) {
+            Some((last, ..)) if now <= last => return self.gain_at(),
+            Some((last, far, long)) => {
+                let dt = (now - last) as f32;
+                let kept = 0.5f32.powf(dt * 60.0);
+                (far * kept + by.length(), long * kept + dt)
+            }
+            None => (by.length(), 1.0 / 60.0),
         };
-        self.pace = Some((now, speed));
+        self.pace = Some((now, far, long));
         self.gain_at()
     }
 
     fn gain_at(&self) -> f32 {
-        let speed = self.pace.map_or(0.0, |p| p.1);
+        let speed = self.pace.map_or(0.0, |p| p.1 / p.2);
         (speed / GAIN_FROM).powf(GAIN_POWER).clamp(1.0, GAIN_MOST)
     }
 
@@ -945,6 +954,36 @@ mod tests {
         assert_eq!(f.gain(Vec2::new(0.0, -1.0), t), GAIN_MOST);
         f.let_go(t);
         assert_eq!(f.gain(Vec2::new(0.0, -1.0), t + 1.0 / 120.0), 1.0);
+    }
+
+    #[test]
+    fn fingers_scroll_as_far_at_any_frame_rate() {
+        // Fingers going 1000 logical pixels a second, moved as a touchpad
+        // `scans` them a second, in `frames` a second: how many times as
+        // far they scroll once under way.
+        let scrolled = |scans: f64, frames: f64| {
+            let mut f = Fling::default();
+            let (mut went, mut scrolled) = (0.0, 0.0);
+            let scan = |t: f64| (t * scans).floor() as f32;
+            for k in 1..(frames / 2.0) as usize {
+                let now = (k as f64 + 0.01) / frames;
+                let by = (scan(now) - scan(now - 1.0 / frames)) * 1000.0 / scans as f32;
+                if by > 0.0 {
+                    let gain = f.gain(Vec2::new(0.0, by), now);
+                    if now > 0.25 {
+                        (went, scrolled) = (went + by, scrolled + by * gain);
+                    }
+                }
+            }
+            scrolled / went
+        };
+        // As far as at that speed, within the little that a frame of more
+        // moves than others goes further by.
+        let gain = (1000.0 / GAIN_FROM).powf(GAIN_POWER);
+        for (scans, frames) in [(90.0, 60.0), (125.0, 60.0), (90.0, 144.0), (125.0, 144.0), (45.0, 60.0)] {
+            let times = scrolled(scans, frames) / gain;
+            assert!((times - 1.0).abs() < 0.05, "{scans} {frames}: {times}");
+        }
     }
 
     #[test]
