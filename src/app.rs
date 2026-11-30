@@ -1084,7 +1084,8 @@ impl Viewer {
     }
 
     /// Zooms what window `i` shows by `factor`, keeping what is under
-    /// `pos` on the screen there, where it lands at once.
+    /// `pos` on the screen there, where it is on the next frame,
+    /// blurred on the way.
     fn zoom_at(&mut self, i: usize, factor: f32, pos: Pos2) {
         if self.ed.window_on_canvas(i) {
             let Some(at) = self.canvas_point(i, pos) else { return };
@@ -1093,7 +1094,7 @@ impl Viewer {
             let Some(at) = self.pages_point(i, pos) else { return };
             self.ed.zoom_pages_at(i, factor, at);
         }
-        self.land(i);
+        self.keep_up(i);
     }
 
     /// Shows what window `i` shows where the pointer moved it at once, as
@@ -3006,6 +3007,8 @@ mod tests {
         };
         let (drawn, view) = drawn_after(&mut v, vec![Event::PointerMoved(b), wheel]);
         assert_eq!(drawn, view);
+        // Blurred back to the zoom they were at.
+        assert!(v.panes[0].glide.trail(drawn).scale < 1.0);
         assert!((v.ed.view.zoom / zoom - (WHEEL_LINE / WHEEL_ZOOM).exp()).abs() < 1e-5);
         assert!((letter_on_screen(&v, 0, 1) - b).length() < 1e-2);
         // And a pinch, by more than the fingers part.
