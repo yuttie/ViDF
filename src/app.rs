@@ -37,6 +37,10 @@ const WHEEL_ZOOM: f32 = 400.0;
 /// To what power of how far two fingers part on a touchpad a pinch
 /// zooms a window: by just as far, it felt slow.
 const PINCH_ZOOM: f32 = 1.5;
+/// How far the pointer goes from where its button was pressed on the
+/// pages before it selects, in logical pixels, so that a click by a hand
+/// not quite still selects nothing.
+const DRAG_STARTS: f32 = 4.0;
 const STATUS_FONT: f32 = 14.0;
 /// Largest rendered page side in pixels; bounds memory at high zoom.
 const MAX_TEXTURE: f32 = 6144.0;
@@ -140,6 +144,11 @@ struct Viewer {
     /// canvas rather than drawing; ids stay as keys close windows and
     /// number the rest anew.
     held: Option<(u64, egui::PointerButton, Option<Pos2>)>,
+    /// The id of the window showing the pages that the primary button
+    /// was pressed on, until let go or a key is pressed, and where it was
+    /// pressed until the pointer has gone `DRAG_STARTS` from there: from
+    /// then on it selects.
+    selecting: Option<(u64, Option<Pos2>)>,
     /// What a window scrolled on a touchpad does as it is let go.
     fling: Fling,
     blink: Blink,
@@ -225,6 +234,7 @@ fn open(
                 drawn_current: 0,
                 areas: Vec::new(),
                 held: None,
+                selecting: None,
                 fling: Fling::default(),
                 blink: Blink::default(),
                 shake: Shake::default(),
@@ -815,6 +825,8 @@ impl Viewer {
         // A key may move the window that goes on, which would go on from
         // there.
         self.fling.stop();
+        // Nor does the pointer go on selecting what the key may have ended.
+        self.selecting = None;
         let fx = self.ed.key(k);
         self.apply(ctx, fx);
     }
@@ -925,7 +937,8 @@ impl Viewer {
     /// is scrolled or zoomed again, a button or a key is pressed, or it
     /// can go no further. On one showing
     /// the pages, the primary button makes it current and puts the cursor
-    /// where it is pressed. On one showing the canvas, the primary button
+    /// where it is pressed, and dragged from there selects to where the
+    /// pointer is. On one showing the canvas, the primary button
     /// draws, or moves what it is pressed on with Ctrl, the secondary one
     /// erases, and the middle one pans, each until let go or the pointer
     /// leaves the window. Panned by the button or zoomed, what a window
@@ -957,6 +970,14 @@ impl Viewer {
             if matches!(ev, Event::PointerButton { pressed: true, .. } | Event::Zoom(_)) {
                 self.fling.stop();
             }
+            if matches!(
+                ev,
+                Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. }
+                    | Event::PointerGone
+                    | Event::WindowFocused(false)
+            ) {
+                self.selecting = None;
+            }
             match ev {
                 Event::PointerButton { pos, button, pressed: true, modifiers } if self.held.is_none() && !help => {
                     let Some(i) = self.window_at(pos) else { continue };
@@ -965,6 +986,7 @@ impl Viewer {
                         // It shows the cursor again as a key does.
                         if at.is_some_and(|at| self.ed.click(i, at)) {
                             self.blink.reset(ctx.input(|i| i.time));
+                            self.selecting = Some((self.ed.window_id(i), Some(pos)));
                         }
                         continue;
                     }
@@ -984,6 +1006,20 @@ impl Viewer {
                 }
                 Event::PointerMoved(pos) => {
                     at = Some(pos);
+                    if let Some((id, pressed)) = self.selecting {
+                        // Gone, left for another, or showing the canvas, as
+                        // keys may leave it.
+                        let i = self.ed.current_window();
+                        if self.ed.window_id(i) != id || self.ed.window_on_canvas(i) {
+                            self.selecting = None;
+                        } else if !help && pressed.is_none_or(|p| (pos - p).length() >= DRAG_STARTS) {
+                            self.selecting = Some((id, None));
+                            if self.pages_point(i, pos).is_some_and(|at| self.ed.select_to(at)) {
+                                self.blink.reset(now);
+                            }
+                        }
+                        continue;
+                    }
                     let Some((id, button, last)) = self.held else { continue };
                     // Gone, or showing the pages again, as keys may leave it.
                     let window = (0..self.ed.window_count()).find(|&i| self.ed.window_id(i) == id);
@@ -1651,6 +1687,7 @@ mod tests {
             drawn_current: 0,
             areas: Vec::new(),
             held: None,
+            selecting: None,
             fling: Fling::default(),
             blink: Blink::default(),
             shake: Shake::default(),
@@ -2630,6 +2667,31 @@ mod tests {
         v.ed.view.scroll(Vec2::new(0.0, -1e6));
         thrown(&mut v, &ctx);
         assert!(rests(&mut v, &ctx));
+    }
+
+    #[test]
+    fn the_pointer_dragged_over_the_pages_selects() {
+        use crate::editor::Mode;
+        use egui::PointerButton::Primary;
+        let mut v = viewer_on_two_letters();
+        let ctx = egui::Context::default();
+        let (a, b) = (letter_on_screen(&v, 0, 0), letter_on_screen(&v, 0, 1));
+        let moved = |p: Pos2| Event::PointerMoved(p);
+        let press = |p: Pos2| button(p.x, p.y, Primary, true);
+        let selected = |v: &Viewer| (v.ed.mode, v.ed.cursor.idx);
+        // A click with a hand not quite still selects nothing.
+        point(&mut v, &ctx, vec![moved(a), press(a), moved(a + egui::vec2(1.0, 1.0))]);
+        assert_eq!(selected(&v), (Mode::Normal, 0));
+        point(&mut v, &ctx, vec![moved(b)]);
+        assert_eq!(selected(&v), (Mode::Visual { line: false }, 1));
+        // Let go, it stays as the pointer goes on.
+        point(&mut v, &ctx, vec![button(b.x, b.y, Primary, false), moved(a)]);
+        assert_eq!(selected(&v), (Mode::Visual { line: false }, 1));
+        // A key ends what the button held does.
+        point(&mut v, &ctx, vec![press(a)]);
+        v.press(&ctx, Key::Esc);
+        point(&mut v, &ctx, vec![moved(b)]);
+        assert_eq!(selected(&v), (Mode::Normal, 0));
     }
 
     fn button(x: f32, y: f32, button: egui::PointerButton, pressed: bool) -> Event {

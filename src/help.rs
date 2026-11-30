@@ -69,6 +69,7 @@ pub const SECTIONS: &[Section] = &[
         title: "Annotating",
         keys: &[
             ("v V", "select characters, lines"),
+            ("drag", "select from the text clicked to the pointer"),
             ("i", "place a note and write it, or edit one here"),
             ("x dd", "delete the annotation at the cursor"),
             ("\"g cg", "green from now on, here; also y b r p o"),

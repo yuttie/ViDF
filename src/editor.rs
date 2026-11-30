@@ -1349,6 +1349,31 @@ impl Editor {
         true
     }
 
+    /// Selects from the cursor to the text nearest to world position `at`
+    /// of the current window's pages, as the pointer is dragged from a
+    /// click there, and says whether that moved the cursor. Text that
+    /// does not read on, across a hidden page, is not reached.
+    pub fn select_to(&mut self, at: Vec2) -> bool {
+        if self.on_canvas || !matches!(self.mode, Mode::Normal | Mode::Visual { .. }) {
+            return false;
+        }
+        let found = self.view.from_world(at).and_then(|(page, p)| self.text.nearest(page, p));
+        let Some(p) = found.filter(|&p| p != self.cursor && self.text.is_valid(self.cursor)) else { return false };
+        let anchor = if self.mode == Mode::Normal { self.cursor } else { self.anchor };
+        if self.text.hidden_between(anchor.min(p), anchor.max(p)) {
+            return false;
+        }
+        (self.anchor, self.cursor) = (anchor, p);
+        if self.mode == Mode::Normal {
+            self.mode = Mode::Visual { line: false };
+        }
+        if let Some(r) = self.cursor_world() {
+            self.view.ensure_visible(r, 0.0);
+        }
+        self.changed();
+        true
+    }
+
     /// Scrolls window `i`'s pages by `by` logical pixels, as the content
     /// is dragged, as the wheel does, without going to the window, as in
     /// Vim. The cursor is kept on screen, as ^E and ^Y keep it.
@@ -5057,6 +5082,30 @@ mod tests {
         let at = e.window_view(other).page_rect(1).center();
         assert!(e.click(other, at));
         assert_eq!((e.current_window(), e.cursor), (other, Pos { page: 0, idx: 0 }));
+    }
+
+    #[test]
+    fn dragging_from_a_click_selects_to_where_the_pointer_is() {
+        let mut e = editor();
+        let at = |e: &Editor, idx: usize| e.glyph_world(Pos { page: 0, idx }).unwrap().center();
+        assert!(e.click(0, at(&e, 6)));
+        // Still on the letter clicked, nothing is selected.
+        assert!(!e.select_to(at(&e, 6)));
+        assert_eq!(e.mode, Mode::Normal);
+        assert!(e.select_to(at(&e, 11)));
+        assert_eq!((e.mode, e.selection()), (Mode::Visual { line: false }, (Pos { page: 0, idx: 6 }, Pos { page: 0, idx: 11 })));
+        // Back past where it began, from there still.
+        assert!(e.select_to(at(&e, 2)));
+        assert_eq!(e.selection(), (Pos { page: 0, idx: 2 }, Pos { page: 0, idx: 6 }));
+        // The next click ends it.
+        assert!(e.click(0, at(&e, 0)));
+        assert_eq!(e.mode, Mode::Normal);
+        // Not as a command is typed, nor on the canvas.
+        keys(&mut e, ":");
+        assert!(!e.select_to(at(&e, 11)));
+        keys(&mut e, "\x1bgc");
+        assert!(!e.select_to(Vec2::ZERO));
+        assert_eq!(e.mode, Mode::Normal);
     }
 
     #[test]
