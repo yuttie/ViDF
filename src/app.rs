@@ -3022,15 +3022,15 @@ mod tests {
         point(&mut v, &ctx, vec![Event::PointerMoved(Pos2::new(600.0, 300.0)), wheel(egui::MouseWheelUnit::Line, 0.0, -1.0)]);
         assert_eq!(centers(&v), [here, there - Vec2::new(0.0, WHEEL_LINE)]);
         assert_eq!(v.ed.current_window(), current);
-        // Two fingers on a touchpad, by half as far again as they go,
+        // Two fingers on a touchpad, by as far as they go while slow,
         // also sideways, where the pointer was last seen.
         v.panes[other].glide.step(v.ed.window_view(other), 0.016);
-        point(&mut v, &ctx, vec![wheel(egui::MouseWheelUnit::Point, -2.0, 1.5)]);
-        assert_eq!(centers(&v), [here, there + Vec2::new(2.0, 1.5 - WHEEL_LINE)]);
-        // And further as they go faster: 20 times as fast, over 4 times.
-        point(&mut v, &ctx, vec![wheel(egui::MouseWheelUnit::Point, -40.0, -30.0)]);
-        let went = centers(&v)[1] - there - Vec2::new(2.0, 1.5 - WHEEL_LINE);
-        assert!(went.x > 40.0 * 4.0 && (went.y / went.x + 0.75).abs() < 1e-3, "{went:?}");
+        point(&mut v, &ctx, vec![wheel(egui::MouseWheelUnit::Point, -1.0, 0.75)]);
+        assert_eq!(centers(&v), [here, there + Vec2::new(1.0, 0.75 - WHEEL_LINE)]);
+        // And further as they go faster: 8 times as fast, over 4 times.
+        point(&mut v, &ctx, vec![wheel(egui::MouseWheelUnit::Point, -8.0, -6.0)]);
+        let went = centers(&v)[1] - there - Vec2::new(1.0, 0.75 - WHEEL_LINE);
+        assert!(went.x > 8.0 * 4.0 && (went.y / went.x + 0.75).abs() < 1e-3, "{went:?}");
         // There at once, under the fingers.
         let view = v.ed.window_view(other);
         assert_eq!(v.panes[other].glide.step(view, 0.016), Drawn::still(view.center));

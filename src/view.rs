@@ -716,9 +716,9 @@ const FLING_TIME: f32 = 0.5;
 /// the power `GAIN_POWER` of how many times as fast, up to `GAIN_MOST`
 /// times, so that a flick crosses pages. libinput leaves two fingers as
 /// they go.
-const GAIN_FROM: f32 = 200.0;
-const GAIN_POWER: f32 = 0.7;
-const GAIN_MOST: f32 = 6.0;
+const GAIN_FROM: f32 = 100.0;
+const GAIN_POWER: f32 = 1.2;
+const GAIN_MOST: f32 = 100.0;
 /// How far the fingers go before the way they scroll is told, in logical
 /// pixels, and how many times as far one way as the other keeps them to
 /// it.
@@ -934,9 +934,9 @@ mod tests {
         };
         // As far as they go while slow, as a line is put by hand.
         assert_eq!((at(50.0, 0.0), at(GAIN_FROM, 10.0)), (1.0, 1.0));
-        // Further the faster, but less than in proportion, up to the most.
+        // Further the faster, up to the most.
         let (twice, eight) = (at(2.0 * GAIN_FROM, 20.0), at(8.0 * GAIN_FROM, 30.0));
-        assert!((twice - 2f32.powf(GAIN_POWER)).abs() < 1e-3 && twice < eight && eight < 8.0, "{twice} {eight}");
+        assert!((twice - 2f32.powf(GAIN_POWER)).abs() < 1e-3 && twice < eight && eight < GAIN_MOST, "{twice} {eight}");
         assert_eq!(at(1e6, 40.0), GAIN_MOST);
         // A move again in the same frame goes as far as the one before,
         // and the speed is told anew once the fingers have lifted.
