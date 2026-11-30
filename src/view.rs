@@ -697,6 +697,79 @@ impl Blink {
     }
 }
 
+/// Seconds for what a touchpad let go of to lose all but 1/e of its speed.
+const FLING_TIME: f32 = 0.325;
+/// Seconds of scrolling before the fingers lift that the speed is taken
+/// from; lifted after resting longer, they leave it still.
+const FLING_SAMPLE: f64 = 0.1;
+/// The least speed that goes on once let go, and the speed it ends at,
+/// in logical pixels a second.
+const FLING_STARTS: f32 = 100.0;
+const FLING_ENDS: f32 = 15.0;
+
+/// What a window scrolled by two fingers on a touchpad does as they
+/// lift: it goes on at the speed they left it at, which dies down, as
+/// what is thrown does, since on Wayland nothing else makes it so.
+#[derive(Default)]
+pub struct Fling {
+    /// When the fingers scrolled the window of this id of late, and by
+    /// how far, in logical pixels.
+    window: u64,
+    scrolled: Vec<(f64, Vec2)>,
+    /// The speed it was let go at, in logical pixels a second, when, and
+    /// when it was last moved; none unless going on.
+    coast: Option<(Vec2, f64, f64)>,
+}
+
+impl Fling {
+    /// The fingers scrolled `window` by `by` at `now`, which ends what
+    /// went on.
+    pub fn scrolled(&mut self, window: u64, by: Vec2, now: f64) {
+        self.coast = None;
+        self.scrolled.retain(|s| self.window == window && now - s.0 <= FLING_SAMPLE);
+        self.window = window;
+        self.scrolled.push((now, by));
+    }
+
+    /// The fingers lifted at `now`: the window goes on at the speed they
+    /// scrolled it at of late, if at any to speak of.
+    pub fn let_go(&mut self, now: f64) {
+        let mut scrolled = std::mem::take(&mut self.scrolled);
+        scrolled.retain(|s| now - s.0 <= FLING_SAMPLE);
+        let (Some(first), Some(last)) = (scrolled.first(), scrolled.last()) else { return };
+        let span = (last.0 - first.0) as f32;
+        // How far it went after the first time, over the time that took;
+        // all at one time, as in a frame of 60 a second.
+        let speed = match span > 0.0 {
+            true => scrolled.iter().filter(|s| s.0 > first.0).map(|s| s.1).sum::<Vec2>() / span,
+            false => scrolled.iter().map(|s| s.1).sum::<Vec2>() * 60.0,
+        };
+        if speed.length() >= FLING_STARTS {
+            self.coast = Some((speed, now, now));
+        }
+    }
+
+    /// Ends what goes on, and forgets what the fingers did.
+    pub fn stop(&mut self) {
+        *self = Fling::default();
+    }
+
+    /// The window that goes on and how far it goes from where it was
+    /// last moved to where it is at `now`, in logical pixels, if any does.
+    pub fn step(&mut self, now: f64) -> Option<(u64, Vec2)> {
+        let (speed, since, last) = self.coast?;
+        let left = |t: f64| (-((t - since) as f32) / FLING_TIME).exp();
+        let by = speed * FLING_TIME * (left(last) - left(now));
+        self.coast = (speed.length() * left(now) >= FLING_ENDS).then_some((speed, since, now));
+        Some((self.window, by))
+    }
+
+    /// Whether a window goes on, to be moved again next frame.
+    pub fn moving(&self) -> bool {
+        self.coast.is_some()
+    }
+}
+
 /// Seconds a shake lasts, as it dies down.
 const SHAKE_TIME: f64 = 0.3;
 /// How far a shake first goes either way, in logical pixels.
@@ -745,6 +818,67 @@ impl Shake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_let_go_goes_on_at_its_speed_which_dies_down() {
+        let mut f = Fling::default();
+        // 600 pixels a second down, at 60 frames a second.
+        for k in 0..6 {
+            f.scrolled(7, Vec2::new(0.0, -10.0), k as f64 / 60.0);
+            assert!(!f.moving() && f.step(k as f64 / 60.0).is_none());
+        }
+        let t = 5.0 / 60.0;
+        f.let_go(t);
+        // Lifted again, as each way it scrolls may say so, it still goes on.
+        f.let_go(t);
+        let mut steps = Vec::new();
+        let mut now = t;
+        while f.moving() {
+            now += 1.0 / 60.0;
+            let (window, by) = f.step(now).unwrap();
+            assert_eq!(window, 7);
+            steps.push(by.y);
+        }
+        // Each step shorter than the one before, from as far as a frame of
+        // the fingers went, less what it slowed by, to nearly nothing.
+        assert!(steps[0] < -9.0 && steps[0] > -10.0, "{steps:?}");
+        assert!(steps.windows(2).all(|s| s[0] < s[1] && s[1] < 0.0), "{steps:?}");
+        assert!(*steps.last().unwrap() > -FLING_ENDS / 60.0 * 1.1);
+        // In all, as far as its speed goes in the time it takes to die down.
+        let all: f32 = steps.iter().sum();
+        assert!((all + 600.0 * FLING_TIME).abs() < FLING_ENDS * FLING_TIME + 0.1, "{all}");
+        assert!(f.step(now + 1.0).is_none());
+    }
+
+    #[test]
+    fn a_window_let_go_still_or_slowly_stays() {
+        let mut f = Fling::default();
+        // The fingers rested before they lifted.
+        f.scrolled(7, Vec2::new(0.0, -10.0), 0.0);
+        f.scrolled(7, Vec2::new(0.0, -10.0), 0.016);
+        f.let_go(0.5);
+        assert!(!f.moving());
+        // Too slow to throw it.
+        f.scrolled(7, Vec2::new(0.0, -1.0), 1.0);
+        f.scrolled(7, Vec2::new(0.0, -1.0), 1.016);
+        f.let_go(1.02);
+        assert!(!f.moving());
+        // Scrolled again, or stopped, it no longer goes on, and what was
+        // scrolled in another window is not this one's speed.
+        f.scrolled(7, Vec2::new(0.0, -10.0), 2.0);
+        f.scrolled(7, Vec2::new(0.0, -10.0), 2.016);
+        f.let_go(2.016);
+        assert!(f.moving());
+        f.scrolled(8, Vec2::new(0.0, -0.1), 2.032);
+        assert!(!f.moving());
+        f.let_go(2.032);
+        assert!(!f.moving());
+        f.scrolled(8, Vec2::new(50.0, 0.0), 3.0);
+        f.let_go(3.0);
+        assert!(f.moving());
+        f.stop();
+        assert!(!f.moving() && f.step(3.1).is_none());
+    }
 
     #[test]
     fn shakes_die_down_and_end() {

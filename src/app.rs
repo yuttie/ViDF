@@ -20,7 +20,7 @@ use crate::help::{self, Row};
 use crate::geom::{Rect, Vec2};
 use crate::view::View;
 use crate::multiply::{self, Highlights};
-use crate::view::{Blink, CursorTrail, Drawn, Glide, PageGlide, Shake};
+use crate::view::{Blink, CursorTrail, Drawn, Fling, Glide, PageGlide, Shake};
 use crate::canvas::Item;
 use crate::worker::{self, ClipKey, Request, Response, Waker, Worker};
 
@@ -142,6 +142,8 @@ struct Viewer {
     /// canvas rather than drawing; ids stay as keys close windows and
     /// number the rest anew.
     held: Option<(u64, egui::PointerButton, Option<Pos2>)>,
+    /// What a window scrolled on a touchpad does as it is let go.
+    fling: Fling,
     blink: Blink,
     shake: Shake,
     /// The editor's `refused` as last shaken for.
@@ -225,6 +227,7 @@ fn open(
                 drawn_current: 0,
                 areas: Vec::new(),
                 held: None,
+                fling: Fling::default(),
                 blink: Blink::default(),
                 shake: Shake::default(),
                 refused: 0,
@@ -811,6 +814,9 @@ impl Viewer {
 
     fn press(&mut self, ctx: &egui::Context, k: Key) {
         self.blink.reset(ctx.input(|i| i.time));
+        // A key may move the window that goes on, which would go on from
+        // there.
+        self.fling.stop();
         let fx = self.ed.key(k);
         self.apply(ctx, fx);
     }
@@ -914,7 +920,10 @@ impl Viewer {
 
     /// Feeds the pointer to the windows. The wheel, or two fingers on a
     /// touchpad, scrolls the one it is over, smoothly, or zooms it with
-    /// Ctrl, as a pinch does, about where the pointer is. On one showing
+    /// Ctrl, as a pinch does, about where the pointer is. Let go of by
+    /// the fingers as they scroll it, it goes on, ever slower, until it
+    /// is scrolled or zoomed again, a button or a key is pressed, or it
+    /// can go no further. On one showing
     /// the pages, the primary button makes it current and puts the cursor
     /// where it is pressed. On one showing the canvas, the primary button
     /// draws, or moves what it is pressed on with Ctrl, the secondary one
@@ -926,10 +935,16 @@ impl Viewer {
         if !self.opened {
             return;
         }
-        let (events, hover) = ctx.input(|i| (i.events.clone(), i.pointer.latest_pos()));
+        let (events, hover, now) = ctx.input(|i| (i.events.clone(), i.pointer.latest_pos(), i.time));
         let mut at = hover;
         let help = self.ed.help_shown();
+        if help {
+            self.fling.stop();
+        }
         for ev in events {
+            if matches!(ev, Event::PointerButton { pressed: true, .. } | Event::Zoom(_)) {
+                self.fling.stop();
+            }
             match ev {
                 Event::PointerButton { pos, button, pressed: true, modifiers } if self.held.is_none() && !help => {
                     let Some(i) = self.window_at(pos) else { continue };
@@ -982,19 +997,32 @@ impl Viewer {
                 // Nor is the button let go seen once the pointer leaves.
                 Event::PointerGone | Event::WindowFocused(false) => self.let_go(),
                 Event::MouseWheel { .. } | Event::Zoom(_) if help => {}
-                Event::MouseWheel { unit, delta, modifiers, .. } => {
+                Event::MouseWheel { unit, delta, modifiers, phase, source } => {
+                    // Fingers, but where what they let go of is made to go
+                    // on already, and scrolling rather than zooming.
+                    let fingers = unit == egui::MouseWheelUnit::Point && source != egui::MouseWheelSource::Momentum;
+                    let fingers = fingers && !modifiers.ctrl;
+                    if delta == egui::Vec2::ZERO {
+                        if fingers && phase == egui::TouchPhase::End {
+                            self.fling.let_go(now);
+                        }
+                        continue;
+                    }
                     let Some((i, pos)) = at.and_then(|p| Some((self.window_at(p)?, p))) else { continue };
                     let by = match unit {
                         egui::MouseWheelUnit::Point => delta * TOUCHPAD_SCROLL,
                         egui::MouseWheelUnit::Line => delta * WHEEL_LINE,
                         egui::MouseWheelUnit::Page => delta * self.area(i).map_or(0.0, |a| a.height()),
                     };
+                    let by = Vec2::new(by.x, by.y);
+                    match fingers {
+                        true => self.fling.scrolled(self.ed.window_id(i), by, now),
+                        false => self.fling.stop(),
+                    }
                     if modifiers.ctrl {
                         self.zoom_at(i, (by.y / WHEEL_ZOOM).exp(), pos);
-                    } else if self.ed.window_on_canvas(i) {
-                        self.ed.pan_canvas(i, Vec2::new(by.x, by.y));
                     } else {
-                        self.ed.pan_pages(i, Vec2::new(by.x, by.y));
+                        self.pan(i, by);
                     }
                 }
                 Event::Zoom(factor) => {
@@ -1005,6 +1033,32 @@ impl Viewer {
                 _ => {}
             }
         }
+        if let Some((id, by)) = self.fling.step(now) {
+            // Until the window is gone, or what it shows is as far as it
+            // goes, as pages at their end.
+            let window = (0..self.ed.window_count()).find(|&i| self.ed.window_id(i) == id);
+            if !window.is_some_and(|i| self.pan(i, by) || by == Vec2::ZERO) {
+                self.fling.stop();
+            }
+        }
+        if self.fling.moving() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// Scrolls what window `i` shows by `by` logical pixels, as it is
+    /// dragged, and says whether that moved it.
+    fn pan(&mut self, i: usize, by: Vec2) -> bool {
+        let center = |v: &Viewer| match v.ed.window_on_canvas(i) {
+            true => v.ed.window_canvas_view(i).center,
+            false => v.ed.window_view(i).center,
+        };
+        let before = center(self);
+        match self.ed.window_on_canvas(i) {
+            true => self.ed.pan_canvas(i, by),
+            false => self.ed.pan_pages(i, by),
+        }
+        center(self) != before
     }
 
     /// Zooms what window `i` shows by `factor`, keeping what is under
@@ -1565,6 +1619,7 @@ mod tests {
             drawn_current: 0,
             areas: Vec::new(),
             held: None,
+            fling: Fling::default(),
             blink: Blink::default(),
             shake: Shake::default(),
             refused: 0,
@@ -2459,10 +2514,90 @@ mod tests {
 
     /// Runs the pointer of `v` over a frame of `events` on `ctx`.
     fn point(v: &mut Viewer, ctx: &egui::Context, events: Vec<Event>) {
+        point_at(v, ctx, None, events);
+    }
+
+    /// As `point`, at `time`, and says whether the frame asks for another
+    /// at once.
+    fn point_at(v: &mut Viewer, ctx: &egui::Context, time: Option<f64>, events: Vec<Event>) -> bool {
         let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0)));
-        let input = egui::RawInput { screen_rect, events, ..Default::default() };
+        let input = egui::RawInput { screen_rect, events, time, ..Default::default() };
         let mut out = ctx.run_ui(input, |ui| v.pointer(ui.ctx()));
         out.textures_delta.clear();
+        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay == std::time::Duration::ZERO
+    }
+
+    #[test]
+    fn pages_let_go_of_on_a_touchpad_go_on_until_stopped() {
+        let fingers = |y: f32, phase| Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, y),
+            phase,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let frame = |k: usize| Some(k as f64 / 60.0);
+        // Scrolled down for four frames, then let go: where it is then.
+        let thrown = |v: &mut Viewer, ctx: &egui::Context| {
+            point_at(v, ctx, frame(0), vec![Event::PointerMoved(Pos2::new(400.0, 300.0))]);
+            for k in 0..4 {
+                point_at(v, ctx, frame(k), vec![fingers(-4.0, egui::TouchPhase::Move)]);
+            }
+            assert!(point_at(v, ctx, frame(3), vec![fingers(0.0, egui::TouchPhase::End)]));
+            v.ed.view.center
+        };
+        // Whether it stays where it is from the frame after.
+        let rests = |v: &mut Viewer, ctx: &egui::Context| {
+            point_at(v, ctx, frame(5), Vec::new());
+            let at = v.ed.view.center;
+            point_at(v, ctx, frame(6), Vec::new());
+            point_at(v, ctx, frame(7), Vec::new());
+            v.ed.view.center == at && !v.fling.moving()
+        };
+        let (mut v, ctx) = (viewer_on_two_letters(), egui::Context::default());
+        let let_go = thrown(&mut v, &ctx);
+        // On down, less each frame, the viewer awake until it rests.
+        let mut steps = vec![let_go.y];
+        let mut k = 3;
+        loop {
+            k += 1;
+            let awake = point_at(&mut v, &ctx, frame(k), Vec::new());
+            steps.push(v.ed.view.center.y);
+            if !awake {
+                break;
+            }
+        }
+        // But for the frame egui draws after the last asked for.
+        let by: Vec<f32> = steps.windows(2).map(|s| s[1] - s[0]).filter(|&b| b != 0.0).collect();
+        assert!(by.len() > 10 && by.windows(2).all(|b| b[0] < b[1] && b[1] < 0.0), "{by:?}");
+        // What stops it: a button, a key, a pinch, the fingers again, the
+        // wheel, and the overview of keys.
+        let wheel = Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let press = button(400.0, 300.0, egui::PointerButton::Secondary, true);
+        for stop in [Some(press), Some(Event::Zoom(1.0)), Some(fingers(1.0, egui::TouchPhase::Move)), Some(wheel), None] {
+            let (mut v, ctx) = (viewer_on_two_letters(), egui::Context::default());
+            thrown(&mut v, &ctx);
+            match &stop {
+                Some(ev) => drop(point_at(&mut v, &ctx, frame(4), vec![ev.clone()])),
+                None => v.press(&ctx, Key::Char('l')),
+            }
+            assert!(rests(&mut v, &ctx), "{stop:?}");
+        }
+        let (mut v, ctx) = (viewer_on_two_letters(), egui::Context::default());
+        thrown(&mut v, &ctx);
+        keys_to(&mut v, ":help\n");
+        assert!(rests(&mut v, &ctx));
+        // At the end of the pages it goes no further.
+        let (mut v, ctx) = (viewer_on_two_letters(), egui::Context::default());
+        v.ed.view.scroll(Vec2::new(0.0, -1e6));
+        thrown(&mut v, &ctx);
+        assert!(rests(&mut v, &ctx));
     }
 
     fn button(x: f32, y: f32, button: egui::PointerButton, pressed: bool) -> Event {
