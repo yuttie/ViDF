@@ -441,6 +441,8 @@ pub struct Glide {
     shown: Option<(Vec2, f32, Vec2, f32, Vec2, u64)>,
     /// How the viewport was drawn as the shutter opened this frame.
     trail: Option<Drawn>,
+    /// Whether the next step goes all the way to the view.
+    keeps_up: bool,
 }
 
 impl Glide {
@@ -464,12 +466,13 @@ impl Glide {
                 let from = (off * ratio + (center * ratio - view.center)).clamp(-reach, reach);
                 let (off, scale) = (from * decay, from_scale.powf(decay));
                 let near = off.abs().max_element().max((scale - 1.0).abs() * view.size.max_element());
-                let landed = near < GLIDE_LANDS;
+                let landed = near < GLIDE_LANDS || self.keeps_up;
                 ((from, from_scale), if landed { Vec2::ZERO } else { off }, if landed { 1.0 } else { scale })
             }
             _ => ((Vec2::ZERO, 1.0), Vec2::ZERO, 1.0),
         };
         self.shown = Some((off, scale, view.center, view.zoom, view.size, view.layouts));
+        self.keeps_up = false;
         let drawn = Drawn { center: view.center + off, scale };
         let from = Drawn { center: view.center + from.0, scale: from.1 };
         self.trail = Some(drawn).filter(|&d| d != from).map(|d| d.lerp(from, SHUTTER));
@@ -479,6 +482,12 @@ impl Glide {
     /// Lands at once where the view is, as on the first frame.
     pub fn land(&mut self) {
         *self = Glide::default();
+    }
+
+    /// Goes all the way to the view on the next step, blurred on the way
+    /// as a glide is, so that what the fingers scroll is not behind them.
+    pub fn keep_up(&mut self) {
+        self.keeps_up = true;
     }
 
     /// How the viewport last drawn was drawn as the shutter opened, from
@@ -1255,6 +1264,25 @@ mod tests {
             g.step(&v, 0.016);
         }
         assert!(!g.moving(&v));
+    }
+
+    #[test]
+    fn glide_keeping_up_is_on_the_view_at_once_and_blurred() {
+        let mut v = view();
+        let mut g = Glide::default();
+        let start = g.step(&v, 0.016);
+        v.scroll(Vec2::new(0.0, -60.0));
+        g.keep_up();
+        let drawn = g.step(&v, 0.016);
+        assert_eq!(drawn, Drawn::still(v.center));
+        // Half of the way back, as the shutter is open.
+        assert_eq!(g.trail(drawn), drawn.lerp(start, SHUTTER));
+        assert!(g.moving(&v));
+        // Only that step: the next glides again.
+        let drawn = g.step(&v, 0.016);
+        assert_eq!((drawn, g.trail(drawn), g.moving(&v)), (Drawn::still(v.center), drawn, false));
+        v.scroll(Vec2::new(0.0, -60.0));
+        assert_ne!(g.step(&v, 0.016), Drawn::still(v.center));
     }
 
     #[test]

@@ -1040,7 +1040,7 @@ impl Viewer {
                     }
                     // Under the fingers, it goes with them.
                     if fingers {
-                        self.land(i);
+                        self.keep_up(i);
                     }
                 }
                 Event::Zoom(factor) => {
@@ -1060,7 +1060,7 @@ impl Viewer {
             }
             // As it went with the fingers.
             if let Some(i) = window {
-                self.land(i);
+                self.keep_up(i);
             }
         }
         if self.fling.moving() {
@@ -1104,6 +1104,15 @@ impl Viewer {
         let (id, on_canvas) = (self.ed.window_id(i), self.ed.window_on_canvas(i));
         if let Some(pane) = self.panes.iter_mut().find(|p| p.id == id) {
             if on_canvas { pane.canvas_glide.land() } else { pane.glide.land() }
+        }
+    }
+
+    /// Shows what window `i` shows where the fingers scrolled it on the
+    /// next frame, blurred on the way there, rather than glide behind them.
+    fn keep_up(&mut self, i: usize) {
+        let (id, on_canvas) = (self.ed.window_id(i), self.ed.window_on_canvas(i));
+        if let Some(pane) = self.panes.iter_mut().find(|p| p.id == id) {
+            if on_canvas { pane.canvas_glide.keep_up() } else { pane.glide.keep_up() }
         }
     }
 
