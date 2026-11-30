@@ -572,23 +572,30 @@ impl Editor {
         if self.mode != before.1 {
             self.preedit.clear();
         }
-        // A selection is of text that reads on, not across a hidden page.
-        if self.selecting().is_some() {
-            let (a, b) = self.selection();
-            if self.text.hidden_between(a, b) {
-                self.cursor = before.0;
-                self.message = "a page between is hidden".into();
-                self.view.center = center;
-                self.view.scroll(Vec2::ZERO);
-                self.refused += 1;
-            }
-        }
+        self.keep_selection_reading_on(before.0, center);
         // Once for the key, as when each of `3]a` finds no annotation.
         self.refused = self.refused.min(refused + 1);
         if (self.cursor, self.mode, self.view.zoom, self.on_canvas, self.canvas_cursor, self.canvas_view.zoom) != before {
             self.changed();
         }
         fx
+    }
+
+    /// Puts the cursor back at `cursor` and the view at `center`, refused,
+    /// if the selection has come to reach across a hidden page: it is of
+    /// text that reads on.
+    fn keep_selection_reading_on(&mut self, cursor: Pos, center: Vec2) {
+        if self.selecting().is_none() {
+            return;
+        }
+        let (a, b) = self.selection();
+        if self.text.hidden_between(a, b) {
+            self.cursor = cursor;
+            self.message = "a page between is hidden".into();
+            self.view.center = center;
+            self.view.scroll(Vec2::ZERO);
+            self.refused += 1;
+        }
     }
 
     fn cursor_x(&self) -> f32 {
@@ -1340,6 +1347,37 @@ impl Editor {
         }
         self.changed();
         true
+    }
+
+    /// Scrolls window `i`'s pages by `by` logical pixels, as the content
+    /// is dragged, as the wheel does, without going to the window, as in
+    /// Vim. The cursor is kept on screen, as ^E and ^Y keep it.
+    pub fn pan_pages(&mut self, i: usize, by: Vec2) {
+        let (cursor, center) = (self.cursor, self.view.center);
+        let keep = self.keeps_text_cursor_on_screen(i);
+        let jumping = i == self.current && self.mode == Mode::Jump;
+        self.with_window(i, |e| {
+            e.view.scroll(Vec2::new(-by.x, by.y));
+            if keep {
+                e.keep_cursor_on_screen();
+            }
+            // Matches labelled may have gone off screen, or others come on.
+            if jumping {
+                e.label_matches();
+            }
+            e.changed();
+        });
+        if i == self.current {
+            self.keep_selection_reading_on(cursor, center);
+        }
+    }
+
+    /// Whether window `i`'s cursor is kept on screen as the pointer moves
+    /// its pages: not while a note or an area to clip is placed or a note
+    /// written, by where the cursor was, nor while a search is typed,
+    /// which left shows the view as it was.
+    fn keeps_text_cursor_on_screen(&self, i: usize) -> bool {
+        i != self.current || !matches!(self.mode, Mode::Place | Mode::Insert | Mode::Clip | Mode::Search { .. })
     }
 
     fn zoom(&mut self, factor: f32) {
@@ -5042,5 +5080,73 @@ mod tests {
         assert!(e.click(pages, at));
         assert_eq!((e.mode, e.current_window(), e.cursor.idx), (Mode::Normal, pages, 11));
         assert_eq!(e.canvas[0].bounds().min, Vec2::new(crate::canvas::CELL.x, 0.0));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_pages_of_any_window_and_keeps_its_cursor_on_screen() {
+        let lines = [("aaa", 50.0, 100.0), ("bbb", 50.0, 200.0), ("ccc", 50.0, 300.0), ("ddd", 50.0, 400.0)];
+        let mut e = editor_with(&lines);
+        let center = e.view.center;
+        // The content goes up as it is dragged up, and the cursor, left
+        // off the top, onto the first line still on screen.
+        e.pan_pages(0, Vec2::new(0.0, -150.0));
+        assert_eq!((e.view.center, e.cursor), (center - Vec2::new(0.0, 150.0), Pos { page: 0, idx: 3 }));
+        // On screen, it stays where it is.
+        e.pan_pages(0, Vec2::new(0.0, 150.0));
+        assert_eq!((e.view.center, e.cursor), (center, Pos { page: 0, idx: 3 }));
+        // In a window not current, which it does not go to.
+        keys(&mut e, "gg:sp\n");
+        let (other, center) = (1 - e.current_window(), e.view.center);
+        e.pan_pages(other, Vec2::new(0.0, -150.0));
+        assert_eq!((e.window_view(other).center, e.windows[other].cursor.idx), (center - Vec2::new(0.0, 150.0), 3));
+        assert_eq!((e.current_window(), e.view.center, e.cursor.idx), (1 - other, center, 0));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_pages_whatever_keys_are_taken_for() {
+        let lines = [("aaa", 50.0, 100.0), ("bbb", 50.0, 200.0), ("ccc", 50.0, 300.0), ("ddd", 50.0, 400.0)];
+        let down = Vec2::new(0.0, -150.0);
+        // A selection reaches on to where the cursor is kept on screen.
+        let mut e = editor_with(&lines);
+        keys(&mut e, "v");
+        e.pan_pages(0, down);
+        assert_eq!((e.mode, e.selection()), (Mode::Visual { line: false }, (Pos { page: 0, idx: 0 }, Pos { page: 0, idx: 3 })));
+        // A note being placed stays by its text, which the cursor is on
+        // again once it is written or dropped.
+        let mut e = editor_with(&lines);
+        let center = e.view.center;
+        keys(&mut e, "i");
+        e.pan_pages(0, down);
+        assert_eq!((e.view.center, e.cursor.idx), (center + down, 0));
+        // A search typed shows the view as it was once left, the cursor
+        // where it was.
+        let mut e = editor_with(&lines);
+        keys(&mut e, "/c");
+        e.pan_pages(0, down);
+        assert_eq!((e.view.center, e.cursor.idx), (center + down, 0));
+        keys(&mut e, "\x1b");
+        assert_eq!((e.view.center, e.cursor.idx), (center, 0));
+        // A jump labels the matches now on screen.
+        let mut e = editor_with(&lines);
+        keys(&mut e, "sb");
+        assert_eq!(e.jump.targets.len(), 3);
+        e.pan_pages(0, Vec2::new(0.0, -250.0));
+        assert!(e.jump.targets.is_empty());
+    }
+
+    #[test]
+    fn the_wheel_keeps_a_selection_from_reaching_across_a_hidden_page() {
+        let mut e = editor_pages(&[true, true, true, true]);
+        keys(&mut e, ":layout 1 3-4\nggv");
+        let before = (e.cursor, e.view.center, e.refused);
+        // Sideways, to where the text of the first page is off screen and
+        // that of the third, beside it, on it: the second is left out.
+        e.pan_pages(0, Vec2::new(-700.0, 0.0));
+        assert_eq!((e.cursor, e.view.center, e.refused), (before.0, before.1, before.2 + 1));
+        assert_eq!(e.message, "a page between is hidden");
+        // With no selection the cursor goes there.
+        keys(&mut e, "\x1b");
+        e.pan_pages(0, Vec2::new(-700.0, 0.0));
+        assert_eq!((e.cursor.page, e.view.center), (2, before.1 + Vec2::new(700.0, 0.0)));
     }
 }
