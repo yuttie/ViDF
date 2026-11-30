@@ -749,11 +749,12 @@ pub struct Fling {
     /// once that is told.
     gone: Vec2,
     ways: Option<Vec2>,
-    /// When the fingers last went, and how far they went of late and in
-    /// how long, in logical pixels and seconds, each frame counting for
-    /// half as much every sixtieth of a second after it: their speed is
-    /// the one over the other.
-    pace: Option<(f64, f32, f32)>,
+    /// When the fingers last went, and how long the frame they went in
+    /// took, in seconds, as told from when they went before it; and how
+    /// far they went of late and in how long, in logical pixels and
+    /// seconds, each frame counting for half as much every sixtieth of a
+    /// second after it: their speed is the one over the other.
+    pace: Option<(f64, f32, f32, f32)>,
 }
 
 impl Fling {
@@ -767,21 +768,29 @@ impl Fling {
     pub fn gain(&mut self, by: Vec2, now: f64) -> f32 {
         // As in a frame of 60 a second as they come down, and since the
         // frame before from then on.
-        let (far, long) = match self.pace.filter(|p| now - p.0 <= FLING_SAMPLE) {
+        let (frame, far, long) = match self.pace {
             Some((last, ..)) if now <= last => return self.gain_at(),
-            Some((last, far, long)) => {
+            Some((last, _, far, long)) if now - last <= FLING_SAMPLE => {
                 let dt = (now - last) as f32;
                 let kept = 0.5f32.powf(dt * 60.0);
-                (far * kept + by.length(), long * kept + dt)
+                (dt, far * kept + by.length(), long * kept + dt)
             }
-            None => (by.length(), 1.0 / 60.0),
+            // After a frame that long, which stalled as they went, or as
+            // they rested, no faster than they went since, rather than
+            // all that in a frame of 60 a second; as sure of that as of
+            // such a frame.
+            Some((last, ..)) => {
+                let dt = (now - last) as f32;
+                (dt, by.length() / dt / 60.0, 1.0 / 60.0)
+            }
+            None => (1.0 / 60.0, by.length(), 1.0 / 60.0),
         };
-        self.pace = Some((now, far, long));
+        self.pace = Some((now, frame, far, long));
         self.gain_at()
     }
 
     fn gain_at(&self) -> f32 {
-        let speed = self.pace.map_or(0.0, |p| p.1 / p.2);
+        let speed = self.pace.map_or(0.0, |p| p.2 / p.3);
         (speed / GAIN_FROM).powf(GAIN_POWER).clamp(1.0, GAIN_MOST)
     }
 
@@ -816,15 +825,17 @@ impl Fling {
     /// scrolled it at of late, if at any to speak of.
     pub fn let_go(&mut self, now: f64) {
         let mut scrolled = std::mem::take(&mut self.scrolled);
+        let frame = self.pace.map_or(1.0 / 60.0, |p| p.1);
         (self.gone, self.ways, self.pace) = (Vec2::ZERO, None, None);
         scrolled.retain(|s| now - s.0 <= FLING_SAMPLE);
         let (Some(first), Some(last)) = (scrolled.first(), scrolled.last()) else { return };
         let span = (last.0 - first.0) as f32;
         // How far it went after the first time, over the time that took;
-        // all at one time, as in a frame of 60 a second.
+        // all at one time, over the frame the fingers last went in, as
+        // long as the gain was told it took, or one of 60 a second.
         let speed = match span > 0.0 {
             true => scrolled.iter().filter(|s| s.0 > first.0).map(|s| s.1).sum::<Vec2>() / span,
-            false => scrolled.iter().map(|s| s.1).sum::<Vec2>() * 60.0,
+            false => scrolled.iter().map(|s| s.1).sum::<Vec2>() / frame,
         };
         if speed.length() >= FLING_STARTS {
             self.coast = Some((speed, now, now));
@@ -983,6 +994,34 @@ mod tests {
         for (scans, frames) in [(90.0, 60.0), (125.0, 60.0), (90.0, 144.0), (125.0, 144.0), (45.0, 60.0)] {
             let times = scrolled(scans, frames) / gain;
             assert!((times - 1.0).abs() < 0.05, "{scans} {frames}: {times}");
+        }
+    }
+
+    /// The speed a window let go of goes on at, in logical pixels a second.
+    fn thrown(f: &Fling) -> f32 {
+        f.coast.map_or(0.0, |c| c.0.length())
+    }
+
+    #[test]
+    fn a_long_frame_scrolls_as_fast_as_the_fingers_went() {
+        // 500 logical pixels a second down, at 60 frames a second, and on
+        // so in a frame that stalled for 0.15 s, lifted in it or not.
+        for lift in [false, true] {
+            let mut f = Fling::default();
+            let by = Vec2::new(0.0, -500.0 / 60.0);
+            let mut gain = 0.0;
+            for k in 0..12 {
+                gain = f.gain(by, k as f64 / 60.0);
+                f.scrolled(7, by * gain, k as f64 / 60.0);
+            }
+            let t = 11.0 / 60.0 + 0.15;
+            let long = f.gain(by * 0.15 * 60.0, t);
+            assert!((long / gain - 1.0).abs() < 0.05, "{gain} {long}");
+            f.scrolled(7, by * 0.15 * 60.0 * long, t);
+            if lift {
+                f.let_go(t);
+                assert!((thrown(&f) / (500.0 * gain) - 1.0).abs() < 0.05, "{gain} {}", thrown(&f));
+            }
         }
     }
 
