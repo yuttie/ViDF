@@ -748,9 +748,9 @@ pub struct Fling {
     /// The speed it was let go at, in logical pixels a second, when, and
     /// when it was last moved; none unless going on.
     coast: Option<(Vec2, f64, f64)>,
-    /// How far the fingers have gone since they came down, and the ways
-    /// they are kept to, 1 for each of across and down that they are,
-    /// once that is told.
+    /// How far the fingers have gone across and down since they came
+    /// down, either way, and the ways they are kept to, 1 for each of
+    /// across and down that they are, once that is told.
     gone: Vec2,
     ways: Option<Vec2>,
     /// When the fingers last went, and how long the frame they went in
@@ -807,8 +807,8 @@ impl Fling {
         if begins {
             (self.gone, self.ways) = (Vec2::ZERO, None);
         }
-        self.gone += by;
-        let gone = self.gone.abs();
+        self.gone += by.abs();
+        let gone = self.gone;
         if self.ways.is_none() && gone.length() >= WAY_TOLD {
             let ways = Vec2::new(f32::from(gone.x * WAY_SLOPE > gone.y), f32::from(gone.y * WAY_SLOPE > gone.x));
             self.ways = Some(ways);
@@ -1073,6 +1073,15 @@ mod tests {
         // Between the two, both ways.
         assert_eq!(f.kept(v(8.0, -8.0), true), v(8.0, -8.0));
         assert_eq!(f.kept(v(0.0, -80.0), false), v(0.0, -80.0));
+        // Down a little and back up, drifting a quarter as far across, up
+        // and down only: told by how far they went each way, rather than
+        // by how far they are from where they came down, which going back
+        // takes from down but not from across.
+        f.kept(v(0.5, -2.0), true);
+        for k in 1..12 {
+            f.kept(v(0.5, if k < 4 { -2.0 } else { 2.0 }), false);
+        }
+        assert_eq!(f.kept(v(0.5, 2.0), false), v(0.0, 2.0));
     }
 
     #[test]
