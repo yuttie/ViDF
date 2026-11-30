@@ -697,8 +697,15 @@ impl Blink {
     }
 }
 
-/// Seconds for what a touchpad let go of to lose all but 1/e of its speed.
-const FLING_TIME: f32 = 0.325;
+/// Seconds for what a touchpad let go of to lose all but 1/e of its
+/// speed: as UIKit slows what is scrolled, to 0.998 of it each
+/// millisecond.
+const FLING_TIME: f32 = 0.5;
+/// How far the fingers go before the way they scroll is told, in logical
+/// pixels, and how many times as far one way as the other keeps them to
+/// it.
+const WAY_TOLD: f32 = 10.0;
+const WAY_SLOPE: f32 = 2.0;
 /// Seconds of scrolling before the fingers lift that the speed is taken
 /// from; lifted after resting longer, they leave it still.
 const FLING_SAMPLE: f64 = 0.1;
@@ -719,9 +726,32 @@ pub struct Fling {
     /// The speed it was let go at, in logical pixels a second, when, and
     /// when it was last moved; none unless going on.
     coast: Option<(Vec2, f64, f64)>,
+    /// How far the fingers have gone since they came down, and the ways
+    /// they are kept to, 1 for each of across and down that they are,
+    /// once that is told.
+    gone: Vec2,
+    ways: Option<Vec2>,
 }
 
 impl Fling {
+    /// What of `by`, which the fingers went, scrolls: once they have gone
+    /// far enough to tell, only across or only down if at least twice as
+    /// far that way as the other, as macOS keeps a scroll down a page
+    /// from drifting sideways, until they lift; `begins` as they come
+    /// down.
+    pub fn kept(&mut self, by: Vec2, begins: bool) -> Vec2 {
+        if begins {
+            (self.gone, self.ways) = (Vec2::ZERO, None);
+        }
+        self.gone += by;
+        let gone = self.gone.abs();
+        if self.ways.is_none() && gone.length() >= WAY_TOLD {
+            let ways = Vec2::new(f32::from(gone.x * WAY_SLOPE > gone.y), f32::from(gone.y * WAY_SLOPE > gone.x));
+            self.ways = Some(ways);
+        }
+        by * self.ways.unwrap_or(Vec2::ONE)
+    }
+
     /// The fingers scrolled `window` by `by` at `now`, which ends what
     /// went on.
     pub fn scrolled(&mut self, window: u64, by: Vec2, now: f64) {
@@ -735,6 +765,7 @@ impl Fling {
     /// scrolled it at of late, if at any to speak of.
     pub fn let_go(&mut self, now: f64) {
         let mut scrolled = std::mem::take(&mut self.scrolled);
+        (self.gone, self.ways) = (Vec2::ZERO, None);
         scrolled.retain(|s| now - s.0 <= FLING_SAMPLE);
         let (Some(first), Some(last)) = (scrolled.first(), scrolled.last()) else { return };
         let span = (last.0 - first.0) as f32;
@@ -848,6 +879,24 @@ mod tests {
         let all: f32 = steps.iter().sum();
         assert!((all + 600.0 * FLING_TIME).abs() < FLING_ENDS * FLING_TIME + 0.1, "{all}");
         assert!(f.step(now + 1.0).is_none());
+    }
+
+    #[test]
+    fn fingers_going_mostly_one_way_scroll_only_that_way() {
+        let mut f = Fling::default();
+        let v = Vec2::new;
+        // Either way until they have gone far enough to tell, then down
+        // only, however they go on.
+        assert_eq!(f.kept(v(1.0, -4.0), true), v(1.0, -4.0));
+        assert_eq!(f.kept(v(1.0, -8.0), false), v(0.0, -8.0));
+        assert_eq!(f.kept(v(9.0, 0.0), false), v(0.0, 0.0));
+        // Until they lift, or come down again.
+        f.let_go(0.0);
+        assert_eq!(f.kept(v(12.0, 1.0), false), v(12.0, 0.0));
+        assert_eq!(f.kept(v(12.0, 1.0), true), v(12.0, 0.0));
+        // Between the two, both ways.
+        assert_eq!(f.kept(v(8.0, -8.0), true), v(8.0, -8.0));
+        assert_eq!(f.kept(v(0.0, -80.0), false), v(0.0, -80.0));
     }
 
     #[test]

@@ -920,7 +920,9 @@ impl Viewer {
 
     /// Feeds the pointer to the windows. The wheel, or two fingers on a
     /// touchpad, scrolls the one it is over, smoothly, or zooms it with
-    /// Ctrl, as a pinch does, about where the pointer is. Let go of by
+    /// Ctrl, as a pinch does, about where the pointer is. Under the
+    /// fingers it lands at once, as they move it, and only across or
+    /// down if they go mostly that way. Let go of by
     /// the fingers as they scroll it, it goes on, ever slower, until it
     /// is scrolled or zoomed again, a button or a key is pressed, or it
     /// can go no further. On one showing
@@ -1014,15 +1016,21 @@ impl Viewer {
                         egui::MouseWheelUnit::Line => delta * WHEEL_LINE,
                         egui::MouseWheelUnit::Page => delta * self.area(i).map_or(0.0, |a| a.height()),
                     };
-                    let by = Vec2::new(by.x, by.y);
-                    match fingers {
-                        true => self.fling.scrolled(self.ed.window_id(i), by, now),
-                        false => self.fling.stop(),
+                    let mut by = Vec2::new(by.x, by.y);
+                    if fingers {
+                        by = self.fling.kept(by, phase == egui::TouchPhase::Start);
+                        self.fling.scrolled(self.ed.window_id(i), by, now);
+                    } else {
+                        self.fling.stop();
                     }
                     if modifiers.ctrl {
                         self.zoom_at(i, (by.y / WHEEL_ZOOM).exp(), pos);
                     } else {
                         self.pan(i, by);
+                    }
+                    // Under the fingers, it goes with them.
+                    if fingers {
+                        self.land(i);
                     }
                 }
                 Event::Zoom(factor) => {
@@ -1039,6 +1047,10 @@ impl Viewer {
             let window = (0..self.ed.window_count()).find(|&i| self.ed.window_id(i) == id);
             if !window.is_some_and(|i| self.pan(i, by) || by == Vec2::ZERO) {
                 self.fling.stop();
+            }
+            // As it went with the fingers.
+            if let Some(i) = window {
+                self.land(i);
             }
         }
         if self.fling.moving() {
@@ -2930,12 +2942,13 @@ mod tests {
         assert_eq!(v.ed.current_window(), current);
         // Two fingers on a touchpad, by half as far again as they go,
         // also sideways, where the pointer was last seen.
-        point(&mut v, &ctx, vec![wheel(egui::MouseWheelUnit::Point, -8.0, 4.0)]);
-        assert_eq!(centers(&v), [here, there + Vec2::new(8.0, 4.0) * TOUCHPAD_SCROLL - Vec2::new(0.0, WHEEL_LINE)]);
-        // Smoothly, as keys scroll them.
-        let pane = &mut v.panes[other];
+        v.panes[other].glide.step(v.ed.window_view(other), 0.016);
+        point(&mut v, &ctx, vec![wheel(egui::MouseWheelUnit::Point, -8.0, 6.0)]);
+        assert_eq!(centers(&v), [here, there + Vec2::new(8.0, 6.0) * TOUCHPAD_SCROLL - Vec2::new(0.0, WHEEL_LINE)]);
+        // There at once, under the fingers.
         let view = v.ed.window_view(other);
-        pane.glide.step(view, 0.016);
+        assert_eq!(v.panes[other].glide.step(view, 0.016), Drawn::still(view.center));
+        // The wheel smoothly, as keys scroll them.
         point(&mut v, &ctx, vec![wheel(egui::MouseWheelUnit::Line, 0.0, -3.0)]);
         let view = v.ed.window_view(other);
         assert_ne!(v.panes[other].glide.step(view, 0.016), Drawn::still(view.center));
