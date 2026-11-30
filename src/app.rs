@@ -2872,11 +2872,22 @@ mod e2e {
 
     use super::*;
 
-    /// A key, or the pointer pressed with a tool and dragged through
-    /// points on the screen, in logical pixels.
+    /// A key, or what the pointer does at points on the screen, in
+    /// logical pixels: pressed with a tool and dragged through them on
+    /// the canvas, clicked on the pages, or scrolling them by as far.
     enum Step {
         Key(Key),
         Drag(Tool, Vec<Pos2>),
+        Click(Pos2),
+        Scroll(Pos2, egui::Vec2),
+    }
+
+    impl Step {
+        /// Whether it is of the pointer, which finds the windows where
+        /// they were drawn last.
+        fn pointer(&self) -> bool {
+            !matches!(self, Step::Key(_))
+        }
     }
 
     pub struct Script {
@@ -2890,6 +2901,8 @@ mod e2e {
     /// Keys in Vim's notation, and drags as `<Draw 10,20 30,40>`, or
     /// `Erase` or `Move` for the eraser or the hand; a drag through no
     /// point, or through what is not one, is refused rather than typed.
+    /// Also `<Click 10,20>` on the pages, and `<Scroll 10,20 0,-300>` to
+    /// drag them 300 up as the wheel does over the first point.
     fn parse(s: &str) -> Result<Vec<Step>, String> {
         let mut out = Vec::new();
         let mut rest = s;
@@ -2904,6 +2917,16 @@ mod e2e {
                         _ => None,
                     };
                     let point = |w: &str| w.split_once(',').and_then(|(x, y)| Some(Pos2::new(x.parse().ok()?, y.parse().ok()?)));
+                    if let Some(name @ ("Click" | "Scroll")) = rest[1..end].split(' ').next() {
+                        let points = words.map(point).collect::<Option<Vec<_>>>();
+                        out.push(match (name, points.as_deref()) {
+                            ("Click", Some(&[at])) => Step::Click(at),
+                            ("Scroll", Some(&[at, by])) => Step::Scroll(at, by.to_vec2()),
+                            _ => return Err(format!("not a {}: {}", name.to_lowercase(), &rest[..=end])),
+                        });
+                        rest = &rest[end + 1..];
+                        continue;
+                    }
                     if let Some(tool) = tool {
                         let points = words.map(point).collect::<Option<Vec<_>>>().filter(|p| !p.is_empty());
                         let Some(points) = points else { return Err(format!("not a drag: {}", &rest[..=end])) };
@@ -2978,11 +3001,11 @@ mod e2e {
             && !v.shake.moving();
         script.frames += 1;
         match script.stage {
-            // Keys up to a drag, and from it in a frame after, as it finds
-            // the windows where they were drawn last.
-            0 if settled || script.frames > 1 && matches!(script.keys.first(), Some(Step::Drag(..))) => {
+            // Keys up to a step of the pointer, and from it in a frame
+            // after, as it finds the windows where they were drawn last.
+            0 if settled || script.frames > 1 && script.keys.first().is_some_and(Step::pointer) => {
                 script.frames = 0;
-                let drag = script.keys.iter().skip(1).position(|s| matches!(s, Step::Drag(..)));
+                let drag = script.keys.iter().skip(1).position(Step::pointer);
                 let steps: Vec<Step> = script.keys.drain(..drag.map_or(script.keys.len(), |d| d + 1)).collect();
                 if script.keys.is_empty() {
                     script.stage = 1;
@@ -2997,6 +3020,19 @@ mod e2e {
                                     v.ed.drag(v.canvas_point(i, p).unwrap());
                                 }
                                 v.ed.release();
+                            }
+                        }
+                        Step::Click(at) => {
+                            let Some(i) = v.window_at(at) else { continue };
+                            if let Some(at) = v.pages_point(i, at) {
+                                v.ed.click(i, at);
+                            }
+                        }
+                        Step::Scroll(at, by) => {
+                            let Some(i) = v.window_at(at) else { continue };
+                            match v.ed.window_on_canvas(i) {
+                                true => v.ed.pan_canvas(i, Vec2::new(by.x, by.y)),
+                                false => v.ed.pan_pages(i, Vec2::new(by.x, by.y)),
                             }
                         }
                     }
@@ -3024,11 +3060,13 @@ mod e2e {
 
         #[test]
         fn drags_through_no_point_or_what_is_not_one_are_refused() {
-            for drag in ["<Draw>", "<Erase 10,20 x>", "<Move 1,2 3>"] {
+            for drag in ["<Draw>", "<Erase 10,20 x>", "<Move 1,2 3>", "<Click>", "<Click 1,2 3,4>", "<Scroll 1,2>", "<Scroll 1,2 x>"] {
                 assert!(parse(drag).is_err(), "{drag}");
             }
             let steps = parse("i<Esc><Move 1,2>").unwrap();
             assert!(matches!(&steps[..], [Step::Key(Key::Char('i')), Step::Key(Key::Esc), Step::Drag(Tool::Hand, p)] if p.len() == 1));
+            let steps = parse("<Click 1,2><Scroll 3,4 0,-5>").unwrap();
+            assert!(matches!(&steps[..], [Step::Click(p), Step::Scroll(q, by)] if (p.x, q.y, by.y) == (1.0, 4.0, -5.0)));
             // Nothing a drag or a key names is typed.
             assert_eq!(parse("<x>").unwrap().len(), 3);
         }
