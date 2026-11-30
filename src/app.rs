@@ -2956,7 +2956,7 @@ mod tests {
 
     /// A viewer as `viewer`, 800 by 600, on a page with the letters a and
     /// b on lines far apart, the cursor on a.
-    fn viewer_on_two_letters() -> Viewer {
+    pub(super) fn viewer_on_two_letters() -> Viewer {
         use crate::text::{Glyph, PageText, Quad};
         let mut v = viewer();
         let page = crate::pdf::PageInfo { size: Vec2::new(600.0, 800.0), origin: Vec2::ZERO };
@@ -2975,7 +2975,7 @@ mod tests {
 
     /// Where the middle of letter `idx` of the first page is on the
     /// screen, in window `i` of `v`.
-    fn letter_on_screen(v: &Viewer, i: usize, idx: usize) -> Pos2 {
+    pub(super) fn letter_on_screen(v: &Viewer, i: usize, idx: usize) -> Pos2 {
         let (area, view) = (v.area(i).unwrap(), v.ed.window_view(i));
         let quad = v.ed.text.glyph(crate::text::Pos { page: 0, idx }).unwrap().quad;
         let at = screen(area, Drawn::still(view.center))(view.to_world(0, quad.center()));
@@ -3256,8 +3256,8 @@ mod e2e {
         // Never blinks, so that a shot shows the cursor however long the
         // keys take to settle.
         v.blink.reset(ctx.input(|i| i.time));
-        let settled = v.opened
-            && v.ed.text.pages.iter().all(Option::is_some)
+        let loaded = v.opened && v.ed.text.pages.iter().all(Option::is_some);
+        let settled = loaded
             && v.panes.iter().all(|p| p.pages.iter().chain(p.clips.values()).all(|p| p.requested.is_none()))
             && v.panes.iter().enumerate().all(|(i, p)| {
                 let cursor = cursor.filter(|_| i == v.ed.current_window());
@@ -3270,10 +3270,14 @@ mod e2e {
             })
             && !v.shake.moving();
         script.frames += 1;
+        let pointer = script.keys.first().is_some_and(Step::pointer);
+        // A step of the pointer finds the windows where they were drawn
+        // last, and the text there, so none before both are.
+        let found = !pointer || loaded && !v.areas.is_empty();
         match script.stage {
             // Keys up to a step of the pointer, and from it in a frame
             // after, as it finds the windows where they were drawn last.
-            0 if settled || script.frames > 1 && script.keys.first().is_some_and(Step::pointer) => {
+            0 if found && (settled || pointer && script.frames > 1) => {
                 script.frames = 0;
                 let drag = script.keys.iter().skip(1).position(Step::pointer);
                 let steps: Vec<Step> = script.keys.drain(..drag.map_or(script.keys.len(), |d| d + 1)).collect();
@@ -3339,6 +3343,24 @@ mod e2e {
             assert!(matches!(&steps[..], [Step::Click(p), Step::Scroll(q, by)] if (p.x, q.y, by.y) == (1.0, 4.0, -5.0)));
             // Nothing a drag or a key names is typed.
             assert_eq!(parse("<x>").unwrap().len(), 3);
+        }
+
+        #[test]
+        fn a_step_of_the_pointer_first_waits_for_the_windows_to_be_drawn() {
+            let mut v = super::super::tests::viewer_on_two_letters();
+            let b = super::super::tests::letter_on_screen(&v, 0, 1);
+            let keys = parse(&format!("<Click {},{}>", b.x, b.y)).unwrap();
+            v.script = Some(Script { keys, shot: PathBuf::new(), frames: 0, stage: 0, done: Arc::default() });
+            // Frames before the document opens, and its windows are drawn.
+            let areas = std::mem::take(&mut v.areas);
+            v.opened = false;
+            let ctx = egui::Context::default();
+            for _ in 0..3 {
+                step(&mut v, &ctx);
+            }
+            (v.opened, v.areas) = (true, areas);
+            step(&mut v, &ctx);
+            assert_eq!(v.ed.cursor.idx, 1);
         }
     }
 }
