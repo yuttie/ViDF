@@ -701,6 +701,15 @@ impl Blink {
 /// speed: as UIKit slows what is scrolled, to 0.998 of it each
 /// millisecond.
 const FLING_TIME: f32 = 0.5;
+/// How many times as far as the fingers go a window scrolls, by how fast
+/// they go, as macOS scrolls it: just as far up to `GAIN_FROM` logical
+/// pixels a second, where a line is put by hand, and from there on by
+/// the power `GAIN_POWER` of how many times as fast, up to `GAIN_MOST`
+/// times, so that a flick crosses pages. libinput leaves two fingers as
+/// they go.
+const GAIN_FROM: f32 = 200.0;
+const GAIN_POWER: f32 = 0.7;
+const GAIN_MOST: f32 = 6.0;
 /// How far the fingers go before the way they scroll is told, in logical
 /// pixels, and how many times as far one way as the other keeps them to
 /// it.
@@ -731,9 +740,33 @@ pub struct Fling {
     /// once that is told.
     gone: Vec2,
     ways: Option<Vec2>,
+    /// When the fingers last went, and how fast, in logical pixels a
+    /// second, evened out over the frames before.
+    pace: Option<(f64, f32)>,
 }
 
 impl Fling {
+    /// How many times as far as the fingers went a window scrolls, as
+    /// they went `by` in all in the frame at `now`: more the faster they
+    /// go. Their speed is evened out from frame to frame, in which now
+    /// one and now two of their moves come.
+    pub fn gain(&mut self, by: Vec2, now: f64) -> f32 {
+        // As in a frame of 60 a second as they come down, and since the
+        // frame before from then on, never taken for less than one of 240.
+        let speed = match self.pace.filter(|p| now - p.0 <= FLING_SAMPLE) {
+            Some((last, _)) if now <= last => return self.gain_at(),
+            Some((last, speed)) => (speed + by.length() / ((now - last) as f32).max(1.0 / 240.0)) / 2.0,
+            None => by.length() * 60.0,
+        };
+        self.pace = Some((now, speed));
+        self.gain_at()
+    }
+
+    fn gain_at(&self) -> f32 {
+        let speed = self.pace.map_or(0.0, |p| p.1);
+        (speed / GAIN_FROM).powf(GAIN_POWER).clamp(1.0, GAIN_MOST)
+    }
+
     /// What of `by`, which the fingers went, scrolls: once they have gone
     /// far enough to tell, only across or only down if at least twice as
     /// far that way as the other, as macOS keeps a scroll down a page
@@ -765,7 +798,7 @@ impl Fling {
     /// scrolled it at of late, if at any to speak of.
     pub fn let_go(&mut self, now: f64) {
         let mut scrolled = std::mem::take(&mut self.scrolled);
-        (self.gone, self.ways) = (Vec2::ZERO, None);
+        (self.gone, self.ways, self.pace) = (Vec2::ZERO, None, None);
         scrolled.retain(|s| now - s.0 <= FLING_SAMPLE);
         let (Some(first), Some(last)) = (scrolled.first(), scrolled.last()) else { return };
         let span = (last.0 - first.0) as f32;
@@ -879,6 +912,28 @@ mod tests {
         let all: f32 = steps.iter().sum();
         assert!((all + 600.0 * FLING_TIME).abs() < FLING_ENDS * FLING_TIME + 0.1, "{all}");
         assert!(f.step(now + 1.0).is_none());
+    }
+
+    #[test]
+    fn fingers_scroll_further_the_faster_they_go() {
+        let mut f = Fling::default();
+        // At `speed` logical pixels a second for half a second, at 120
+        // frames a second: how many times as far it scrolls at the end.
+        let mut at = |speed: f32, from: f64| {
+            let gains: Vec<f32> = (0..60).map(|k| f.gain(Vec2::new(0.0, -speed / 120.0), from + k as f64 / 120.0)).collect();
+            gains[59]
+        };
+        // As far as they go while slow, as a line is put by hand.
+        assert_eq!((at(50.0, 0.0), at(GAIN_FROM, 10.0)), (1.0, 1.0));
+        // Further the faster, but less than in proportion, up to the most.
+        let (twice, eight) = (at(2.0 * GAIN_FROM, 20.0), at(8.0 * GAIN_FROM, 30.0));
+        assert!((twice - 2f32.powf(GAIN_POWER)).abs() < 1e-3 && twice < eight && eight < 8.0, "{twice} {eight}");
+        assert_eq!(at(1e6, 40.0), GAIN_MOST);
+        // A move again in the same frame goes as far as the one before,
+        // and the speed is told anew once the fingers have lifted.
+        assert_eq!(f.gain(Vec2::new(0.0, -1.0), 40.0 + 59.0 / 120.0), GAIN_MOST);
+        f.let_go(41.0);
+        assert_eq!(f.gain(Vec2::new(0.0, -1.0), 41.0), 1.0);
     }
 
     #[test]
