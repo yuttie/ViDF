@@ -954,11 +954,11 @@ impl Viewer {
         if help {
             self.fling.stop();
         }
-        // How far the fingers went on a touchpad in the frame, in all,
+        // How far the fingers scrolled on a touchpad in the frame, in all,
         // and so how many times as far it scrolls.
         let fingers = |ev: &Event| match ev {
-            Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, source, .. }
-                if *source != egui::MouseWheelSource::Momentum =>
+            Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, source, modifiers, .. }
+                if *source != egui::MouseWheelSource::Momentum && !modifiers.ctrl =>
             {
                 Vec2::new(delta.x, delta.y)
             }
@@ -1057,8 +1057,11 @@ impl Viewer {
                         continue;
                     }
                     let Some((i, pos)) = at.and_then(|p| Some((self.window_at(p)?, p))) else { continue };
+                    // Further the faster only as fingers scroll: with Ctrl
+                    // they zoom by as far as they go, however fast.
                     let by = match unit {
-                        egui::MouseWheelUnit::Point => delta * gain,
+                        egui::MouseWheelUnit::Point if fingers => delta * gain,
+                        egui::MouseWheelUnit::Point => delta,
                         egui::MouseWheelUnit::Line => delta * WHEEL_LINE,
                         egui::MouseWheelUnit::Page => delta * self.area(i).map_or(0.0, |a| a.height()),
                     };
@@ -2790,6 +2793,32 @@ mod tests {
         };
         let (drawn, view) = drawn_after(&mut v, vec![button(150.0, 130.0, egui::PointerButton::Middle, false), wheel]);
         assert_ne!(drawn, view);
+    }
+
+    #[test]
+    fn fingers_zoom_with_ctrl_by_as_far_as_they_go_however_fast() {
+        let fingers = |y: f32| Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, y),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        for mut v in [viewer_on_canvas(Vec::new()), viewer_on_two_letters()] {
+            let ctx = egui::Context::default();
+            let zoom = |v: &Viewer| match v.ed.window_on_canvas(0) {
+                true => v.ed.window_canvas_view(0).zoom,
+                false => v.ed.window_view(0).zoom,
+            };
+            point_at(&mut v, &ctx, Some(0.0), vec![Event::PointerMoved(Pos2::new(400.0, 300.0))]);
+            // 1800 logical pixels a second, as a line of the wheel zooms
+            // by 40 of them.
+            for k in 1..4 {
+                let before = zoom(&v);
+                point_at(&mut v, &ctx, Some(k as f64 / 60.0), vec![fingers(30.0)]);
+                assert!((zoom(&v) / before - (30.0 / WHEEL_ZOOM).exp()).abs() < 1e-4, "{}", zoom(&v) / before);
+            }
+        }
     }
 
     #[test]
