@@ -1100,6 +1100,12 @@ impl Viewer {
                         if fingers && phase == egui::TouchPhase::End {
                             self.fling.let_go(now);
                         }
+                        // Lifted, with Ctrl or without, they come down
+                        // again to zoom as fast as fingers do at first,
+                        // not as slowly as since they last went.
+                        if unit == egui::MouseWheelUnit::Point && phase == egui::TouchPhase::End {
+                            self.zoom_pace = Pace::default();
+                        }
                         continue;
                     }
                     let Some((i, pos)) = at.and_then(|p| Some((self.window_at(p)?, p))) else { continue };
@@ -2882,6 +2888,29 @@ mod tests {
             assert!((slow - 1.0).abs() < 1e-3 && (fast - 3.0).abs() < 0.05, "{slow} {fast}");
             assert!((most - ZOOM_GAIN.most).abs() < 1e-3, "{most}");
         }
+    }
+
+    #[test]
+    fn fingers_that_come_down_again_zoom_with_ctrl_as_the_first_time() {
+        let fingers = |y: f32, phase| Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, y),
+            phase,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        let mut v = viewer_on_two_letters();
+        let ctx = egui::Context::default();
+        point_at(&mut v, &ctx, Some(0.0), vec![Event::PointerMoved(Pos2::new(400.0, 300.0))]);
+        // By how much they zoom as they come down at `at`, and lift.
+        let mut zoomed = |at: f64| {
+            let before = v.ed.view.zoom;
+            point_at(&mut v, &ctx, Some(at), vec![fingers(10.0, egui::TouchPhase::Start)]);
+            point_at(&mut v, &ctx, Some(at + 1.0 / 60.0), vec![fingers(0.0, egui::TouchPhase::End)]);
+            v.ed.view.zoom / before
+        };
+        let (first, again) = (zoomed(1.0), zoomed(3.0));
+        assert!((first - again).abs() < 1e-5, "{first} {again}");
     }
 
     #[test]
