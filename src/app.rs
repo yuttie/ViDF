@@ -20,7 +20,7 @@ use crate::help::{self, Row};
 use crate::geom::{Rect, Vec2};
 use crate::view::View;
 use crate::multiply::{self, Highlights};
-use crate::view::{Blink, CursorTrail, Drawn, Fling, Glide, PageGlide, Shake};
+use crate::view::{Blink, CursorTrail, Drawn, Fling, Gain, Glide, Pace, PageGlide, Shake};
 use crate::canvas::Item;
 use crate::worker::{self, ClipKey, Request, Response, Waker, Worker};
 
@@ -41,6 +41,10 @@ const PINCH_ZOOM: f32 = 3.0;
 /// pages before it selects, in logical pixels, so that a click by a hand
 /// not quite still selects nothing.
 const DRAG_STARTS: f32 = 4.0;
+/// How many times as far as two fingers go on a touchpad with Ctrl a
+/// window zooms, by how fast they go, in logical pixels a second: as
+/// far as they go, it felt slow but for a fine change.
+const ZOOM_GAIN: Gain = Gain { from: 200.0, power: 1.0, most: 6.0 };
 const STATUS_FONT: f32 = 14.0;
 /// Largest rendered page side in pixels; bounds memory at high zoom.
 const MAX_TEXTURE: f32 = 6144.0;
@@ -151,6 +155,8 @@ struct Viewer {
     selecting: Option<(u64, Option<Pos2>)>,
     /// What a window scrolled on a touchpad does as it is let go.
     fling: Fling,
+    /// How fast two fingers with Ctrl zoom.
+    zoom_pace: Pace,
     blink: Blink,
     shake: Shake,
     /// The editor's `refused` as last shaken for.
@@ -236,6 +242,7 @@ fn open(
                 held: None,
                 selecting: None,
                 fling: Fling::default(),
+                zoom_pace: Pace::default(),
                 blink: Blink::default(),
                 shake: Shake::default(),
                 refused: 0,
@@ -966,6 +973,22 @@ impl Viewer {
         };
         let went: Vec2 = events.iter().map(fingers).sum();
         let gain = if went == Vec2::ZERO { 1.0 } else { self.fling.gain(went, now) };
+        // As for how far they went up or down with Ctrl, which zooms.
+        let mut zoomed = 0.0;
+        for ev in &events {
+            match ev {
+                Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, source, modifiers, .. }
+                    if *source != egui::MouseWheelSource::Momentum && modifiers.ctrl =>
+                {
+                    zoomed += delta.y
+                }
+                _ => {}
+            }
+        }
+        let zoom_gain = match zoomed == 0.0 {
+            true => 1.0,
+            false => ZOOM_GAIN.at(self.zoom_pace.went(zoomed.abs(), now, 1.0 / 60.0)),
+        };
         for ev in events {
             if matches!(ev, Event::PointerButton { pressed: true, .. } | Event::Zoom(_)) {
                 self.fling.stop();
@@ -1057,10 +1080,13 @@ impl Viewer {
                         continue;
                     }
                     let Some((i, pos)) = at.and_then(|p| Some((self.window_at(p)?, p))) else { continue };
-                    // Further the faster only as fingers scroll: with Ctrl
-                    // they zoom by as far as they go, however fast.
+                    // Further the faster, each by its own speed: fingers
+                    // that scroll, and fingers that zoom with Ctrl. Where what the fingers let go of
+                    // is made to go on already, it is also made to go
+                    // further the faster.
                     let by = match unit {
                         egui::MouseWheelUnit::Point if fingers => delta * gain,
+                        egui::MouseWheelUnit::Point if source != egui::MouseWheelSource::Momentum => delta * zoom_gain,
                         egui::MouseWheelUnit::Point => delta,
                         egui::MouseWheelUnit::Line => delta * WHEEL_LINE,
                         egui::MouseWheelUnit::Page => delta * self.area(i).map_or(0.0, |a| a.height()),
@@ -1692,6 +1718,7 @@ mod tests {
             held: None,
             selecting: None,
             fling: Fling::default(),
+            zoom_pace: Pace::default(),
             blink: Blink::default(),
             shake: Shake::default(),
             refused: 0,
@@ -2796,7 +2823,7 @@ mod tests {
     }
 
     #[test]
-    fn fingers_zoom_with_ctrl_by_as_far_as_they_go_however_fast() {
+    fn fingers_zoom_with_ctrl_further_the_faster_they_go() {
         let fingers = |y: f32| Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
             delta: egui::vec2(0.0, y),
@@ -2811,13 +2838,23 @@ mod tests {
                 false => v.ed.window_view(0).zoom,
             };
             point_at(&mut v, &ctx, Some(0.0), vec![Event::PointerMoved(Pos2::new(400.0, 300.0))]);
-            // 1800 logical pixels a second, as a line of the wheel zooms
-            // by 40 of them.
-            for k in 1..4 {
-                let before = zoom(&v);
-                point_at(&mut v, &ctx, Some(k as f64 / 60.0), vec![fingers(30.0)]);
-                assert!((zoom(&v) / before - (30.0 / WHEEL_ZOOM).exp()).abs() < 1e-4, "{}", zoom(&v) / before);
-            }
+            // How many times as far as the fingers went it zooms, once
+            // they go `speed` logical pixels a second, now in, now out, at
+            // 60 frames a second.
+            let mut gain = |speed: f32, from: f64| {
+                let mut gain = 0.0;
+                for k in 0..12 {
+                    let (before, y) = (zoom(&v), if k % 2 == 0 { speed / 60.0 } else { -speed / 60.0 });
+                    point_at(&mut v, &ctx, Some(from + k as f64 / 60.0), vec![fingers(y)]);
+                    gain = (zoom(&v) / before).ln() / (y / WHEEL_ZOOM);
+                }
+                gain
+            };
+            // As far as they go while slow, for a fine change, and by how
+            // many times as fast from there on, up to the most.
+            let (slow, fast, most) = (gain(ZOOM_GAIN.from / 2.0, 1.0), gain(ZOOM_GAIN.from * 3.0, 11.0), gain(ZOOM_GAIN.from * 12.0, 21.0));
+            assert!((slow - 1.0).abs() < 1e-3 && (fast - 3.0).abs() < 0.05, "{slow} {fast}");
+            assert!((most - ZOOM_GAIN.most).abs() < 1e-3, "{most}");
         }
     }
 
