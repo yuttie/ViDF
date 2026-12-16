@@ -736,6 +736,68 @@ const FLING_LIFT: f64 = 1.0 / 30.0;
 const FLING_STARTS: f32 = 100.0;
 const FLING_ENDS: f32 = 15.0;
 
+const FINGERS: Gain = Gain { from: GAIN_FROM, power: GAIN_POWER, most: GAIN_MOST };
+
+/// How many times as far as what scrolls or zooms a window went the
+/// window goes, by how fast it went: just as far up to the speed `from`,
+/// and from there on by the power `power` of how many times as fast, up
+/// to `most` times.
+pub struct Gain {
+    pub from: f32,
+    pub power: f32,
+    pub most: f32,
+}
+
+impl Gain {
+    pub fn at(&self, speed: f32) -> f32 {
+        (speed / self.from).powf(self.power).clamp(1.0, self.most)
+    }
+}
+
+/// How fast fingers or a wheel go: when they last went, and how long
+/// the frame they went in took, in seconds, as told from when they went
+/// before it; and how far they went of late and in how long, in seconds,
+/// each frame counting for half as much every sixtieth of a second after
+/// it: their speed is the one over the other. It is evened out so from
+/// frame to frame, in which now one and now two of their moves come, as
+/// how far they went over how long that took, rather than as the speeds
+/// of the frames, which come out faster than they went where moves come
+/// in some frames and not others, as at a frame rate above a touchpad's.
+#[derive(Default)]
+pub struct Pace(Option<(f64, f32, f32, f32)>);
+
+impl Pace {
+    /// Their speed a second as they went `far` in all in the frame at
+    /// `now`, taken to have gone so in `alone` seconds where they had
+    /// not gone before.
+    pub fn went(&mut self, far: f32, now: f64, alone: f32) -> f32 {
+        let (frame, far, long) = match self.0 {
+            Some((last, ..)) if now <= last => return self.speed(),
+            // Since the frame before.
+            Some((last, _, far_before, long)) if now - last <= FLING_SAMPLE => {
+                let dt = (now - last) as f32;
+                let kept = 0.5f32.powf(dt * 60.0);
+                (dt, far_before * kept + far, long * kept + dt)
+            }
+            // After a frame that long, which stalled as they went, or as
+            // they rested, no faster than they went since, rather than
+            // all that in a frame of 60 a second; as sure of that as of
+            // such a frame.
+            Some((last, ..)) => {
+                let dt = (now - last) as f32;
+                (dt, far / dt / 60.0, 1.0 / 60.0)
+            }
+            None => (alone, far, alone),
+        };
+        self.0 = Some((now, frame, far, long));
+        self.speed()
+    }
+
+    fn speed(&self) -> f32 {
+        self.0.map_or(0.0, |p| p.2 / p.3)
+    }
+}
+
 /// What a window scrolled by two fingers on a touchpad does as they
 /// lift: it goes on at the speed they left it at, which dies down, as
 /// what is thrown does, since on Wayland nothing else makes it so.
@@ -753,49 +815,16 @@ pub struct Fling {
     /// across and down that they are, once that is told.
     gone: Vec2,
     ways: Option<Vec2>,
-    /// When the fingers last went, and how long the frame they went in
-    /// took, in seconds, as told from when they went before it; and how
-    /// far they went of late and in how long, in logical pixels and
-    /// seconds, each frame counting for half as much every sixtieth of a
-    /// second after it: their speed is the one over the other.
-    pace: Option<(f64, f32, f32, f32)>,
+    /// How fast the fingers go.
+    pace: Pace,
 }
 
 impl Fling {
     /// How many times as far as the fingers went a window scrolls, as
     /// they went `by` in all in the frame at `now`: more the faster they
-    /// go. Their speed is evened out from frame to frame, in which now
-    /// one and now two of their moves come, as how far they went over
-    /// how long that took, rather than as the speeds of the frames, which
-    /// come out faster than the fingers went where moves come in some
-    /// frames and not others, as at a frame rate above the touchpad's.
+    /// go.
     pub fn gain(&mut self, by: Vec2, now: f64) -> f32 {
-        // As in a frame of 60 a second as they come down, and since the
-        // frame before from then on.
-        let (frame, far, long) = match self.pace {
-            Some((last, ..)) if now <= last => return self.gain_at(),
-            Some((last, _, far, long)) if now - last <= FLING_SAMPLE => {
-                let dt = (now - last) as f32;
-                let kept = 0.5f32.powf(dt * 60.0);
-                (dt, far * kept + by.length(), long * kept + dt)
-            }
-            // After a frame that long, which stalled as they went, or as
-            // they rested, no faster than they went since, rather than
-            // all that in a frame of 60 a second; as sure of that as of
-            // such a frame.
-            Some((last, ..)) => {
-                let dt = (now - last) as f32;
-                (dt, by.length() / dt / 60.0, 1.0 / 60.0)
-            }
-            None => (1.0 / 60.0, by.length(), 1.0 / 60.0),
-        };
-        self.pace = Some((now, frame, far, long));
-        self.gain_at()
-    }
-
-    fn gain_at(&self) -> f32 {
-        let speed = self.pace.map_or(0.0, |p| p.2 / p.3);
-        (speed / GAIN_FROM).powf(GAIN_POWER).clamp(1.0, GAIN_MOST)
+        FINGERS.at(self.pace.went(by.length(), now, 1.0 / 60.0))
     }
 
     /// What of `by`, which the fingers went, scrolls: once they have gone
@@ -829,8 +858,8 @@ impl Fling {
     /// scrolled it at of late, if at any to speak of.
     pub fn let_go(&mut self, now: f64) {
         let mut scrolled = std::mem::take(&mut self.scrolled);
-        let frame = self.pace.map_or(1.0 / 60.0, |p| p.1);
-        (self.gone, self.ways, self.pace) = (Vec2::ZERO, None, None);
+        let frame = self.pace.0.map_or(1.0 / 60.0, |p| p.1);
+        (self.gone, self.ways, self.pace) = (Vec2::ZERO, None, Pace::default());
         scrolled.retain(|s| now - s.0 <= FLING_SAMPLE);
         let (Some(first), Some(last)) = (scrolled.first(), scrolled.last()) else { return };
         let span = (last.0 - first.0) as f32;
