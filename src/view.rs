@@ -757,8 +757,8 @@ impl Gain {
 /// How fast fingers or a wheel go: when they last went, and how long
 /// the frame they went in took, in seconds, as told from when they went
 /// before it; and how far they went of late and in how long, in seconds,
-/// each frame counting for half as much every sixtieth of a second after
-/// it: their speed is the one over the other. It is evened out so from
+/// each frame counting for half as much every so long after it: their
+/// speed is the one over the other. It is evened out so from
 /// frame to frame, in which now one and now two of their moves come, as
 /// how far they went over how long that took, rather than as the speeds
 /// of the frames, which come out faster than they went where moves come
@@ -769,23 +769,25 @@ pub struct Pace(Option<(f64, f32, f32, f32)>);
 impl Pace {
     /// Their speed a second as they went `far` in all in the frame at
     /// `now`, taken to have gone so in `alone` seconds where they had
-    /// not gone before.
-    pub fn went(&mut self, far: f32, now: f64, alone: f32) -> f32 {
+    /// not gone before, a frame counting for half as much every `half`
+    /// seconds after it: the longer, the more evenly what comes less
+    /// often than frames is told, and the later a change of speed.
+    pub fn went(&mut self, far: f32, now: f64, alone: f32, half: f32) -> f32 {
         let (frame, far, long) = match self.0 {
             Some((last, ..)) if now <= last => return self.speed(),
             // Since the frame before.
             Some((last, _, far_before, long)) if now - last <= FLING_SAMPLE => {
                 let dt = (now - last) as f32;
-                let kept = 0.5f32.powf(dt * 60.0);
+                let kept = 0.5f32.powf(dt / half);
                 (dt, far_before * kept + far, long * kept + dt)
             }
             // After a frame that long, which stalled as they went, or as
             // they rested, no faster than they went since, rather than
-            // all that in a frame of 60 a second; as sure of that as of
-            // such a frame.
+            // all that in a frame; as sure of that as of what counts for
+            // half.
             Some((last, ..)) => {
                 let dt = (now - last) as f32;
-                (dt, far / dt / 60.0, 1.0 / 60.0)
+                (dt, far / dt * half, half)
             }
             None => (alone, far, alone),
         };
@@ -824,7 +826,7 @@ impl Fling {
     /// they went `by` in all in the frame at `now`: more the faster they
     /// go.
     pub fn gain(&mut self, by: Vec2, now: f64) -> f32 {
-        FINGERS.at(self.pace.went(by.length(), now, 1.0 / 60.0))
+        FINGERS.at(self.pace.went(by.length(), now, 1.0 / 60.0, 1.0 / 60.0))
     }
 
     /// What of `by`, which the fingers went, scrolls: once they have gone
@@ -1001,6 +1003,33 @@ mod tests {
         assert_eq!(f.gain(Vec2::new(0.0, -1.0), t), GAIN_MOST);
         f.let_go(t);
         assert_eq!(f.gain(Vec2::new(0.0, -1.0), t + 1.0 / 120.0), 1.0);
+    }
+
+    #[test]
+    fn a_wheel_is_told_to_turn_evenly_though_its_lines_come_in_frames() {
+        // Turned `lines` a second, seen in `frames` a second: the least
+        // and most of how fast it is told to turn, once under way, each
+        // frame counting for half as much every `half` seconds.
+        let told = |lines: f64, frames: f64, half: f32| {
+            let mut p = Pace::default();
+            let (mut least, mut most) = (f32::MAX, 0f32);
+            for k in 0..60 {
+                let now = (((1.0 + k as f64 / lines) * frames).ceil()) / frames;
+                let speed = p.went(1.0, now, 0.2, half);
+                if k >= 30 {
+                    (least, most) = (least.min(speed), most.max(speed));
+                }
+            }
+            (least, most)
+        };
+        for (lines, frames) in [(12.0, 60.0), (25.0, 60.0), (35.0, 60.0), (25.0, 144.0)] {
+            let (least, most) = told(lines, frames, 0.05);
+            let lines = lines as f32;
+            assert!(least > lines * 0.85 && most < lines * 1.15, "{lines} {frames}: {least} {most}");
+        }
+        // Over a frame, as fingers are, it is not.
+        let (least, most) = told(25.0, 60.0, 1.0 / 60.0);
+        assert!(least < 25.0 * 0.85 && most > 25.0 * 1.15, "{least} {most}");
     }
 
     #[test]

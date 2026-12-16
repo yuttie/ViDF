@@ -52,6 +52,12 @@ const WHEEL_GAIN: Gain = Gain { from: 10.0, power: 1.0, most: 6.0 };
 /// Seconds a line of the wheel is taken to have taken where none came
 /// before it, so that one alone scrolls a line.
 const WHEEL_ALONE: f32 = 0.2;
+/// Seconds after which a line of the wheel counts for half as much in
+/// how fast it turns: lines come every few frames, now one sooner and
+/// now one later, and told over a frame, as fingers are, a wheel turned
+/// 25 lines a second scrolled from 2.1 to 2.9 times as far a line at 60
+/// frames a second; so, from 2.3 to 2.7 times.
+const WHEEL_EVEN: f32 = 0.05;
 const STATUS_FONT: f32 = 14.0;
 /// Largest rendered page side in pixels; bounds memory at high zoom.
 const MAX_TEXTURE: f32 = 6144.0;
@@ -1000,11 +1006,11 @@ impl Viewer {
         }
         let zoom_gain = match zoomed == 0.0 {
             true => 1.0,
-            false => ZOOM_GAIN.at(self.zoom_pace.went(zoomed.abs(), now, 1.0 / 60.0)),
+            false => ZOOM_GAIN.at(self.zoom_pace.went(zoomed.abs(), now, 1.0 / 60.0, 1.0 / 60.0)),
         };
         let wheel_gain = match turned == egui::Vec2::ZERO {
             true => 1.0,
-            false => WHEEL_GAIN.at(self.wheel_pace.went(turned.length(), now, WHEEL_ALONE)),
+            false => WHEEL_GAIN.at(self.wheel_pace.went(turned.length(), now, WHEEL_ALONE, WHEEL_EVEN)),
         };
         for ev in events {
             if matches!(ev, Event::PointerButton { pressed: true, .. } | Event::Zoom(_)) {
@@ -2890,24 +2896,26 @@ mod tests {
         let mut v = viewer_on_two_letters();
         let ctx = egui::Context::default();
         point_at(&mut v, &ctx, Some(0.0), vec![Event::PointerMoved(Pos2::new(400.0, 300.0))]);
-        // How far a line scrolls, the wheel turned `lines` a second.
-        let mut line = |v: &mut Viewer, lines: f64, from: f64| {
-            let mut went = 0.0;
-            for k in 0..3 {
-                let before = v.ed.view.center.y;
+        // How far each line scrolls, the wheel turned `lines` a second,
+        // from where the pages have as far to go.
+        let top = v.ed.view.center;
+        let mut lines = |v: &mut Viewer, lines: f64, from: f64| -> Vec<f32> {
+            let mut went = Vec::new();
+            for k in 0..10 {
+                v.ed.view.center = top;
                 point_at(v, &ctx, Some(from + k as f64 / lines), vec![wheel(false)]);
-                went = before - v.ed.view.center.y;
+                went.push(top.y - v.ed.view.center.y);
             }
             went
         };
         // A line as it is turned by hand, the first of them too, and
-        // by how many times as fast as that from there on.
-        let top = v.ed.view.center;
-        let slow = line(&mut v, 5.0, 1.0);
+        // by how many times as fast as that from there on, once it is
+        // told how fast.
+        let (slow, fast) = (lines(&mut v, 5.0, 1.0), lines(&mut v, 30.0, 11.0));
+        assert!(slow.iter().all(|l| (l - WHEEL_LINE).abs() < 1e-3), "{slow:?}");
+        assert!((fast[0] - WHEEL_LINE).abs() < 1e-3 && fast.windows(2).all(|l| l[0] < l[1]), "{fast:?}");
+        assert!((fast[9] / WHEEL_LINE - 30.0 / WHEEL_GAIN.from).abs() < 0.1, "{fast:?}");
         v.ed.view.center = top;
-        let fast = line(&mut v, 30.0, 11.0);
-        assert!((slow - WHEEL_LINE).abs() < 1e-3, "{slow}");
-        assert!((fast / WHEEL_LINE - 30.0 / WHEEL_GAIN.from).abs() < 0.3, "{fast}");
         // With Ctrl it zooms by as much however fast.
         let mut zoomed = Vec::new();
         for k in 0..6 {
