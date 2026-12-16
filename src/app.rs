@@ -1123,6 +1123,12 @@ impl Viewer {
                         egui::MouseWheelUnit::Page => delta * self.area(i).map_or(0.0, |a| a.height()),
                     };
                     let mut by = Vec2::new(by.x, by.y);
+                    // With Shift the wheel, which turns but up and down,
+                    // scrolls across; fingers go either way as it is. Not
+                    // where it comes as turned across already, as on macOS.
+                    if modifiers.shift && !modifiers.ctrl && unit != egui::MouseWheelUnit::Point && by.x == 0.0 {
+                        by = Vec2::new(by.y, 0.0);
+                    }
                     if fingers {
                         by = self.fling.kept(by, phase == egui::TouchPhase::Start);
                         self.fling.scrolled(self.ed.window_id(i), by, now);
@@ -2911,6 +2917,48 @@ mod tests {
         };
         let (first, again) = (zoomed(1.0), zoomed(3.0));
         assert!((first - again).abs() < 1e-5, "{first} {again}");
+    }
+
+    #[test]
+    fn the_wheel_scrolls_across_with_shift() {
+        let mut v = viewer_on_two_letters();
+        // Half as wide, so that the pages have somewhere to go across.
+        v.areas = vec![(v.ed.window_id(0), egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(400.0, 600.0)))];
+        v.ed.resize_window(0, Vec2::new(400.0, 600.0));
+        let ctx = egui::Context::default();
+        let wheel = |unit, modifiers| Event::MouseWheel {
+            unit,
+            delta: egui::vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers,
+        };
+        let (line, fingers) = (egui::MouseWheelUnit::Line, egui::MouseWheelUnit::Point);
+        let shift = egui::Modifiers::SHIFT;
+        point(&mut v, &ctx, vec![Event::PointerMoved(Pos2::new(200.0, 300.0))]);
+        // A line down goes as far to the right instead.
+        let before = v.ed.view.center;
+        point(&mut v, &ctx, vec![wheel(line, shift)]);
+        assert_eq!(v.ed.view.center, before + Vec2::new(WHEEL_LINE, 0.0));
+        // As one that comes as turned across already.
+        let across = Event::MouseWheel {
+            unit: line,
+            delta: egui::vec2(-1.0, 0.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: shift,
+        };
+        point(&mut v, &ctx, vec![across]);
+        let center = v.ed.view.center;
+        assert!(center.x > before.x + WHEEL_LINE && center.y == before.y, "{center:?}");
+        // Fingers go down as they do without, and with Ctrl the wheel
+        // zooms as it does without.
+        let before = v.ed.view.center;
+        point(&mut v, &ctx, vec![wheel(fingers, shift)]);
+        assert_eq!(v.ed.view.center, before - Vec2::new(0.0, 1.0));
+        let zoom = v.ed.view.zoom;
+        point(&mut v, &ctx, vec![wheel(line, shift | egui::Modifiers::CTRL)]);
+        assert!((v.ed.view.zoom / zoom - (-WHEEL_LINE / WHEEL_ZOOM).exp()).abs() < 1e-5);
     }
 
     #[test]

@@ -51,6 +51,7 @@ pub const SECTIONS: &[Section] = &[
             ("zz zt zb", "scroll the cursor to the middle, top, bottom"),
             ("zh zl", "scroll left, right; zH zL half a screen"),
             ("wheel", "scroll the window it is over; Ctrl zooms"),
+            ("Shift wheel", "scroll it left, right"),
             ("touchpad", "two fingers scroll; Ctrl or a pinch zooms"),
             ("+ -", "zoom in, out"),
             ("zw zp", "fit the page's width, the page; zW zP all"),
