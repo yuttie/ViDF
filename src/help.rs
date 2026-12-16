@@ -30,6 +30,7 @@ pub const SECTIONS: &[Section] = &[
             ("H M L", "top, middle, bottom of the screen"),
             ("s", "type letters, then the label shown to jump"),
             ("]a [a", "next, previous annotation"),
+            ("click", "to the text there, in the window clicked"),
         ],
     },
     Section {
@@ -49,6 +50,9 @@ pub const SECTIONS: &[Section] = &[
             ("^E ^Y", "three lines down, up"),
             ("zz zt zb", "scroll the cursor to the middle, top, bottom"),
             ("zh zl", "scroll left, right; zH zL half a screen"),
+            ("wheel", "scroll the window it is over; Ctrl zooms"),
+            ("Shift wheel", "scroll it left, right"),
+            ("touchpad", "two fingers scroll; Ctrl or a pinch zooms"),
             ("+ -", "zoom in, out"),
             ("zw zp", "fit the page's width, the page; zW zP all"),
         ],
@@ -66,6 +70,7 @@ pub const SECTIONS: &[Section] = &[
         title: "Annotating",
         keys: &[
             ("v V", "select characters, lines"),
+            ("drag", "select from the text clicked to the pointer"),
             ("i", "place a note and write it, or edit one here"),
             ("x dd", "delete the annotation at the cursor"),
             ("\"g cg", "green from now on, here; also y b r p o"),
@@ -105,8 +110,8 @@ pub const SECTIONS: &[Section] = &[
             ("m x cg", "move, delete, recolor what is at the cursor"),
             ("+ - Enter", "size what m moves, drop it there"),
             ("zp zP", "fit what is at the cursor; all of the canvas"),
-            ("mouse", "draw; right erases; middle, wheel pan"),
-            ("Ctrl mouse", "move what it is on; Ctrl wheel zooms"),
+            ("mouse", "draw; right erases; middle pans"),
+            ("Ctrl mouse", "move what it is on"),
         ],
     },
     Section {

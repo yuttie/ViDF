@@ -236,6 +236,9 @@ pub struct Editor {
     clip: Option<(usize, Rect)>,
     /// What the pointer is doing on the canvas.
     gesture: Option<canvas::Gesture>,
+    /// Whether the last click on the pages put the cursor on text there,
+    /// for the pointer dragged from it to select from it.
+    clicked_text: bool,
     /// What the input method composes for the command line or the note
     /// being written, shown after its text until it comes as keys or is
     /// dropped.
@@ -249,9 +252,9 @@ pub struct Editor {
     /// Whether the matches of the last search are shown; `:noh` and ^L
     /// hide them until the next search.
     matches_shown: bool,
-    /// Where the view was when the command line opened, to go back to
-    /// when a search typed there is not taken.
-    line_view: Vec2,
+    /// Where the view was when the command line opened, and its zoom,
+    /// to go back to when a search typed there is not taken.
+    line_view: (Vec2, f32),
     /// Where the search being typed is searched from: the cursor, until
     /// ^G or ^T move on.
     line_from: Pos,
@@ -534,7 +537,7 @@ impl Editor {
         let refused = self.refused;
         // Where the view was, or for a search being typed, where it was as
         // the search began.
-        let center = if matches!(self.mode, Mode::Search { .. }) { self.line_view } else { self.view.center };
+        let (center, zoom) = if matches!(self.mode, Mode::Search { .. }) { self.line_view } else { (self.view.center, self.view.zoom) };
         match self.mode {
             Mode::Normal if self.on_canvas => {
                 self.message.clear();
@@ -572,23 +575,30 @@ impl Editor {
         if self.mode != before.1 {
             self.preedit.clear();
         }
-        // A selection is of text that reads on, not across a hidden page.
-        if self.selecting().is_some() {
-            let (a, b) = self.selection();
-            if self.text.hidden_between(a, b) {
-                self.cursor = before.0;
-                self.message = "a page between is hidden".into();
-                self.view.center = center;
-                self.view.scroll(Vec2::ZERO);
-                self.refused += 1;
-            }
-        }
+        self.keep_selection_reading_on(before.0, center, zoom);
         // Once for the key, as when each of `3]a` finds no annotation.
         self.refused = self.refused.min(refused + 1);
         if (self.cursor, self.mode, self.view.zoom, self.on_canvas, self.canvas_cursor, self.canvas_view.zoom) != before {
             self.changed();
         }
         fx
+    }
+
+    /// Puts the cursor back at `cursor` and the view at `center` and
+    /// `zoom`, refused, if the selection has come to reach across a hidden
+    /// page: it is of text that reads on.
+    fn keep_selection_reading_on(&mut self, cursor: Pos, center: Vec2, zoom: f32) {
+        if self.selecting().is_none() {
+            return;
+        }
+        let (a, b) = self.selection();
+        if self.text.hidden_between(a, b) {
+            self.cursor = cursor;
+            self.message = "a page between is hidden".into();
+            (self.view.center, self.view.zoom) = (center, zoom);
+            self.view.scroll(Vec2::ZERO);
+            self.refused += 1;
+        }
     }
 
     fn cursor_x(&self) -> f32 {
@@ -843,7 +853,7 @@ impl Editor {
     /// Puts the view back where it was when the command line opened,
     /// kept on the document should the window have changed size since.
     fn restore_view(&mut self) {
-        self.view.center = self.line_view;
+        (self.view.center, self.view.zoom) = self.line_view;
         self.view.scroll(Vec2::ZERO);
     }
 
@@ -1305,6 +1315,114 @@ impl Editor {
         } else if r.max.x < v.min.x || r.min.x > v.max.x {
             self.cursor_to_screen((v.max.y - r.center().y) / v.height());
         }
+    }
+
+    /// Makes window `i` current and puts its cursor on the text nearest
+    /// to world position `at` on the page there, as a click does in Vim,
+    /// and says whether it does anything: a note being written or
+    /// something moved by keys is left first and a selection ended, and
+    /// it does nothing in other modes, as on the command line, nor in a
+    /// window showing the canvas, where the pointer draws. The page is
+    /// scrolled only as far as shows the text gone to, so that it stays
+    /// under the pointer.
+    pub fn click(&mut self, i: usize, at: Vec2) -> bool {
+        if self.window_on_canvas(i) {
+            return false;
+        }
+        match self.mode {
+            Mode::Insert => self.finish_insert(),
+            Mode::Move => self.finish_move(),
+            Mode::Visual { .. } => self.mode = Mode::Normal,
+            Mode::Normal => {}
+            _ => return false,
+        }
+        // What is composed is for the mode it was composed in.
+        self.preedit.clear();
+        self.go_to_window(i);
+        (self.pending, self.count) = (String::new(), None);
+        self.message.clear();
+        let found = self.view.from_world(at).and_then(|(page, p)| self.text.nearest(page, p));
+        self.clicked_text = found.is_some();
+        if let Some(p) = found {
+            self.cursor = p;
+            if let Some(r) = self.cursor_world() {
+                self.view.ensure_visible(r, 0.0);
+            }
+        }
+        self.changed();
+        true
+    }
+
+    /// Selects from the cursor to the text nearest to world position `at`
+    /// of the current window's pages, as the pointer is dragged from a
+    /// click there, and says whether that moved the cursor. Text that
+    /// does not read on, across a hidden page, is not reached. From a
+    /// click that found no text, as on a page with none, nothing is
+    /// selected: the cursor, left where it was, is not what was clicked.
+    pub fn select_to(&mut self, at: Vec2) -> bool {
+        let begins = self.mode == Mode::Normal && self.clicked_text;
+        if self.on_canvas || !(begins || matches!(self.mode, Mode::Visual { .. })) {
+            return false;
+        }
+        let found = self.view.from_world(at).and_then(|(page, p)| self.text.nearest(page, p));
+        let Some(p) = found.filter(|&p| p != self.cursor && self.text.is_valid(self.cursor)) else { return false };
+        let anchor = if self.mode == Mode::Normal { self.cursor } else { self.anchor };
+        if self.text.hidden_between(anchor.min(p), anchor.max(p)) {
+            return false;
+        }
+        (self.anchor, self.cursor) = (anchor, p);
+        if self.mode == Mode::Normal {
+            self.mode = Mode::Visual { line: false };
+        }
+        if let Some(r) = self.cursor_world() {
+            self.view.ensure_visible(r, 0.0);
+        }
+        self.changed();
+        true
+    }
+
+    /// Scrolls window `i`'s pages by `by` logical pixels, as the content
+    /// is dragged, as the wheel does, without going to the window, as in
+    /// Vim. The cursor is kept on screen, as ^E and ^Y keep it.
+    pub fn pan_pages(&mut self, i: usize, by: Vec2) {
+        self.move_pages(i, |view| view.scroll(Vec2::new(-by.x, by.y)));
+    }
+
+    /// Zooms window `i`'s pages by `factor`, keeping what is at world
+    /// position `at` where it is on screen, as a pinch does, the cursor
+    /// kept on screen as `pan_pages` keeps it.
+    pub fn zoom_pages_at(&mut self, i: usize, factor: f32, at: Vec2) {
+        self.move_pages(i, |view| view.zoom_about(factor, at));
+    }
+
+    /// Moves where window `i` looks on the pages as `to` does, for the
+    /// pointer, and keeps the cursor on screen.
+    fn move_pages(&mut self, i: usize, to: impl FnOnce(&mut View)) {
+        let (cursor, center, zoom) = (self.cursor, self.view.center, self.view.zoom);
+        let keep = self.keeps_text_cursor_on_screen(i);
+        let jumping = i == self.current && self.mode == Mode::Jump;
+        self.with_window(i, |e| {
+            to(&mut e.view);
+            if keep {
+                e.keep_cursor_on_screen();
+            }
+            // Matches labelled may have gone off screen, or others come on.
+            if jumping {
+                e.label_matches();
+            }
+            e.changed();
+        });
+        if i == self.current {
+            self.keep_selection_reading_on(cursor, center, zoom);
+        }
+    }
+
+    /// Whether window `i`'s cursor is kept on screen as the pointer moves
+    /// its pages: not while a note or an area to clip is placed or a note
+    /// written, by where the cursor was, nor while a search is typed,
+    /// which left shows the view as it was.
+    fn keeps_text_cursor_on_screen(&self, i: usize) -> bool {
+        i != self.current || !matches!(self.mode, Mode::Place | Mode::Insert | Mode::Clip | Mode::Search { .. })
     }
 
     fn zoom(&mut self, factor: f32) {
@@ -1900,7 +2018,7 @@ impl Editor {
     fn start_line(&mut self, mode: Mode) {
         self.line.clear();
         self.line_back = std::mem::replace(&mut self.mode, mode);
-        self.line_view = self.view.center;
+        self.line_view = (self.view.center, self.view.zoom);
         self.line_from = self.cursor;
     }
 
@@ -4921,5 +5039,252 @@ mod tests {
         assert_eq!(e.key(Key::Ctrl('v')), [Effect::Paste]);
         keys(&mut e, "\x1bs");
         assert_eq!(e.key(Key::Ctrl('v')), [Effect::Paste]);
+    }
+
+    #[test]
+    fn a_click_puts_the_cursor_on_the_text_nearest_to_it() {
+        let mut e = editor();
+        let at = |e: &Editor, page: usize, x: f32, y: f32| e.view.to_world(page, Vec2::new(x, y));
+        let center = e.view.center;
+        // On a letter, the g of gamma.
+        assert!(e.click(0, at(&e, 0, 119.0, 105.0)));
+        assert_eq!(e.cursor, Pos { page: 0, idx: 11 });
+        // Past the end of a line, its last letter, and below the text, the
+        // letter above on the last line.
+        e.click(0, at(&e, 0, 500.0, 118.0));
+        assert_eq!(e.cursor, Pos { page: 0, idx: 28 });
+        e.click(0, at(&e, 0, 64.0, 300.0));
+        assert_eq!(e.cursor, Pos { page: 0, idx: 18 });
+        // Beside the page, the nearest on it.
+        e.click(0, at(&e, 0, -50.0, 105.0));
+        assert_eq!(e.cursor, Pos { page: 0, idx: 0 });
+        // The page stays where it is under the pointer.
+        assert_eq!(e.view.center, center);
+        // A command begun is dropped, as a count.
+        keys(&mut e, "3");
+        e.click(0, at(&e, 0, 53.0, 105.0));
+        keys(&mut e, "w");
+        assert_eq!(e.cursor, Pos { page: 0, idx: 6 });
+        // Text off the edge is shown, scrolled to no further than that.
+        e.click(0, at(&e, 1, 53.0, 105.0));
+        assert_eq!(e.cursor, Pos { page: 1, idx: 0 });
+        let (v, r) = (e.view.viewport(), e.cursor_world().unwrap());
+        assert!((r.min.y - v.min.y).abs() < 1e-3 && v.contains(r.center()), "{r:?} in {v:?}");
+    }
+
+    #[test]
+    fn a_click_takes_its_window_and_leaves_the_cursor_of_the_one_left() {
+        let mut e = editor();
+        keys(&mut e, ":vs\nw");
+        let other = 1 - e.current_window();
+        let at = e.window_view(other).to_world(0, Vec2::new(119.0, 105.0));
+        assert!(e.click(other, at));
+        assert_eq!((e.current_window(), e.cursor), (other, Pos { page: 0, idx: 11 }));
+        window_keys(&mut e, "p");
+        assert_eq!(e.cursor, Pos { page: 0, idx: 6 });
+        // On a page with no text, the window is taken all the same.
+        let mut e = editor_pages(&[true, false]);
+        keys(&mut e, ":sp\nw");
+        let other = 1 - e.current_window();
+        let at = e.window_view(other).page_rect(1).center();
+        assert!(e.click(other, at));
+        assert_eq!((e.current_window(), e.cursor), (other, Pos { page: 0, idx: 0 }));
+    }
+
+    #[test]
+    fn dragging_from_a_click_selects_to_where_the_pointer_is() {
+        let mut e = editor();
+        let at = |e: &Editor, idx: usize| e.glyph_world(Pos { page: 0, idx }).unwrap().center();
+        assert!(e.click(0, at(&e, 6)));
+        // Still on the letter clicked, nothing is selected.
+        assert!(!e.select_to(at(&e, 6)));
+        assert_eq!(e.mode, Mode::Normal);
+        assert!(e.select_to(at(&e, 11)));
+        assert_eq!((e.mode, e.selection()), (Mode::Visual { line: false }, (Pos { page: 0, idx: 6 }, Pos { page: 0, idx: 11 })));
+        // Back past where it began, from there still.
+        assert!(e.select_to(at(&e, 2)));
+        assert_eq!(e.selection(), (Pos { page: 0, idx: 2 }, Pos { page: 0, idx: 6 }));
+        // The next click ends it.
+        assert!(e.click(0, at(&e, 0)));
+        assert_eq!(e.mode, Mode::Normal);
+        // Not as a command is typed, nor on the canvas.
+        keys(&mut e, ":");
+        assert!(!e.select_to(at(&e, 11)));
+        keys(&mut e, "\x1bgc");
+        assert!(!e.select_to(Vec2::ZERO));
+        assert_eq!(e.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn dragging_from_a_click_on_no_text_selects_nothing() {
+        let mut e = editor_pages(&[true, false, true]);
+        // Down to the foot of the page with none, and the top of the next
+        // above its text, with no text on screen to keep the cursor to.
+        e.pan_pages(0, Vec2::new(0.0, -1312.0));
+        assert_eq!(e.cursor, Pos { page: 0, idx: 0 });
+        assert!(e.click(0, e.view.to_world(1, Vec2::new(300.0, 700.0))));
+        // Not from the cursor, off screen, two pages up.
+        assert!(!e.select_to(e.view.to_world(2, Vec2::new(53.0, 50.0))));
+        assert_eq!((e.mode, e.cursor), (Mode::Normal, Pos { page: 0, idx: 0 }));
+        // From text clicked, still.
+        assert!(e.click(0, e.view.to_world(2, Vec2::new(53.0, 50.0))));
+        assert!(e.select_to(e.view.to_world(2, Vec2::new(119.0, 105.0))));
+        assert_eq!(e.selection(), (Pos { page: 2, idx: 0 }, Pos { page: 2, idx: 11 }));
+    }
+
+    #[test]
+    fn a_click_ends_a_selection_and_a_note_but_not_a_command_being_typed() {
+        let mut e = editor();
+        let at = |e: &Editor, idx: usize| e.glyph_world(Pos { page: 0, idx }).unwrap().center();
+        keys(&mut e, "vw");
+        assert!(e.click(0, at(&e, 11)));
+        assert_eq!((e.mode, e.cursor.idx), (Mode::Normal, 11));
+        // A note being written is written first, with what is composed
+        // for it dropped.
+        keys(&mut e, "i\nhi");
+        e.compose("x");
+        assert!(e.click(0, at(&e, 0)));
+        assert_eq!((e.mode, e.annots.len(), e.cursor.idx, e.preedit.as_str()), (Mode::Normal, 1, 0, ""));
+        let AnnotKind::Note { text, .. } = &e.annots[0].kind else { panic!() };
+        assert_eq!(text, "hi");
+        // Nothing where keys are taken for something else.
+        for begun in [":", "/a", "s", "i"] {
+            keys(&mut e, begun);
+            let before = (e.mode, e.cursor, e.line.clone());
+            assert!(!e.click(0, at(&e, 11)), "{begun}");
+            assert_eq!((e.mode, e.cursor, e.line.clone()), before, "{begun}");
+            keys(&mut e, "\x1b");
+        }
+        // Nor on a window showing the canvas, where the pointer draws.
+        keys(&mut e, ":vs\ngc");
+        let (canvas, pages) = (e.current_window(), 1 - e.current_window());
+        assert!(!e.click(canvas, Vec2::ZERO));
+        // What keys move there is dropped where it is by a click on pages.
+        keys(&mut e, "iab\x1bml");
+        assert_eq!(e.mode, Mode::Move);
+        let at = e.window_view(pages).to_world(0, Vec2::new(119.0, 105.0));
+        assert!(e.click(pages, at));
+        assert_eq!((e.mode, e.current_window(), e.cursor.idx), (Mode::Normal, pages, 11));
+        assert_eq!(e.canvas[0].bounds().min, Vec2::new(crate::canvas::CELL.x, 0.0));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_pages_of_any_window_and_keeps_its_cursor_on_screen() {
+        let lines = [("aaa", 50.0, 100.0), ("bbb", 50.0, 200.0), ("ccc", 50.0, 300.0), ("ddd", 50.0, 400.0)];
+        let mut e = editor_with(&lines);
+        let center = e.view.center;
+        // The content goes up as it is dragged up, and the cursor, left
+        // off the top, onto the first line still on screen.
+        e.pan_pages(0, Vec2::new(0.0, -150.0));
+        assert_eq!((e.view.center, e.cursor), (center - Vec2::new(0.0, 150.0), Pos { page: 0, idx: 3 }));
+        // On screen, it stays where it is.
+        e.pan_pages(0, Vec2::new(0.0, 150.0));
+        assert_eq!((e.view.center, e.cursor), (center, Pos { page: 0, idx: 3 }));
+        // In a window not current, which it does not go to.
+        keys(&mut e, "gg:sp\n");
+        let (other, center) = (1 - e.current_window(), e.view.center);
+        e.pan_pages(other, Vec2::new(0.0, -150.0));
+        assert_eq!((e.window_view(other).center, e.windows[other].cursor.idx), (center - Vec2::new(0.0, 150.0), 3));
+        assert_eq!((e.current_window(), e.view.center, e.cursor.idx), (1 - other, center, 0));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_pages_whatever_keys_are_taken_for() {
+        let lines = [("aaa", 50.0, 100.0), ("bbb", 50.0, 200.0), ("ccc", 50.0, 300.0), ("ddd", 50.0, 400.0)];
+        let down = Vec2::new(0.0, -150.0);
+        // A selection reaches on to where the cursor is kept on screen.
+        let mut e = editor_with(&lines);
+        keys(&mut e, "v");
+        e.pan_pages(0, down);
+        assert_eq!((e.mode, e.selection()), (Mode::Visual { line: false }, (Pos { page: 0, idx: 0 }, Pos { page: 0, idx: 3 })));
+        // A note being placed stays by its text, which the cursor is on
+        // again once it is written or dropped.
+        let mut e = editor_with(&lines);
+        let center = e.view.center;
+        keys(&mut e, "i");
+        e.pan_pages(0, down);
+        assert_eq!((e.view.center, e.cursor.idx), (center + down, 0));
+        // A search typed shows the view as it was once left, the cursor
+        // where it was.
+        let mut e = editor_with(&lines);
+        keys(&mut e, "/c");
+        e.pan_pages(0, down);
+        assert_eq!((e.view.center, e.cursor.idx), (center + down, 0));
+        keys(&mut e, "\x1b");
+        assert_eq!((e.view.center, e.cursor.idx), (center, 0));
+        // A jump labels the matches now on screen.
+        let mut e = editor_with(&lines);
+        keys(&mut e, "sb");
+        assert_eq!(e.jump.targets.len(), 3);
+        e.pan_pages(0, Vec2::new(0.0, -250.0));
+        assert!(e.jump.targets.is_empty());
+    }
+
+    #[test]
+    fn the_wheel_keeps_a_selection_from_reaching_across_a_hidden_page() {
+        let mut e = editor_pages(&[true, true, true, true]);
+        keys(&mut e, ":layout 1 3-4\nggv");
+        let before = (e.cursor, e.view.center, e.refused);
+        // Sideways, to where the text of the first page is off screen and
+        // that of the third, beside it, on it: the second is left out.
+        e.pan_pages(0, Vec2::new(-700.0, 0.0));
+        assert_eq!((e.cursor, e.view.center, e.refused), (before.0, before.1, before.2 + 1));
+        assert_eq!(e.message, "a page between is hidden");
+        // With no selection the cursor goes there.
+        keys(&mut e, "\x1b");
+        e.pan_pages(0, Vec2::new(-700.0, 0.0));
+        assert_eq!((e.cursor.page, e.view.center), (2, before.1 + Vec2::new(700.0, 0.0)));
+    }
+
+    #[test]
+    fn a_pinch_zooms_the_pages_of_any_window_about_where_it_is() {
+        let lines = [("aaa", 50.0, 100.0), ("bbb", 50.0, 200.0), ("ccc", 50.0, 300.0), ("ddd", 50.0, 400.0)];
+        let mut e = editor_with(&lines);
+        keys(&mut e, ":sp\n");
+        let other = 1 - e.current_window();
+        // About the c of the third line, which stays where it is on
+        // screen as the first leaves it, and the cursor for the second.
+        let c = Pos { page: 0, idx: 6 };
+        let on_screen = |e: &Editor| e.window_view(other).to_world(0, e.text.glyph(c).unwrap().quad.ul) - e.window_view(other).center;
+        let (before, at) = (on_screen(&e), e.window_view(other).to_world(0, e.text.glyph(c).unwrap().quad.ul));
+        e.zoom_pages_at(other, 2.0, at);
+        assert_eq!(e.window_view(other).zoom, 2.0);
+        assert!((on_screen(&e) - before).length() < 1e-3);
+        assert_eq!(e.windows[other].cursor.idx, 3);
+        assert_eq!((e.current_window(), e.view.zoom, e.cursor.idx), (1 - other, 1.0, 0));
+    }
+
+    #[test]
+    fn a_pinch_refused_leaves_the_pages_at_their_zoom() {
+        let mut e = editor_pages(&[true, true, true, true]);
+        keys(&mut e, ":layout 1 3-4\nggv");
+        let before = (e.cursor, e.view.center, e.view.zoom, e.refused);
+        // In on the third page, beside the first, past the second, left
+        // out: the selection would reach on to the text there.
+        let at = e.view.to_world(2, Vec2::new(60.0, 105.0));
+        e.zoom_pages_at(0, 4.0, at);
+        assert_eq!((e.cursor, e.view.center, e.view.zoom, e.refused), (before.0, before.1, before.2, before.3 + 1));
+        keys(&mut e, "\x1b");
+        e.zoom_pages_at(0, 4.0, at);
+        assert_eq!((e.cursor.page, e.view.zoom), (2, 4.0));
+    }
+
+    #[test]
+    fn a_search_left_shows_the_view_as_it_was_however_it_was_zoomed() {
+        let lines = [("aaa", 50.0, 100.0), ("bbb", 50.0, 200.0), ("ccc", 50.0, 300.0), ("ddd", 50.0, 400.0)];
+        let mut e = editor_with(&lines);
+        let view = (e.view.center, e.view.zoom);
+        keys(&mut e, "/c");
+        e.zoom_pages_at(0, 2.0, e.view.to_world(0, Vec2::new(50.0, 300.0)));
+        keys(&mut e, "\x1b");
+        assert_eq!((e.view.center, e.view.zoom), view);
+        // As where a search from a selection is refused.
+        let mut e = editor_pages(&[true, true, true, true]);
+        keys(&mut e, ":layout 1 3 | 4\nv");
+        let (first, view) = (e.cursor, (e.view.center, e.view.zoom));
+        keys(&mut e, "/alpha");
+        e.zoom_pages_at(0, 2.0, e.view.center);
+        keys(&mut e, "\n");
+        assert_eq!((e.cursor, e.view.center, e.view.zoom), (first, view.0, view.1));
     }
 }

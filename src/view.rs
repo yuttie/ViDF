@@ -246,6 +246,16 @@ impl View {
         self.clamp();
     }
 
+    /// Zooms by `factor`, keeping what is at world position `w` where it
+    /// is on screen, as far as that keeps the document on it.
+    pub fn zoom_about(&mut self, factor: f32, w: Vec2) {
+        let off = w - self.center;
+        let zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+        self.center = w * (zoom / self.zoom) - off;
+        self.zoom = zoom;
+        self.clamp();
+    }
+
     /// The zoom at which `width` points fit across the screen, and
     /// `height` points down it if given.
     fn zoom_to_fit(&self, width: f32, height: Option<f32>) -> f32 {
@@ -431,6 +441,8 @@ pub struct Glide {
     shown: Option<(Vec2, f32, Vec2, f32, Vec2, u64)>,
     /// How the viewport was drawn as the shutter opened this frame.
     trail: Option<Drawn>,
+    /// Whether the next step goes all the way to the view.
+    keeps_up: bool,
 }
 
 impl Glide {
@@ -454,12 +466,13 @@ impl Glide {
                 let from = (off * ratio + (center * ratio - view.center)).clamp(-reach, reach);
                 let (off, scale) = (from * decay, from_scale.powf(decay));
                 let near = off.abs().max_element().max((scale - 1.0).abs() * view.size.max_element());
-                let landed = near < GLIDE_LANDS;
+                let landed = near < GLIDE_LANDS || self.keeps_up;
                 ((from, from_scale), if landed { Vec2::ZERO } else { off }, if landed { 1.0 } else { scale })
             }
             _ => ((Vec2::ZERO, 1.0), Vec2::ZERO, 1.0),
         };
         self.shown = Some((off, scale, view.center, view.zoom, view.size, view.layouts));
+        self.keeps_up = false;
         let drawn = Drawn { center: view.center + off, scale };
         let from = Drawn { center: view.center + from.0, scale: from.1 };
         self.trail = Some(drawn).filter(|&d| d != from).map(|d| d.lerp(from, SHUTTER));
@@ -469,6 +482,12 @@ impl Glide {
     /// Lands at once where the view is, as on the first frame.
     pub fn land(&mut self) {
         *self = Glide::default();
+    }
+
+    /// Goes all the way to the view on the next step, blurred on the way
+    /// as a glide is, so that what the fingers scroll is not behind them.
+    pub fn keep_up(&mut self) {
+        self.keeps_up = true;
     }
 
     /// How the viewport last drawn was drawn as the shutter opened, from
@@ -687,6 +706,201 @@ impl Blink {
     }
 }
 
+/// Seconds for what a touchpad let go of to lose all but 1/e of its
+/// speed: as UIKit slows what is scrolled, to 0.998 of it each
+/// millisecond.
+const FLING_TIME: f32 = 0.5;
+/// How many times as far as the fingers go a window scrolls, by how fast
+/// they go, as macOS scrolls it: just as far up to `GAIN_FROM` logical
+/// pixels a second, where a line is put by hand, and from there on by
+/// the power `GAIN_POWER` of how many times as fast, up to `GAIN_MOST`
+/// times, so that a flick crosses pages. libinput leaves two fingers as
+/// they go.
+const GAIN_FROM: f32 = 100.0;
+const GAIN_POWER: f32 = 1.2;
+const GAIN_MOST: f32 = 100.0;
+/// How far the fingers go before the way they scroll is told, in logical
+/// pixels, and how many times as far one way as the other keeps them to
+/// it.
+const WAY_TOLD: f32 = 10.0;
+const WAY_SLOPE: f32 = 2.0;
+/// Seconds of scrolling before the fingers lift that the speed is taken
+/// from; lifted after resting longer, they leave it still.
+const FLING_SAMPLE: f64 = 0.1;
+/// Seconds after the fingers last went that they may be seen to lift
+/// though they went until then, as the lift comes a scan of the touchpad
+/// after, and in a frame after that.
+const FLING_LIFT: f64 = 1.0 / 30.0;
+/// The least speed that goes on once let go, and the speed it ends at,
+/// in logical pixels a second.
+const FLING_STARTS: f32 = 100.0;
+const FLING_ENDS: f32 = 15.0;
+
+const FINGERS: Gain = Gain { from: GAIN_FROM, power: GAIN_POWER, most: GAIN_MOST };
+
+/// How many times as far as what scrolls or zooms a window went the
+/// window goes, by how fast it went: just as far up to the speed `from`,
+/// and from there on by the power `power` of how many times as fast, up
+/// to `most` times.
+pub struct Gain {
+    pub from: f32,
+    pub power: f32,
+    pub most: f32,
+}
+
+impl Gain {
+    pub fn at(&self, speed: f32) -> f32 {
+        (speed / self.from).powf(self.power).clamp(1.0, self.most)
+    }
+}
+
+/// How fast fingers or a wheel go: when they last went, and how long
+/// the frame they went in took, in seconds, as told from when they went
+/// before it; and how far they went of late and in how long, in seconds,
+/// each frame counting for half as much every so long after it: their
+/// speed is the one over the other. It is evened out so from
+/// frame to frame, in which now one and now two of their moves come, as
+/// how far they went over how long that took, rather than as the speeds
+/// of the frames, which come out faster than they went where moves come
+/// in some frames and not others, as at a frame rate above a touchpad's.
+#[derive(Default)]
+pub struct Pace(Option<(f64, f32, f32, f32)>);
+
+impl Pace {
+    /// Their speed a second as they went `far` in all in the frame at
+    /// `now`, taken to have gone so in `alone` seconds where they had
+    /// not gone before, a frame counting for half as much every `half`
+    /// seconds after it: the longer, the more evenly what comes less
+    /// often than frames is told, and the later a change of speed.
+    pub fn went(&mut self, far: f32, now: f64, alone: f32, half: f32) -> f32 {
+        let (frame, far, long) = match self.0 {
+            Some((last, ..)) if now <= last => return self.speed(),
+            // Since the frame before.
+            Some((last, _, far_before, long)) if now - last <= FLING_SAMPLE => {
+                let dt = (now - last) as f32;
+                let kept = 0.5f32.powf(dt / half);
+                (dt, far_before * kept + far, long * kept + dt)
+            }
+            // After a frame that long, which stalled as they went, or as
+            // they rested, no faster than they went since, rather than
+            // all that in a frame; as sure of that as of what counts for
+            // half.
+            Some((last, ..)) => {
+                let dt = (now - last) as f32;
+                (dt, far / dt * half, half)
+            }
+            None => (alone, far, alone),
+        };
+        self.0 = Some((now, frame, far, long));
+        self.speed()
+    }
+
+    fn speed(&self) -> f32 {
+        self.0.map_or(0.0, |p| p.2 / p.3)
+    }
+}
+
+/// What a window scrolled by two fingers on a touchpad does as they
+/// lift: it goes on at the speed they left it at, which dies down, as
+/// what is thrown does, since on Wayland nothing else makes it so.
+#[derive(Default)]
+pub struct Fling {
+    /// When the fingers scrolled the window of this id of late, and by
+    /// how far, in logical pixels.
+    window: u64,
+    scrolled: Vec<(f64, Vec2)>,
+    /// The speed it was let go at, in logical pixels a second, when, and
+    /// when it was last moved; none unless going on.
+    coast: Option<(Vec2, f64, f64)>,
+    /// How far the fingers have gone across and down since they came
+    /// down, either way, and the ways they are kept to, 1 for each of
+    /// across and down that they are, once that is told.
+    gone: Vec2,
+    ways: Option<Vec2>,
+    /// How fast the fingers go.
+    pace: Pace,
+}
+
+impl Fling {
+    /// How many times as far as the fingers went a window scrolls, as
+    /// they went `by` in all in the frame at `now`: more the faster they
+    /// go.
+    pub fn gain(&mut self, by: Vec2, now: f64) -> f32 {
+        FINGERS.at(self.pace.went(by.length(), now, 1.0 / 60.0, 1.0 / 60.0))
+    }
+
+    /// What of `by`, which the fingers went, scrolls: once they have gone
+    /// far enough to tell, only across or only down if at least twice as
+    /// far that way as the other, as macOS keeps a scroll down a page
+    /// from drifting sideways, until they lift; `begins` as they come
+    /// down.
+    pub fn kept(&mut self, by: Vec2, begins: bool) -> Vec2 {
+        if begins {
+            (self.gone, self.ways) = (Vec2::ZERO, None);
+        }
+        self.gone += by.abs();
+        let gone = self.gone;
+        if self.ways.is_none() && gone.length() >= WAY_TOLD {
+            let ways = Vec2::new(f32::from(gone.x * WAY_SLOPE > gone.y), f32::from(gone.y * WAY_SLOPE > gone.x));
+            self.ways = Some(ways);
+        }
+        by * self.ways.unwrap_or(Vec2::ONE)
+    }
+
+    /// The fingers scrolled `window` by `by` at `now`, which ends what
+    /// went on.
+    pub fn scrolled(&mut self, window: u64, by: Vec2, now: f64) {
+        self.coast = None;
+        self.scrolled.retain(|s| self.window == window && now - s.0 <= FLING_SAMPLE);
+        self.window = window;
+        self.scrolled.push((now, by));
+    }
+
+    /// The fingers lifted at `now`: the window goes on at the speed they
+    /// scrolled it at of late, if at any to speak of.
+    pub fn let_go(&mut self, now: f64) {
+        let mut scrolled = std::mem::take(&mut self.scrolled);
+        let frame = self.pace.0.map_or(1.0 / 60.0, |p| p.1);
+        (self.gone, self.ways, self.pace) = (Vec2::ZERO, None, Pace::default());
+        scrolled.retain(|s| now - s.0 <= FLING_SAMPLE);
+        let (Some(first), Some(last)) = (scrolled.first(), scrolled.last()) else { return };
+        let span = (last.0 - first.0) as f32;
+        // How long they rested before they lifted, which slows it as it
+        // would have slowed them.
+        let rested = (now - FLING_LIFT - last.0).max(0.0) as f32;
+        // How far it went after the first time, over the time that took;
+        // all at one time, over the frame the fingers last went in, as
+        // long as the gain was told it took, or one of 60 a second.
+        let speed = match span > 0.0 {
+            true => scrolled.iter().filter(|s| s.0 > first.0).map(|s| s.1).sum::<Vec2>() / (span + rested),
+            false => scrolled.iter().map(|s| s.1).sum::<Vec2>() / (frame + rested),
+        };
+        if speed.length() >= FLING_STARTS {
+            self.coast = Some((speed, now, now));
+        }
+    }
+
+    /// Ends what goes on, and forgets what the fingers did.
+    pub fn stop(&mut self) {
+        *self = Fling::default();
+    }
+
+    /// The window that goes on and how far it goes from where it was
+    /// last moved to where it is at `now`, in logical pixels, if any does.
+    pub fn step(&mut self, now: f64) -> Option<(u64, Vec2)> {
+        let (speed, since, last) = self.coast?;
+        let left = |t: f64| (-((t - since) as f32) / FLING_TIME).exp();
+        let by = speed * FLING_TIME * (left(last) - left(now));
+        self.coast = (speed.length() * left(now) >= FLING_ENDS).then_some((speed, since, now));
+        Some((self.window, by))
+    }
+
+    /// Whether a window goes on, to be moved again next frame.
+    pub fn moving(&self) -> bool {
+        self.coast.is_some()
+    }
+}
+
 /// Seconds a shake lasts, as it dies down.
 const SHAKE_TIME: f64 = 0.3;
 /// How far a shake first goes either way, in logical pixels.
@@ -735,6 +949,230 @@ impl Shake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_let_go_goes_on_at_its_speed_which_dies_down() {
+        let mut f = Fling::default();
+        // 600 pixels a second down, at 60 frames a second.
+        for k in 0..6 {
+            f.scrolled(7, Vec2::new(0.0, -10.0), k as f64 / 60.0);
+            assert!(!f.moving() && f.step(k as f64 / 60.0).is_none());
+        }
+        let t = 5.0 / 60.0;
+        f.let_go(t);
+        // Lifted again, as each way it scrolls may say so, it still goes on.
+        f.let_go(t);
+        let mut steps = Vec::new();
+        let mut now = t;
+        while f.moving() {
+            now += 1.0 / 60.0;
+            let (window, by) = f.step(now).unwrap();
+            assert_eq!(window, 7);
+            steps.push(by.y);
+        }
+        // Each step shorter than the one before, from as far as a frame of
+        // the fingers went, less what it slowed by, to nearly nothing.
+        assert!(steps[0] < -9.0 && steps[0] > -10.0, "{steps:?}");
+        assert!(steps.windows(2).all(|s| s[0] < s[1] && s[1] < 0.0), "{steps:?}");
+        assert!(*steps.last().unwrap() > -FLING_ENDS / 60.0 * 1.1);
+        // In all, as far as its speed goes in the time it takes to die down.
+        let all: f32 = steps.iter().sum();
+        assert!((all + 600.0 * FLING_TIME).abs() < FLING_ENDS * FLING_TIME + 0.1, "{all}");
+        assert!(f.step(now + 1.0).is_none());
+    }
+
+    #[test]
+    fn fingers_scroll_further_the_faster_they_go() {
+        let mut f = Fling::default();
+        // At `speed` logical pixels a second for half a second, at 120
+        // frames a second: how many times as far it scrolls at the end.
+        let mut at = |speed: f32, from: f64| {
+            let gains: Vec<f32> = (0..60).map(|k| f.gain(Vec2::new(0.0, -speed / 120.0), from + k as f64 / 120.0)).collect();
+            gains[59]
+        };
+        // As far as they go while slow, as a line is put by hand.
+        assert_eq!((at(50.0, 0.0), at(GAIN_FROM, 10.0)), (1.0, 1.0));
+        // Further the faster, up to the most.
+        let (twice, eight) = (at(2.0 * GAIN_FROM, 20.0), at(8.0 * GAIN_FROM, 30.0));
+        assert!((twice - 2f32.powf(GAIN_POWER)).abs() < 1e-3 && twice < eight && eight < GAIN_MOST, "{twice} {eight}");
+        assert_eq!(at(1e6, 40.0), GAIN_MOST);
+        // A move again in the same frame goes as far as the one before,
+        // and the speed is told anew once the fingers have lifted, even
+        // as they come down again at once.
+        let t = 40.0 + 59.0 / 120.0;
+        assert_eq!(f.gain(Vec2::new(0.0, -1.0), t), GAIN_MOST);
+        f.let_go(t);
+        assert_eq!(f.gain(Vec2::new(0.0, -1.0), t + 1.0 / 120.0), 1.0);
+    }
+
+    #[test]
+    fn a_wheel_is_told_to_turn_evenly_though_its_lines_come_in_frames() {
+        // Turned `lines` a second, seen in `frames` a second: the least
+        // and most of how fast it is told to turn, once under way, each
+        // frame counting for half as much every `half` seconds.
+        let told = |lines: f64, frames: f64, half: f32| {
+            let mut p = Pace::default();
+            let (mut least, mut most) = (f32::MAX, 0f32);
+            for k in 0..60 {
+                let now = (((1.0 + k as f64 / lines) * frames).ceil()) / frames;
+                let speed = p.went(1.0, now, 0.2, half);
+                if k >= 30 {
+                    (least, most) = (least.min(speed), most.max(speed));
+                }
+            }
+            (least, most)
+        };
+        for (lines, frames) in [(12.0, 60.0), (25.0, 60.0), (35.0, 60.0), (25.0, 144.0)] {
+            let (least, most) = told(lines, frames, 0.05);
+            let lines = lines as f32;
+            assert!(least > lines * 0.85 && most < lines * 1.15, "{lines} {frames}: {least} {most}");
+        }
+        // Over a frame, as fingers are, it is not.
+        let (least, most) = told(25.0, 60.0, 1.0 / 60.0);
+        assert!(least < 25.0 * 0.85 && most > 25.0 * 1.15, "{least} {most}");
+    }
+
+    #[test]
+    fn fingers_scroll_as_far_at_any_frame_rate() {
+        // Fingers going 1000 logical pixels a second, moved as a touchpad
+        // `scans` them a second, in `frames` a second: how many times as
+        // far they scroll once under way.
+        let scrolled = |scans: f64, frames: f64| {
+            let mut f = Fling::default();
+            let (mut went, mut scrolled) = (0.0, 0.0);
+            let scan = |t: f64| (t * scans).floor() as f32;
+            for k in 1..(frames / 2.0) as usize {
+                let now = (k as f64 + 0.01) / frames;
+                let by = (scan(now) - scan(now - 1.0 / frames)) * 1000.0 / scans as f32;
+                if by > 0.0 {
+                    let gain = f.gain(Vec2::new(0.0, by), now);
+                    if now > 0.25 {
+                        (went, scrolled) = (went + by, scrolled + by * gain);
+                    }
+                }
+            }
+            scrolled / went
+        };
+        // As far as at that speed, within the little that a frame of more
+        // moves than others goes further by.
+        let gain = (1000.0 / GAIN_FROM).powf(GAIN_POWER);
+        for (scans, frames) in [(90.0, 60.0), (125.0, 60.0), (90.0, 144.0), (125.0, 144.0), (45.0, 60.0)] {
+            let times = scrolled(scans, frames) / gain;
+            assert!((times - 1.0).abs() < 0.05, "{scans} {frames}: {times}");
+        }
+    }
+
+    /// The speed a window let go of goes on at, in logical pixels a second.
+    fn thrown(f: &Fling) -> f32 {
+        f.coast.map_or(0.0, |c| c.0.length())
+    }
+
+    #[test]
+    fn a_long_frame_scrolls_as_fast_as_the_fingers_went() {
+        // 500 logical pixels a second down, at 60 frames a second, and on
+        // so in a frame that stalled for 0.15 s, lifted in it or not.
+        for lift in [false, true] {
+            let mut f = Fling::default();
+            let by = Vec2::new(0.0, -500.0 / 60.0);
+            let mut gain = 0.0;
+            for k in 0..12 {
+                gain = f.gain(by, k as f64 / 60.0);
+                f.scrolled(7, by * gain, k as f64 / 60.0);
+            }
+            let t = 11.0 / 60.0 + 0.15;
+            let long = f.gain(by * 0.15 * 60.0, t);
+            assert!((long / gain - 1.0).abs() < 0.05, "{gain} {long}");
+            f.scrolled(7, by * 0.15 * 60.0 * long, t);
+            if lift {
+                f.let_go(t);
+                assert!((thrown(&f) / (500.0 * gain) - 1.0).abs() < 0.05, "{gain} {}", thrown(&f));
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_let_go_after_the_fingers_rest_goes_on_slower() {
+        // 600 logical pixels a second down, at 60 frames a second, lifted
+        // `rest` seconds after the fingers last went.
+        let after = |rest: f64| {
+            let mut f = Fling::default();
+            for k in 0..20 {
+                f.scrolled(7, Vec2::new(0.0, -10.0), k as f64 / 60.0);
+            }
+            f.let_go(19.0 / 60.0 + rest);
+            thrown(&f)
+        };
+        // Lifted as they went, though seen a frame or two late, at that
+        // speed.
+        for rest in [0.0, 1.0 / 60.0, 2.0 / 60.0] {
+            assert!((after(rest) - 600.0).abs() < 0.1, "{rest} {}", after(rest));
+        }
+        // Slower the longer they rested, up to as long as the speed is
+        // taken from, after which it stays.
+        let speeds = [0.045, 0.065, 0.085].map(after);
+        assert!(speeds[0] < 600.0 * 0.9 && speeds[1] < speeds[0] && speeds[2] < speeds[1], "{speeds:?}");
+        assert!(speeds[2] < 600.0 / 3.0, "{speeds:?}");
+        assert_eq!(after(FLING_SAMPLE + 0.01), 0.0);
+    }
+
+    #[test]
+    fn fingers_going_mostly_one_way_scroll_only_that_way() {
+        let mut f = Fling::default();
+        let v = Vec2::new;
+        // Either way until they have gone far enough to tell, then down
+        // only, however they go on.
+        assert_eq!(f.kept(v(1.0, -4.0), true), v(1.0, -4.0));
+        assert_eq!(f.kept(v(1.0, -8.0), false), v(0.0, -8.0));
+        assert_eq!(f.kept(v(9.0, 0.0), false), v(0.0, 0.0));
+        // Until they lift, or come down again.
+        f.let_go(0.0);
+        assert_eq!(f.kept(v(12.0, 1.0), false), v(12.0, 0.0));
+        assert_eq!(f.kept(v(12.0, 1.0), true), v(12.0, 0.0));
+        // Between the two, both ways.
+        assert_eq!(f.kept(v(8.0, -8.0), true), v(8.0, -8.0));
+        assert_eq!(f.kept(v(0.0, -80.0), false), v(0.0, -80.0));
+        // Down a little and back up, drifting a quarter as far across, up
+        // and down only: told by how far they went each way, rather than
+        // by how far they are from where they came down, which going back
+        // takes from down but not from across.
+        f.kept(v(0.5, -2.0), true);
+        for k in 1..12 {
+            f.kept(v(0.5, if k < 4 { -2.0 } else { 2.0 }), false);
+        }
+        assert_eq!(f.kept(v(0.5, 2.0), false), v(0.0, 2.0));
+    }
+
+    #[test]
+    fn a_window_let_go_still_or_slowly_stays() {
+        let mut f = Fling::default();
+        // The fingers rested before they lifted.
+        f.scrolled(7, Vec2::new(0.0, -10.0), 0.0);
+        f.scrolled(7, Vec2::new(0.0, -10.0), 0.016);
+        f.let_go(0.5);
+        assert!(!f.moving());
+        // Too slow to throw it.
+        f.scrolled(7, Vec2::new(0.0, -1.0), 1.0);
+        f.scrolled(7, Vec2::new(0.0, -1.0), 1.016);
+        f.let_go(1.02);
+        assert!(!f.moving());
+        // Scrolled again, or stopped, it no longer goes on, and what was
+        // scrolled in another window is not this one's speed.
+        f.scrolled(7, Vec2::new(0.0, -10.0), 2.0);
+        f.scrolled(7, Vec2::new(0.0, -10.0), 2.016);
+        f.let_go(2.016);
+        assert!(f.moving());
+        f.scrolled(7, Vec2::new(0.0, -10.0), 2.032);
+        assert!(!f.moving());
+        f.scrolled(7, Vec2::new(0.0, -10.0), 2.048);
+        f.scrolled(8, Vec2::new(0.0, -0.1), 2.064);
+        f.let_go(2.064);
+        assert!(!f.moving());
+        f.scrolled(8, Vec2::new(50.0, 0.0), 3.0);
+        f.let_go(3.0);
+        assert!(f.moving());
+        f.stop();
+        assert!(!f.moving() && f.step(3.1).is_none());
+    }
 
     #[test]
     fn shakes_die_down_and_end() {
@@ -945,6 +1383,24 @@ mod tests {
     }
 
     #[test]
+    fn zoom_about_a_point_keeps_it_where_it_is_on_screen() {
+        let mut v = wide_view();
+        v.scroll(Vec2::new(0.0, -1000.0));
+        // Off the middle of the screen, on the second page.
+        let off = Vec2::new(300.0, -120.0);
+        let (page, at) = v.from_world(v.center + off).unwrap();
+        for factor in [1.5, 0.8, 100.0] {
+            v.zoom_about(factor, v.to_world(page, at));
+            assert!((v.to_world(page, at) - v.center - off).length() < 1e-2, "{factor}");
+        }
+        assert_eq!(v.zoom, MAX_ZOOM);
+        // Zoomed out to where the pages are narrower than the screen,
+        // they stay in the middle of it.
+        v.zoom_about(0.0, v.to_world(page, at));
+        assert_eq!((v.zoom, v.center.x), (MIN_ZOOM, 0.0));
+    }
+
+    #[test]
     fn ensure_visible_scrolls_minimally() {
         let mut v = view();
         let r = v.rect_to_world(1, Rect::from_corners(Vec2::new(10.0, 100.0), Vec2::new(20.0, 110.0)));
@@ -989,6 +1445,25 @@ mod tests {
             g.step(&v, 0.016);
         }
         assert!(!g.moving(&v));
+    }
+
+    #[test]
+    fn glide_keeping_up_is_on_the_view_at_once_and_blurred() {
+        let mut v = view();
+        let mut g = Glide::default();
+        let start = g.step(&v, 0.016);
+        v.scroll(Vec2::new(0.0, -60.0));
+        g.keep_up();
+        let drawn = g.step(&v, 0.016);
+        assert_eq!(drawn, Drawn::still(v.center));
+        // Half of the way back, as the shutter is open.
+        assert_eq!(g.trail(drawn), drawn.lerp(start, SHUTTER));
+        assert!(g.moving(&v));
+        // Only that step: the next glides again.
+        let drawn = g.step(&v, 0.016);
+        assert_eq!((drawn, g.trail(drawn), g.moving(&v)), (Drawn::still(v.center), drawn, false));
+        v.scroll(Vec2::new(0.0, -60.0));
+        assert_ne!(g.step(&v, 0.016), Drawn::still(v.center));
     }
 
     #[test]
